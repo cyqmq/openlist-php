@@ -111,6 +111,16 @@ final class Users
         return self::can($u, 7);
     }
 
+    public static function canReadArchives(array $u): bool
+    {
+        return self::can($u, 12);
+    }
+
+    public static function canDecompress(array $u): bool
+    {
+        return self::can($u, 13);
+    }
+
     public static function canShare(array $u): bool
     {
         return self::can($u, 14);

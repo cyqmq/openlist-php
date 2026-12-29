@@ -9,6 +9,7 @@ use OpenList\Auth\Users;
 use OpenList\Http\ApiException;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
+use OpenList\Fs\ArchiveService;
 use OpenList\Support\Settings;
 
 final class PublicController
@@ -100,8 +101,7 @@ final class PublicController
 
     public function archiveExtensions(Request $request): Response
     {
-        // Archive preview/decompression is not implemented in the PHP port.
-        return Response::json([]);
+        return Response::json(ArchiveService::EXTENSIONS);
     }
 
     public function plugins(Request $request): Response

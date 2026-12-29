@@ -7,6 +7,7 @@ namespace OpenList;
 use OpenList\Auth\Auth;
 use OpenList\Auth\Users;
 use OpenList\Controller\AdminController;
+use OpenList\Controller\ArchiveController;
 use OpenList\Controller\AuthController;
 use OpenList\Controller\DownController;
 use OpenList\Controller\FsController;
@@ -168,6 +169,9 @@ final class App
             '/api/fs/regex_rename' => [['POST'], 'auth', $fs . '::regexRename'],
             '/api/fs/recursive_move' => [['POST'], 'auth', $fs . '::recursiveMove'],
             '/api/fs/remove_empty_directory' => [['POST'], 'auth', $fs . '::removeEmptyDirectory'],
+            '/api/fs/archive/meta' => [['GET', 'POST'], 'auth', ArchiveController::class . '::meta'],
+            '/api/fs/archive/list' => [['GET', 'POST'], 'auth', ArchiveController::class . '::list'],
+            '/api/fs/archive/decompress' => [['POST'], 'auth', ArchiveController::class . '::decompress'],
             '/api/fs/put' => [['PUT'], 'auth', $fs . '::put'],
             '/api/fs/form' => [['PUT', 'POST'], 'auth', $fs . '::form'],
             '/api/fs/link' => [['POST'], 'admin', $fs . '::link'],
@@ -215,6 +219,12 @@ final class App
             '/api/admin/meta/create' => [['POST'], 'admin', $admin . '::metaCreate'],
             '/api/admin/meta/update' => [['POST'], 'admin', $admin . '::metaUpdate'],
             '/api/admin/meta/delete' => [['POST'], 'admin', $admin . '::metaDelete'],
+            // admin: search index
+            '/api/admin/index/build' => [['POST'], 'admin', $admin . '::indexBuild'],
+            '/api/admin/index/update' => [['POST'], 'admin', $admin . '::indexUpdate'],
+            '/api/admin/index/stop' => [['POST'], 'admin', $admin . '::indexStop'],
+            '/api/admin/index/clear' => [['POST'], 'admin', $admin . '::indexClear'],
+            '/api/admin/index/progress' => [['GET', 'POST'], 'admin', $admin . '::indexProgress'],
         ];
     }
 
@@ -253,6 +263,9 @@ final class App
             }
             if (preg_match('#^/(d|p)/(.*)$#', $path, $m)) {
                 return (new DownController($this))->download($request, $m[1], $m[2]);
+            }
+            if (preg_match('#^/(ae|ad)/(.*)$#', $path, $m)) {
+                return (new ArchiveController($this))->extract($request, $m[2]);
             }
             if (preg_match('#^/sd/([^/]+)(?:/(.*))?$#', $path, $m)) {
                 return (new DownController($this))->sharedDownload($request, $m[1], $m[2] ?? '');

@@ -8,6 +8,7 @@ use OpenList\App;
 use OpenList\Auth\Users;
 use OpenList\Driver\DriverRegistry;
 use OpenList\Fs\Fs;
+use OpenList\Fs\IndexService;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
 use OpenList\Support\Path;
@@ -568,6 +569,61 @@ final class AdminController
         $this->app->store->saveSetting($item);
         $this->app->settings->reload();
         return Response::json($token);
+    }
+
+    // ==================================================================
+    // Search index
+    // ==================================================================
+
+    private function indexService(): IndexService
+    {
+        return new IndexService($this->app);
+    }
+
+    public function indexBuild(Request $request): Response
+    {
+        try {
+            $this->indexService()->startBuild();
+        } catch (\OpenList\Http\ApiException $e) {
+            return Response::error($e->getMessage(), $e->apiCode);
+        }
+        return Response::json(null);
+    }
+
+    public function indexUpdate(Request $request): Response
+    {
+        $paths = $request->param('paths', []);
+        $paths = is_array($paths) ? $paths : [$paths];
+        $maxDepth = $request->int('max_depth', 0);
+        try {
+            $this->indexService()->startUpdate($paths, $maxDepth);
+        } catch (\OpenList\Http\ApiException $e) {
+            return Response::error($e->getMessage(), $e->apiCode);
+        }
+        return Response::json(null);
+    }
+
+    public function indexStop(Request $request): Response
+    {
+        if (!$this->indexService()->requestStop()) {
+            return Response::error('index is not running', 400);
+        }
+        return Response::json(null);
+    }
+
+    public function indexClear(Request $request): Response
+    {
+        try {
+            $this->indexService()->clear();
+        } catch (\OpenList\Http\ApiException $e) {
+            return Response::error($e->getMessage(), $e->apiCode);
+        }
+        return Response::json(null);
+    }
+
+    public function indexProgress(Request $request): Response
+    {
+        return Response::json($this->indexService()->progress());
     }
 
     // ==================================================================

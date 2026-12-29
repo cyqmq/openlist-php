@@ -17,7 +17,9 @@
 | 认证 | `POST /api/auth/login`、`POST /api/auth/login/hash`、`GET /api/auth/logout`、`GET /api/me`、`POST /api/me/update`；兼容 OpenList 的密码哈希（static hash + salt）、HS256 JWT、管理员 `token` 直通；登录失败限流（5 次 / 5 分钟）；登出吊销（`data/revoked_tokens.json`）；**2FA（TOTP，RFC 6238）**：`GET /api/auth/2fa/generate`（返回 SVG 二维码 data URL + base32 secret）、`POST /api/auth/2fa/verify`、登录时校验 `otp_code`（缺失/错误返回 402），管理员 `cancel_2fa` 可重置 |
 | 文件读取 | `fs/list`、`fs/get`、`fs/dirs`、`fs/search`（实时遍历，非索引）、`fs/link`（管理员）、`fs/other`（未实现占位） |
 | 文件写入 | `fs/mkdir`、`fs/rename`、`fs/move`、`fs/copy`、`fs/remove`、`fs/batch_rename`、`fs/regex_rename`、`fs/recursive_move`、`fs/remove_empty_directory`、`fs/put`（原始 PUT 上传）、`fs/form`（`multipart/form-data`，含对 `PUT` 的流式解析，官方前端即用此方式上传） |
-| 后台任务 | 新增 `x_php_tasks` 表 + `bin/worker.php` CLI worker（创建任务时自动拉起）；`/api/task/{upload,copy,move,offline_download,...}/*` 全部兼容接口（`undone`、`done`、`info`、`cancel`、`delete`、`retry`、`cancel_some`、`delete_some`、`retry_some`、`clear_done`、`clear_succeeded`、`retry_failed`）；`fs/move`、`fs/copy` 现在返回任务并异步执行，上传支持 `As-Task: true` |
+| 搜索索引 | SQLite FTS5 索引（附加表 `x_php_search_index`，trigram 分词 + `bin/indexer.php` 后台 worker）：`/api/admin/index/build|update|stop|clear|progress`；`search_index` 非 `none` 时 `fs/search` 走索引（含权限/meta/密码过滤、scope、分页），为 `none` 时回退实时遍历；短关键词（<3 字符）自动用 LIKE 回退（快照仍来自索引） |
+| 压缩包 | `fs/archive/meta`、`fs/archive/list`、`fs/archive/decompress`（以后台 `decompress` 任务执行，支持 `inner_path`/`put_into_new_dir`/`overwrite`）、`/ae` 与 `/ad` 内文件流式提取（签名校验、HEAD、Content-Disposition）、`/api/public/archive_extensions`；格式：zip（`ext-zip` 的 ZipArchive）与 tar / tar.gz / tgz（PharData） |
+| 后台任务 | 新增 `x_php_tasks` 表 + `bin/worker.php` CLI worker（创建任务时自动拉起）；`/api/task/{upload,copy,move,offline_download,...}/*` 全部兼容接口（`undone`、`done`、`info`、`cancel`、`delete`、`retry`、`cancel_some`、`delete_some`、`retry_some`、`clear_done`、`clear_succeeded`、`retry_failed`）；`fs/move`、`fs/copy`、`fs/archive/decompress` 返回任务并异步执行，上传支持 `As-Task: true` |
 | WebDAV 服务端 | `/dav`：HTTP Basic（OpenList 用户名密码）或 Bearer token/JWT 认证；`OPTIONS`、`PROPFIND`（Depth 0/1/infinity）、`GET`/`HEAD`（Range/206）、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`、`LOCK`/`UNLOCK`、`PROPPATCH`；沿用用户 `base_path`、WebDAV 权限位（bit8 读 / bit9 写）、meta 密码/隐藏/读写权限 |
 | 下载 | `/d/{path}`、`/p/{path}`（签名校验、Range / 206、HEAD、本地流式输出、远程远程代理并转发 Range）、`/sd/{shareId}/{path}`（分享下载，支持密码、次数限制） |
 | 分享 | `share/list|get|create|update|delete|enable|disable`，以及 `fs/list|get` 的 `/@s/{sid}/...` 公开访问路径、目录分享、密码分享、过期与最大访问次数 |
@@ -59,7 +61,7 @@ OPENLIST_DATA=/path/to/existing-openlist-data php -S 0.0.0.0:5244 -t public publ
 
 - PHP **8.1+**（在 PHP 8.4.29 NTS / Windows 上测试通过）
 - 必需扩展：`pdo`、`pdo_sqlite`、`json`
-- 推荐扩展：`curl`（WebDav 驱动、远程文件代理）、`openssl`（HTTPS 代理/WebDav）、`fileinfo`
+- 推荐扩展：`curl`（WebDav 驱动、远程文件代理、S3 驱动）、`openssl`（HTTPS 代理/WebDav）、`fileinfo`、`zip`（zip 压缩包预览/解压；tar/tar.gz 用内置 PharData，不依赖 ext-zip）
 - 可选扩展：`mbstring`（无则自动回退到单字节函数）
 
 Windows 下在 `php.ini` 中打开：
@@ -71,6 +73,7 @@ extension=curl
 extension=openssl
 extension=fileinfo
 extension=mbstring
+extension=zip
 ```
 
 ---
@@ -199,6 +202,9 @@ php tests/alias_smoke.php http://127.0.0.1:5245 admin123
 # 3.5) WebDAV 服务端 /dav 端到端测试（50 项断言，复用 /local 存储与上一步的 fixture）
 php tests/webdav_server_test.php http://127.0.0.1:5245 admin123
 
+# 3.6) 压缩包预览/解压 + SQLite FTS 搜索索引测试（40 项断言，需要 ext-zip 且先运行 smoke.php）
+php tests/priority2_smoke.php http://127.0.0.1:5245 admin123
+
 # 4) WebDav 存储驱动端到端测试（对 mock WebDAV 服务，35 项断言；复制/移动走后台任务、
 #    包含目录缓存 refresh=false/true 的验证）
 $env:MOCK_WEBDAV_ROOT="$env:TEMP\davroot"
@@ -229,13 +235,14 @@ openlist-php/
 ├─ src/
 │  ├─ App.php            # 容器 + 路由分发 + CORS（对应 server/router.go）
 │  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）、Totp（RFC 6238）
-│  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav
+│  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav / Archive
 │  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、DriverRegistry
-│  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制）、Policy、SharingService、TaskService
+│  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制/缓存）、Policy、SharingService、TaskService、ArchiveService、IndexService
 │  ├─ Http/              # Request、Response、ApiException、MultipartParser
 │  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util、QrCode
 ├─ bin/worker.php        # 后台任务 worker（由 TaskService 自动拉起，或手动/cron 运行）
-├─ tests/                # unit.php、smoke.php、alias_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php
+├─ bin/indexer.php       # 搜索索引 worker（由 IndexService 自动拉起，或手动/cron 运行）
+├─ tests/                # unit.php、smoke.php、alias_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php
 ├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
 ├─ start.bat / start.sh
 └─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
@@ -269,8 +276,8 @@ PHP 版只移植了「核心文件服务 + 管理后台」这一层，以下功�
 
 - **驱动**：仅 Local、Alias（简化）、WebDav；其余 100+ 云存储/协议驱动（阿里云盘、115、百度网盘、S3、OneDrive、Google Drive、SFTP、FTP、SMB、Crypt、URLTree、OpenList 等）未移植。Docker 驱动列表里只会出现这三个；
 - **任务系统**：后台任务队列仅覆盖 `upload`、`copy`、`move`（`x_php_tasks` 表 + `bin/worker.php`，创建任务时通过 `popen`/`exec` 自动拉起；若 PHP 禁用了这些函数，可用 cron 定时执行 `php bin/worker.php`）。`fs/move`、`fs/copy` 返回 `{message, tasks}` 并异步执行；上传加 `As-Task: true` 会入队。`offline_download`、`decompress`、`seed_*` 任务组只提供空的列表/操作接口；取消是协作式的（排队中的任务立即取消，运行中的大目录复制/移动无法中途打断），进度只有 0→100 两档，失败后可 `retry`；
-- **搜索**：`fs/search` 为实时递归遍历（最多 3000 个节点、深度 10），不是全文索引；`search_index` 相关接口/索引构建未实现；
-- **压缩包**：archive meta/list/decompress、`/ad`、`/ap`、`/ae` 未实现；
+- **搜索**：SQLite FTS5 索引已实现（见上），但 `search_index` 的 `bleve`/`meilisearch` 选项在 PHP 版中同样使用内置 FTS；不会在写入时自动更新索引，需要在后台手动 `build`/`update`（或 cron 定时运行 `php bin/indexer.php --data=<数据目录> --mode=build`）；索引 worker 与其他 worker 一样依赖 `popen`/`exec` 自动拉起；
+- **压缩包**：支持 zip、tar、tar.gz、tgz 的预览与解压；**rar、7z 等格式不支持**（原生 `archive` 驱动提取、在线转码播放等也未实现）；加密 zip 只能依赖系统 libzip 能力（AES 加密通常不支持）；`/ad` 与 `/ae` 行为相同（内部解压提取）；
 - **协议服务端**：WebDAV 服务端 `/dav` 已实现常用方法（但 `LOCK` 只返回/记录锁令牌、不做严格锁冲突拦截，`PROPPATCH` 不持久化属性，未实现每用户 `webdav_policy` 的 302/proxy URL 分流）；S3 服务端 `/s3`、FTP/SFTP、Emby(`/@emby`)、Subsonic(`/@rest`)、MCP 均未实现；
 - **多媒体**：媒体库、海报刮削、转码、播放进度、种子/torrent/seed、离线下载均未实现；
 - **分片上传**：`/api/fs/multipart/*`、`get_direct_upload_info` 未实现（官方前端在文件较小时走 `fs/form`；大文件默认可能尝试分片上传，取决于前端设置）；

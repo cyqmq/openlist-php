@@ -29,7 +29,7 @@ final class TaskService
     ];
 
     /** Task types actually executed by the PHP worker. */
-    public const RUNNABLE_TYPES = ['upload', 'copy', 'move'];
+    public const RUNNABLE_TYPES = ['upload', 'copy', 'move', 'decompress'];
 
     private App $app;
     /** @var array<int,array<string,mixed>|null> */
@@ -237,7 +237,7 @@ final class TaskService
         if (!is_array($payload)) {
             $payload = [];
         }
-        $statusText = $type === 'copy' ? 'copying' : ($type === 'move' ? 'moving' : 'uploading');
+        $statusText = $type === 'copy' ? 'copying' : ($type === 'move' ? 'moving' : ($type === 'decompress' ? 'decompressing' : 'uploading'));
         $store->updateTask($id, ['status' => $statusText, 'state' => 'running', 'error' => '']);
         try {
             $fresh = $store->taskById($id);
@@ -263,6 +263,16 @@ final class TaskService
                             @unlink((string) $payload['tmp_file']);
                         }
                     }
+                    break;
+                case 'decompress':
+                    (new ArchiveService($this->app))->decompress(
+                        (string) $payload['src'],
+                        (string) $payload['dst_dir'],
+                        (string) ($payload['inner_path'] ?? '/'),
+                        !empty($payload['put_into_new_dir']),
+                        !empty($payload['overwrite']),
+                        (string) ($payload['archive_pass'] ?? '')
+                    );
                     break;
                 default:
                     throw new \RuntimeException('task type not supported by the PHP port: ' . $type);

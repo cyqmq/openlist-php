@@ -8,6 +8,7 @@ use OpenList\App;
 use OpenList\Auth\Users;
 use OpenList\Driver\DriverRegistry;
 use OpenList\Fs\Fs;
+use OpenList\Fs\IndexService;
 use OpenList\Fs\Obj;
 use OpenList\Fs\Policy;
 use OpenList\Fs\Types;
@@ -322,7 +323,18 @@ final class FsController
         }
         $user = $this->app->user;
         $reqParent = $this->joinUserPath($user, $parent);
-        $this->requireAccess($user, $this->app->fs->nearestMeta($reqParent), $reqParent, $request->str('password'));
+        $searchPassword = $request->str('password');
+        $this->requireAccess($user, $this->app->fs->nearestMeta($reqParent), $reqParent, $searchPassword);
+        if ($this->app->settings->get('search_index', 'none') !== 'none') {
+            [$nodes, $total] = (new IndexService($this->app))->search($user, $reqParent, $keywords, $scope, $page, $perPage, $searchPassword);
+            $content = [];
+            foreach ($nodes as $n) {
+                $n['is_dir'] = (bool) $n['is_dir'];
+                $n['type'] = Types::objType((string) $n['name'], (bool) $n['is_dir']);
+                $content[] = $n;
+            }
+            return Response::json(['content' => $content, 'total' => $total]);
+        }
         $terms = preg_split('/\s+/u', strtolower($keywords), -1, PREG_SPLIT_NO_EMPTY) ?: [];
         $queue = [[$reqParent, 0]];
         $found = [];
