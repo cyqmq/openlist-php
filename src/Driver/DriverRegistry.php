@@ -21,6 +21,7 @@ final class DriverRegistry
         'YandexDisk' => YandexDiskDriver::class,
         'Onedrive' => OneDriveDriver::class,
         'Cloudreve' => CloudreveDriver::class,
+        '123 Open' => Open123Driver::class,
     ];
 
     /** @return array<int,string> */

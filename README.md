@@ -28,7 +28,7 @@
 | 管理后台 | `admin/storage/*`（增删改查、启停、load_all）、`admin/user/*`、`admin/driver/list|names|info`、`admin/setting/list|get|save|default|delete|reset_token` |
 | 公共接口 | `/ping`、`/robots.txt`、`/manifest.json`、`/favicon.ico`、`api/public/settings`、`init_status`、`init/setup`、`offline_download_tools`（空列表）、`archive_extensions`（`["zip","tar","tar.gz","tgz"]`）、`media_status`（禁用）、`plugins`（空列表）等 |
 | 前端 | 官方 OpenList-Frontend v4.2.10 构建产物；`index.html` 按 OpenList 的规则注入站点标题、图标、主色、`base_path`、自定义 head/body |
-| 驱动 | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（多路径 key 映射 + 冲突策略：读 `first/random/all`；写/上传 `disabled/first/deterministic/deterministic_or_all/all/all_strict`，上传另支持 `random/quota/quota_strict`；`file_consistency_check`/下载并发等高级项仍未生效）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传）、**AList V3**（按原版 `drivers/alist_v3` 移植：通过远端 `/api` 挂载 AList V3 / OpenList（Go 版与 PHP 版均可）；自动登录、令牌重试、meta_password、透传 IP/UA、上传/复制/移动/重命名/删除/建目录；`forward_archive_requests` 暂仅保存）、**S3**（按原版 `drivers/s3` 移植：纯 curl + 自实现 AWS SigV4，支持 path-style/虚拟主机风格、ListObjects v1/v2、预签名下载链接、`custom_host`/`remove_bucket`/`add_filename_to_disposition`、session_token、目录占位 `.openlist`、CopyObject 实现文件/目录复制/移动/重命名、递归删除；大于 5GB 分片复制/上传与 Doge 临时凭证暂未实现）、**YandexDisk**（按原版 `drivers/yandex_disk` 移植：Yandex Disk REST API，在线 API / 本地 OAuth 刷新 refresh_token、遇到 UnauthorizedError 自动刷新并重试、分页列目录、排序、下载/上传链接、建目录/移动/重命名/复制/递归删除、`root_folder_path`；轮换后的 token 仅保存在当前存储实例内存中，未写回驱动存储表）、**Onedrive**（按原版 `drivers/onedrive` 移植：Microsoft Graph / OneDrive & SharePoint，在线 API / 本地 OAuth v2 刷新 refresh_token、InvalidAuthenticationToken 自动刷新重试、分页列目录、downloadUrl + custom_host、mkdir/move/rename/copy/delete、小文件 `/content` 上传 + 大于 4MB 的 `createUploadSession` 分块上传（chunk_size MB）、磁盘配额 details；轮换后的 token 同样仅保存在内存，直接上传工具仅保留开关）、**Cloudreve**（按原版 `drivers/cloudreve` 移植 Cloudreve V3 `/api/v3`：Cookie 会话登录与 401 自动重新登录、目录列表、缩略图与文件夹大小（`enable_thumb_and_folder_size`）、下载链接、建目录/移动/重命名/复制/删除、空文件创建、上传会话及 local/remote/onedrive/s3 四种上传策略（自动测试覆盖 local 分片）、存储用量 details；登录验证码（需外部 OCR）不支持） |
+| 驱动 | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（多路径 key 映射 + 冲突策略：读 `first/random/all`；写/上传 `disabled/first/deterministic/deterministic_or_all/all/all_strict`，上传另支持 `random/quota/quota_strict`；`file_consistency_check`/下载并发等高级项仍未生效）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传）、**AList V3**（按原版 `drivers/alist_v3` 移植：通过远端 `/api` 挂载 AList V3 / OpenList（Go 版与 PHP 版均可）；自动登录、令牌重试、meta_password、透传 IP/UA、上传/复制/移动/重命名/删除/建目录；`forward_archive_requests` 暂仅保存）、**S3**（按原版 `drivers/s3` 移植：纯 curl + 自实现 AWS SigV4，支持 path-style/虚拟主机风格、ListObjects v1/v2、预签名下载链接、`custom_host`/`remove_bucket`/`add_filename_to_disposition`、session_token、目录占位 `.openlist`、CopyObject 实现文件/目录复制/移动/重命名、递归删除；大于 5GB 分片复制/上传与 Doge 临时凭证暂未实现）、**YandexDisk**（按原版 `drivers/yandex_disk` 移植：Yandex Disk REST API，在线 API / 本地 OAuth 刷新 refresh_token、遇到 UnauthorizedError 自动刷新并重试、分页列目录、排序、下载/上传链接、建目录/移动/重命名/复制/递归删除、`root_folder_path`；轮换后的 token 仅保存在当前存储实例内存中，未写回驱动存储表）、**Onedrive**（按原版 `drivers/onedrive` 移植：Microsoft Graph / OneDrive & SharePoint，在线 API / 本地 OAuth v2 刷新 refresh_token、InvalidAuthenticationToken 自动刷新重试、分页列目录、downloadUrl + custom_host、mkdir/move/rename/copy/delete、小文件 `/content` 上传 + 大于 4MB 的 `createUploadSession` 分块上传（chunk_size MB）、磁盘配额 details；轮换后的 token 同样仅保存在内存，直接上传工具仅保留开关）、**Cloudreve**（按原版 `drivers/cloudreve` 移植 Cloudreve V3 `/api/v3`：Cookie 会话登录与 401 自动重新登录、目录列表、缩略图与文件夹大小（`enable_thumb_and_folder_size`）、下载链接、建目录/移动/重命名/复制/删除、空文件创建、上传会话及 local/remote/onedrive/s3 四种上传策略（自动测试覆盖 local 分片）、存储用量 details；登录验证码（需外部 OCR）不支持）、**123 Open**（按原版 `drivers/123_open` 移植 123 云盘开放平台 API：在线 API / 开发者 ClientID+Secret 刷新 token、接口返回 401 时强制刷新并重试、`root_folder_id` 路径解析、分页列表、下载/直链（`DirectLink` 及 `auth_key` MD5 签名）、建目录/移动/重命名/秒传复制/回收站删除、SHA1/MD5 秒传 + 分片上传（multipart slice）+ upload_complete 轮询、配额 details；下载链接缓存与 token 持久化未实现） |
 | 缓存 | 目录缓存（对 `no_cache=false` 的驱动生效，如 WebDav）：按 `cache_expiration`（分钟）与 `custom_cache_policies`（`pattern:minutes`，支持 `*`/`**`/`?`）缓存到 `data/cache/dir_*.json`；写操作自动清除对应存储缓存；`fs/list` 带 `refresh=true` 跳过缓存。链接缓存、缩略图仍未实现 |
 
 ### 数据层兼容性
@@ -268,6 +268,13 @@ php tests/onedrive_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:525
 $env:MOCK_CLOUDREVE_STATE="$env:TEMP\mock-cloudreve-state"
 php -S 127.0.0.1:5252 tests/mock_cloudreve.php
 php tests/cloudreve_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5252
+
+# 11) 123 Open 云盘驱动测试（33 项断言：对 mock 123 API 验证在线刷新 token、API 401 强制刷新重试、
+#     root_folder_id 路径解析、分片上传/SHA1+MD5 秒传复制、下载/直链 auth_key 签名、
+#     目录/文件移动重命名回收站删除、配额 details 与错误场景）
+$env:MOCK_123OPEN_STATE="$env:TEMP\mock-123open-state"
+php -S 127.0.0.1:5253 tests/mock_123open.php
+php tests/open123_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5253
 ```
 
 > S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器（`PUT/DELETE bucket` 返回 501 `NotImplemented`，与原版 fake S3 一致）。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。当前不支持流式 SigV4 分块签名（`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`，返回 501），单次 PUT 与 UploadPart 会在内存中缓冲请求体；大文件建议客户端使用分片上传，并适当调大 `memory_limit`/`post_max_size`。
@@ -298,13 +305,13 @@ openlist-php/
 │  ├─ App.php            # 容器 + 路由分发 + CORS（对应 server/router.go）
 │  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）、Totp（RFC 6238）
 │  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav / Archive / S3Server
-│  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、AlistV3、S3、YandexDisk、OneDrive、Cloudreve、DriverRegistry
+│  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、AlistV3、S3、YandexDisk、OneDrive、Cloudreve、Open123、DriverRegistry
 │  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制/缓存）、Policy、SharingService、TaskService、ArchiveService、IndexService
 │  ├─ Http/              # Request、Response、ApiException、MultipartParser
 │  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util、QrCode、S3Auth
 ├─ bin/worker.php        # 后台任务 worker（由 TaskService 自动拉起，或手动/cron 运行）
 ├─ bin/indexer.php       # 搜索索引 worker（由 IndexService 自动拉起，或手动/cron 运行）
-├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php、mock_s3.php、priority2_s3_smoke.php、s3_server_smoke.php、mock_yandex.php、yandex_smoke.php、mock_onedrive.php、onedrive_smoke.php、mock_cloudreve.php、cloudreve_smoke.php
+├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php、mock_s3.php、priority2_s3_smoke.php、s3_server_smoke.php、mock_yandex.php、yandex_smoke.php、mock_onedrive.php、onedrive_smoke.php、mock_cloudreve.php、cloudreve_smoke.php、mock_123open.php、open123_smoke.php
 ├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
 ├─ start.bat / start.sh
 └─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
@@ -335,6 +342,7 @@ openlist-php/
 | `src/Driver/YandexDiskDriver.php` | `drivers/yandex_disk` |
 | `src/Driver/OneDriveDriver.php` | `drivers/onedrive`（未实现 direct upload 工具与 token 持久化） |
 | `src/Driver/CloudreveDriver.php` | `drivers/cloudreve`（V3 API；验证码登录暂不支持） |
+| `src/Driver/Open123Driver.php` | `drivers/123_open`（开放平台 API；token 不回写、无 QPS 令牌桶/并发上传） |
 
 ---
 
@@ -342,7 +350,7 @@ openlist-php/
 
 PHP 版只移植了「核心文件服务 + 管理后台」这一层，以下功能**未实现**：
 
-- **驱动**：已移植 Local、Alias、WebDav，以及参考原项目移植的 AList V3（把远端 AList V3 / OpenList 挂载为存储）、S3（AWS S3 兼容对象存储客户端）、YandexDisk（Yandex Disk REST 云盘）、Onedrive（Microsoft Graph OneDrive/SharePoint）、Cloudreve（V3 API）；其余云存储/协议驱动（阿里云盘、115/123、百度网盘、Google Drive、Cloudreve V4、SFTP、FTP、SMB、Crypt、URLTree 等）仍未移植；S3 驱动暂不支持大于 5GB 的分片复制/上传与 Doge 临时凭证；YandexDisk/Onedrive 轮换后的 token 不回写数据库；OneDrive 的 `enable_direct_upload` 仅保存不生效；Cloudreve 登录验证码（需外部 OCR）不支持，其 remote/onedrive/s3 上传策略已按原版实现但自动测试仅覆盖 local 策略；
+- **驱动**：已移植 Local、Alias、WebDav，以及参考原项目移植的 AList V3（把远端 AList V3 / OpenList 挂载为存储）、S3（AWS S3 兼容对象存储客户端）、YandexDisk（Yandex Disk REST 云盘）、Onedrive（Microsoft Graph OneDrive/SharePoint）、Cloudreve（V3 API）、123 Open（123 云盘开放平台）；其余云存储/协议驱动（阿里云盘、115、百度网盘、Google Drive、Cloudreve V4、SFTP、FTP、SMB、Crypt、URLTree 等）仍未移植；S3 驱动暂不支持大于 5GB 的分片复制/上传与 Doge 临时凭证；YandexDisk/Onedrive/123 Open 轮换后的 token 不回写数据库；OneDrive 的 `enable_direct_upload` 仅保存不生效；Cloudreve 登录验证码（需外部 OCR）不支持，其 remote/onedrive/s3 上传策略已按原版实现但自动测试仅覆盖 local 策略；123 Open 复制目录不支持（与原版一致），上传为顺序分片、未实现 QPS 限流令牌桶与链接缓存；
 - **任务系统**：后台任务队列覆盖 `upload`、`copy`、`move`、`decompress`（`x_php_tasks` 表 + `bin/worker.php`，创建任务时通过 `popen`/`exec` 自动拉起；若 PHP 禁用了这些函数，可用 cron 定时执行 `php bin/worker.php`）。`fs/move`、`fs/copy`、`fs/archive/decompress` 返回任务并异步执行；上传加 `As-Task: true` 会入队。`offline_download`、`seed_*` 任务组只提供空的列表/操作接口；取消是协作式的（排队中的任务立即取消，运行中的大目录复制/移动无法中途打断），进度只有 0→100 两档，失败后可 `retry`；
 - **搜索**：SQLite FTS5 索引已实现（见上），但 `search_index` 的 `bleve`/`meilisearch` 选项在 PHP 版中同样使用内置 FTS；不会在写入时自动更新索引，需要在后台手动 `build`/`update`（或 cron 定时运行 `php bin/indexer.php --data=<数据目录> --mode=build`）；索引 worker 与其他 worker 一样依赖 `popen`/`exec` 自动拉起；
 - **压缩包**：支持 zip、tar、tar.gz、tgz 的预览与解压；**rar、7z 等格式不支持**（原生 `archive` 驱动提取、在线转码播放等也未实现）；加密 zip 只能依赖系统 libzip 能力（AES 加密通常不支持）；`/ad` 与 `/ae` 行为相同（内部解压提取）；
