@@ -63,6 +63,7 @@ final class MediaService
             "description" TEXT DEFAULT \'\',
             "year" INTEGER DEFAULT 0,
             "rating" REAL DEFAULT 0,
+            "poster" TEXT DEFAULT \'\',
             "full_path" TEXT NOT NULL UNIQUE,
             "folder_path" TEXT NOT NULL,
             "modified" INTEGER DEFAULT 0,
@@ -75,7 +76,7 @@ final class MediaService
         foreach ($this->pdo->query('PRAGMA table_info("' . $p . 'media_items")')->fetchAll() as $ci) {
             $cols[(string) $ci['name']] = true;
         }
-        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0'] as $col => $decl) {
+        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0', 'poster' => "TEXT DEFAULT ''"] as $col => $decl) {
             if (!isset($cols[$col])) {
                 try {
                     $this->pdo->exec('ALTER TABLE "' . $p . 'media_items" ADD COLUMN "' . $col . '" ' . $decl);
@@ -133,6 +134,7 @@ final class MediaService
             'description' => (string) ($r['description'] ?? ''),
             'year' => (int) ($r['year'] ?? 0),
             'rating' => (float) ($r['rating'] ?? 0),
+            'poster' => (string) ($r['poster'] ?? ''),
             'full_path' => (string) $r['full_path'],
             'folder_path' => (string) $r['folder_path'],
             'modified' => Util::rfc3339((int) ($r['modified'] ?? 0)),
@@ -426,51 +428,111 @@ final class MediaService
     {
         $items = $this->items($mediaType !== null && $mediaType !== '' ? $mediaType : null, 1, 200, '', $scanPathId, '', true)['content'];
         $scraped = 0;
-        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "updated_at" = ? WHERE "id" = ?');
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "poster" = ?, "updated_at" = ? WHERE "id" = ?');
+        $tmdbKey = trim($this->app->settings->get('media_tmdb_key', ''));
         foreach ($items as $item) {
             $full = (string) $item['full_path'];
             $nfoPath = Path::join(Path::dir($full), pathinfo((string) $item['file_name'], PATHINFO_FILENAME) . '.nfo');
             $raw = $this->readVirtualFile($nfoPath);
-            if ($raw === null || trim($raw) === '') {
-                continue;
-            }
-            $title = $desc = '';
+            $title = $desc = $poster = '';
             $year = 0;
             $rating = 0.0;
-            $prev = libxml_use_internal_errors(true);
-            $dom = new \DOMDocument();
-            $ok = $dom->loadXML($raw, LIBXML_NONET);
-            libxml_clear_errors();
-            libxml_use_internal_errors($prev);
-            if ($ok) {
-                $xp = new \DOMXPath($dom);
-                $get = static function (string $name) use ($xp): string {
-                    $n = $xp->query('//*[local-name()="' . $name . '"]');
-                    return $n !== false && $n->length > 0 ? trim($n->item(0)->textContent) : '';
-                };
-                $title = $get('title');
-                $desc = $get('plot') !== '' ? $get('plot') : $get('outline');
-                $y = $get('year');
-                if ($y !== '' && is_numeric($y)) {
-                    $year = (int) $y;
-                }
-                $rt = $get('rating');
-                if ($rt !== '' && is_numeric($rt)) {
-                    $rating = (float) $rt;
+            $scrapedAny = false;
+            if ($raw !== null && trim($raw) !== '') {
+                $prev = libxml_use_internal_errors(true);
+                $dom = new \DOMDocument();
+                $ok = $dom->loadXML($raw, LIBXML_NONET);
+                libxml_clear_errors();
+                libxml_use_internal_errors($prev);
+                if ($ok) {
+                    $xp = new \DOMXPath($dom);
+                    $get = static function (string $name) use ($xp): string {
+                        $n = $xp->query('//*[local-name()="' . $name . '"]');
+                        return $n !== false && $n->length > 0 ? trim($n->item(0)->textContent) : '';
+                    };
+                    $title = $get('title');
+                    $desc = $get('plot') !== '' ? $get('plot') : $get('outline');
+                    $y = $get('year');
+                    if ($y !== '' && is_numeric($y)) {
+                        $year = (int) $y;
+                    }
+                    $rt = $get('rating');
+                    if ($rt !== '' && is_numeric($rt)) {
+                        $rating = (float) $rt;
+                    }
+                    $scrapedAny = ($title !== '' || $desc !== '' || $year > 0 || $rating > 0.0);
                 }
             }
-            if ($title === '' && $desc === '' && $year === 0 && $rating === 0.0) {
+            if (!$scrapedAny && $tmdbKey !== '' && ($item['media_type'] ?? '') === 'video') {
+                $tmdb = $this->fetchTmdb((string) $item['title'], $tmdbKey);
+                if ($tmdb !== null) {
+                    $title = $tmdb['title'];
+                    $desc = $tmdb['description'];
+                    $year = $tmdb['year'];
+                    $rating = $tmdb['rating'];
+                    $poster = $tmdb['poster'];
+                    $scrapedAny = true;
+                }
+            }
+            if (!$scrapedAny) {
                 continue;
             }
             if ($title === '') {
                 $title = (string) $item['title'];
             }
-            $upd->execute([$title, $desc, $year, $rating, time(), (int) $item['id']]);
+            $upd->execute([$title, $desc, $year, $rating, $poster, time(), (int) $item['id']]);
             $scraped++;
         }
         $res = ['total' => count($items), 'scraped' => $scraped];
         $this->app->settings->set('media_scrape_stats', (string) json_encode($res + ['updated_at' => time()]));
         return $res;
+    }
+
+    /**
+     * Query TMDB movie search (https://{api_url}/3/search/movie).
+     *
+     * @return array{title:string,description:string,year:int,rating:float,poster:string}|null
+     */
+    private function fetchTmdb(string $query, string $apiKey): ?array
+    {
+        $base = trim($this->app->settings->get('media_tmdb_api_url', 'api.themoviedb.org'));
+        if ($base === '') {
+            return null;
+        }
+        if (!preg_match('#^https?://#i', $base)) {
+            $base = 'https://' . $base;
+        }
+        $base = rtrim($base, '/');
+        $lang = $this->app->settings->get('media_scrape_language', 'zh-CN');
+        $url = $base . '/3/search/movie?' . http_build_query([
+            'api_key' => $apiKey, 'query' => $query, 'language' => $lang,
+        ], '', '&', PHP_QUERY_RFC3986);
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_HTTPHEADER => ['Accept: application/json']]);
+        $out = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if ($out === false || $status >= 400) {
+            return null;
+        }
+        $json = json_decode((string) $out, true);
+        $first = is_array($json) ? ($json['results'][0] ?? null) : null;
+        if (!is_array($first)) {
+            return null;
+        }
+        $year = 0;
+        $date = (string) ($first['release_date'] ?? '');
+        if (preg_match('/^(\d{4})/', $date, $m)) {
+            $year = (int) $m[1];
+        }
+        $poster = !empty($first['poster_path']) ? 'https://image.tmdb.org/t/p/w500' . (string) $first['poster_path'] : '';
+        return [
+            'title' => (string) ($first['title'] ?? $query),
+            'description' => (string) ($first['overview'] ?? ''),
+            'year' => $year,
+            'rating' => (float) ($first['vote_average'] ?? 0),
+            'poster' => $poster,
+        ];
     }
 
     public function clearScrape(?string $mediaType = null): void
@@ -483,7 +545,7 @@ final class MediaService
             $st->execute([$type]);
             $rows = $st->fetchAll();
         }
-        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = \'\', "year" = 0, "rating" = 0, "updated_at" = ? WHERE "id" = ?');
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = \'\', "year" = 0, "rating" = 0, "poster" = \'\', "updated_at" = ? WHERE "id" = ?');
         foreach ($rows as $r) {
             $upd->execute([(string) preg_replace('/\.[^.]+$/', '', (string) $r['file_name']), time(), (int) $r['id']]);
         }
