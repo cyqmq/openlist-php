@@ -265,6 +265,9 @@ final class MediaController
             'updated_at' => time(),
         ];
         $this->app->settings->set('media_scan_progress', (string) json_encode($progress, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        if ($this->app->settings->getBool('media_strm_on_scan')) {
+            $this->generateStrm($request);
+        }
         return Response::json($res);
     }
 
@@ -319,5 +322,107 @@ final class MediaController
     {
         $this->service()->clearItems();
         return Response::json(null);
+    }
+
+    private function signedUrl(Request $request, string $path): string
+    {
+        $sign = $this->app->sign->sign($path);
+        return $this->app->apiUrl($request) . '/p' . Path::encodePath($path) . '?sign=' . rawurlencode($sign);
+    }
+
+    /** GET /api/fs/media/strm?id=... */
+    public function getStrm(Request $request): Response
+    {
+        $this->requireEnabled();
+        $item = $this->service()->item($request->int('id', 0));
+        if ($item === null || $item['hidden']) {
+            return Response::error('resource not found', 404);
+        }
+        return Response::raw($this->signedUrl($request, (string) $item['full_path']) . "\n", 'text/plain; charset=utf-8');
+    }
+
+    private function ensureDir(string $path): void
+    {
+        $path = Path::fixAndClean($path);
+        if ($path === '/') {
+            return;
+        }
+        try {
+            $node = $this->app->fs->rawGet($path);
+            if ($node->isDir) {
+                return;
+            }
+        } catch (\Throwable) {
+        }
+        $parent = Path::dir($path);
+        if ($parent !== $path) {
+            $this->ensureDir($parent);
+        }
+        $this->app->fs->rawMakeDir($path);
+    }
+
+    /** POST /api/admin/media/strm/generate */
+    public function generateStrm(Request $request): Response
+    {
+        $mediaType = $request->str('media_type');
+        $scanPathId = $request->int('scan_path_id', 0);
+        $sameDir = $this->app->settings->getBool('media_strm_same_dir');
+        $outputPath = Path::fixAndClean($this->app->settings->get('media_strm_path', '/imgs') ?: '/imgs');
+        $overwrite = $this->app->settings->getBool('media_strm_overwrite');
+        if (!$sameDir) {
+            try {
+                $node = $this->app->fs->rawGet($outputPath);
+                if (!$node->isDir) {
+                    return Response::error('STRM output path is not a directory', 400);
+                }
+            } catch (\Throwable) {
+                // allow creating the output directory when its parent exists
+                try {
+                    $this->ensureDir($outputPath);
+                } catch (\Throwable) {
+                    return Response::error('invalid STRM output path', 400);
+                }
+            }
+        }
+        $items = $this->service()->items($mediaType !== '' ? $mediaType : null, 1, 200, '', $scanPathId, '')['content'];
+        $written = 0;
+        foreach ($items as $item) {
+            $full = (string) $item['full_path'];
+            $baseName = pathinfo((string) $item['file_name'], PATHINFO_FILENAME) . '.strm';
+            $dir = $sameDir ? (string) $item['folder_path'] : Path::join($outputPath, ltrim((string) $item['folder_path'], '/'));
+            $target = Path::join($dir, $baseName);
+            $exists = false;
+            try {
+                $this->app->fs->rawGet($target);
+                $exists = true;
+            } catch (\Throwable) {
+            }
+            if ($exists && !$overwrite) {
+                continue;
+            }
+            $url = $this->signedUrl($request, $full);
+            $template = $this->app->settings->get('media_strm_template', '');
+            $content = $template !== '' ? str_replace(['{{url}}', '$url'], $url, $template) : $url;
+            if (!str_ends_with($content, "\n")) {
+                $content .= "\n";
+            }
+            $tmp = tempnam($this->app->config->tempDir, 'olstrm_');
+            if ($tmp === false) {
+                continue;
+            }
+            file_put_contents($tmp, $content);
+            try {
+                if (!$sameDir) {
+                    $this->ensureDir(Path::dir($target));
+                }
+                $this->app->fs->rawPut(Path::dir($target), Path::base($target), $tmp, time());
+                $written++;
+            } catch (\Throwable) {
+                // skip individual failures, keep generating the rest
+            } finally {
+                @unlink($tmp);
+            }
+        }
+        return Response::json(['written' => $written, 'path' => $sameDir ? 'same dir as media files' : $outputPath]);
     }
 }

@@ -147,6 +147,36 @@ $streamUrl = (string) ($r['json']['data']['url'] ?? '');
 $dl = $streamUrl !== '' ? mreq('GET', $streamUrl) : null;
 mcheck(($r['json']['code'] ?? 0) === 200 && str_contains($streamUrl, '/p/media/video/movie.mp4?sign=') && $dl !== null && $dl['status'] === 200 && $dl['body'] === 'fake mp4 video data', 'media stream_url produces signed /p link that streams the file', ['resp' => $r['json'] ?? $r['body'], 'url' => $streamUrl]);
 
+$r = mapi('GET', '/api/fs/media/strm?id=' . $videoId);
+$strmBody = trim($r['body']);
+mcheck(str_contains($strmBody, '/p/media/video/movie.mp4?sign='), 'public media strm returns signed playback URL', $strmBody);
+
+mapi('POST', '/api/admin/setting/save', [
+    ['key' => 'media_strm_same_dir', 'value' => 'true'],
+    ['key' => 'media_strm_overwrite', 'value' => 'true'],
+]);
+$r = mapi('POST', '/api/admin/media/strm/generate', ['media_type' => 'video']);
+$movieStrm = @file_get_contents($fixture . '/video/movie.strm');
+$sampleStrm = @file_get_contents($fixture . '/video/sample.strm');
+$strmDl = ($movieStrm !== false && trim($movieStrm) !== '') ? mreq('GET', trim($movieStrm)) : null;
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['written'] ?? -1) === 2 && $movieStrm !== false && $sampleStrm !== false && str_contains((string) $movieStrm, '/p/media/video/movie.mp4?sign=') && str_contains((string) $sampleStrm, '/p/media/video/sample.MKV?sign=') && $strmDl !== null && $strmDl['body'] === 'fake mp4 video data', 'STRM generation in same-dir mode writes signed URL files next to media and they stream', ['resp' => $r['json'] ?? $r['body'], 'strm' => $movieStrm]);
+
+mapi('POST', '/api/admin/setting/save', [['key' => 'media_strm_overwrite', 'value' => 'false']]);
+$r = mapi('POST', '/api/admin/media/strm/generate', ['media_type' => 'video']);
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['written'] ?? -1) === 0, 'STRM generation skips existing files when overwrite=false', $r['json'] ?? $r['body']);
+
+mapi('POST', '/api/admin/setting/save', [
+    ['key' => 'media_strm_same_dir', 'value' => 'false'],
+    ['key' => 'media_strm_path', 'value' => '/media/strmout'],
+    ['key' => 'media_strm_overwrite', 'value' => 'true'],
+]);
+$r = mapi('POST', '/api/admin/media/strm/generate', ['media_type' => 'video']);
+$outStrm = @file_get_contents($fixture . '/strmout/media/video/movie.strm');
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['written'] ?? -1) === 2 && $outStrm !== false && str_contains((string) $outStrm, '/p/media/video/movie.mp4?sign='), 'STRM generation in output-dir mode creates directories and mirrors folder path', ['resp' => $r['json'] ?? $r['body'], 'file' => $outStrm]);
+
+$r = mreq('GET', $base . '/api/public/media_status');
+mcheck(($r['json']['data']['strm_path'] ?? '') === '/media/strmout' && ($r['json']['data']['strm_same_dir'] ?? true) === false, 'media_status reflects STRM settings', $r['json'] ?? $r['body']);
+
 echo "== Progress / favorites / resume ==\n";
 $r = mapi('POST', '/api/fs/media/progress', ['item_id' => $videoId, 'playback_position_ticks' => 500]);
 mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['playback_position_ticks'] ?? -1) === 500 && ($r['json']['data']['played'] ?? true) === false, 'save playback progress', $r['json'] ?? $r['body']);

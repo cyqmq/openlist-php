@@ -112,12 +112,13 @@ final class PublicController
     {
         $enabled = $this->app->settings->getBool('media_enabled');
         $thumb = $this->app->settings->get('media_thumbnail_path', '/imgs');
+        $strmPath = $this->app->settings->get('media_strm_path', '/imgs');
         return Response::json([
             'enabled' => $enabled,
             'types' => $enabled ? ['video', 'music', 'image', 'book'] : [],
-            'strm_path' => $thumb !== '' ? $thumb : '/imgs',
-            'strm_on_scan' => false,
-            'strm_same_dir' => false,
+            'strm_path' => $strmPath !== '' ? $strmPath : '/imgs',
+            'strm_on_scan' => $this->app->settings->getBool('media_strm_on_scan'),
+            'strm_same_dir' => $this->app->settings->getBool('media_strm_same_dir'),
             'thumb_path' => $thumb !== '' ? $thumb : '/imgs',
             'version' => Settings::VERSION_STRING,
             'proxy_cover' => false,

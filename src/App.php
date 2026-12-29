@@ -185,6 +185,7 @@ final class App
             '/api/fs/media/folders' => [['GET'], 'auth', MediaController::class . '::folders'],
             '/api/fs/media/scan_paths' => [['GET'], 'auth', MediaController::class . '::publicScanPaths'],
             '/api/fs/media/stream_url' => [['GET'], 'auth', MediaController::class . '::streamUrl'],
+            '/api/fs/media/strm' => [['GET'], 'auth', MediaController::class . '::getStrm'],
             '/api/fs/media/userdata' => [['GET'], 'auth', MediaController::class . '::userdata'],
             '/api/fs/media/progress' => [['GET', 'POST'], 'auth', null], // GET/POST handled dynamically below
             '/api/fs/media/favorite' => [['POST'], 'auth', MediaController::class . '::favorite'],
@@ -257,6 +258,7 @@ final class App
             '/api/admin/media/items/update' => [['POST'], 'admin', MediaController::class . '::updateItem'],
             '/api/admin/media/items/delete' => [['POST'], 'admin', MediaController::class . '::deleteItem'],
             '/api/admin/media/clear' => [['POST'], 'admin', MediaController::class . '::clearItems'],
+            '/api/admin/media/strm/generate' => [['POST'], 'admin', MediaController::class . '::generateStrm'],
         ];
     }
 
