@@ -23,6 +23,7 @@ final class DriverRegistry
         'Cloudreve' => CloudreveDriver::class,
         '123 Open' => Open123Driver::class,
         'GoogleDrive' => GoogleDriveDriver::class,
+        '115 Open' => Open115Driver::class,
     ];
 
     /** @return array<int,string> */

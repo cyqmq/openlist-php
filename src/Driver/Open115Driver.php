@@ -1,0 +1,539 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Driver;
+
+use OpenList\Fs\Obj;
+use OpenList\Support\Path;
+use OpenList\Support\Util;
+
+/**
+ * Port of drivers/115_open (115 Open Platform API + Aliyun OSS upload).
+ * Uses pure curl; token refresh on code 99 / 401*, root_folder_id path
+ * resolution, paginated listing, download URLs, folder/delete/move/copy/rename,
+ * rapid upload (status=2), two-way sign_check (status 6/7/8) and single-PUT OSS
+ * upload with callback headers. Hidden additions api_base/auth_base override
+ * https://proapi.115.com and https://passportapi.115.com for tests/proxies.
+ */
+final class Open115Driver extends AbstractDriver
+{
+    private string $apiBase = 'https://proapi.115.com';
+    private string $authBase = 'https://passportapi.115.com';
+    private string $rootId = '0';
+    private string $orderBy = '';
+    private string $orderDirection = 'asc';
+    private float $limitRate = 1.0;
+    private int $pageSize = 200;
+    private string $accessToken = '';
+    private string $refreshToken = '';
+    private int $lastRequestAt = 0;
+    /** @var array<string,array<string,mixed>> */
+    private array $infoCache = [];
+
+    public static function info(): array
+    {
+        return self::makeInfo('115 Open', [
+            'default_root' => '0',
+        ], [
+            ['name' => 'root_folder_id', 'type' => 'string', 'default' => '0', 'options' => '', 'required' => false, 'help' => 'Root folder ID, 0 is the drive root'],
+            ['name' => 'order_by', 'type' => 'select', 'default' => '', 'options' => 'file_name,file_size,user_utime,file_type', 'required' => false, 'help' => ''],
+            ['name' => 'order_direction', 'type' => 'select', 'default' => 'asc', 'options' => 'asc,desc', 'required' => false, 'help' => ''],
+            ['name' => 'limit_rate', 'type' => 'float', 'default' => '1', 'options' => '', 'required' => false, 'help' => 'limit all api request rate ([limit]r/1s)'],
+            ['name' => 'page_size', 'type' => 'number', 'default' => '200', 'options' => '', 'required' => false, 'help' => 'list api per page size of 115open driver'],
+            ['name' => 'access_token', 'type' => 'string', 'default' => '', 'options' => '', 'required' => true, 'help' => ''],
+            ['name' => 'refresh_token', 'type' => 'string', 'default' => '', 'options' => '', 'required' => true, 'help' => ''],
+        ]);
+    }
+
+    private static function toBool(mixed $v, bool $default = false): bool
+    {
+        if ($v === null || $v === '') {
+            return $default;
+        }
+        if (is_bool($v)) {
+            return $v;
+        }
+        return in_array(strtolower((string) $v), ['1', 'true', 'yes', 'on'], true);
+    }
+
+    public function init(array $storage): void
+    {
+        parent::init($storage);
+        if (!function_exists('curl_init')) {
+            throw new \RuntimeException('The curl PHP extension is required for the 115 Open driver');
+        }
+        foreach (['api_base' => 'apiBase', 'auth_base' => 'authBase'] as $key => $prop) {
+            $v = trim((string) ($this->addition[$key] ?? ''));
+            if ($v !== '') {
+                $this->{$prop} = rtrim($v, '/');
+            }
+        }
+        $root = trim((string) ($this->addition['root_folder_id'] ?? '0'));
+        $this->rootId = $root !== '' ? $root : '0';
+        $this->orderBy = trim((string) ($this->addition['order_by'] ?? ''));
+        $dir = strtolower(trim((string) ($this->addition['order_direction'] ?? 'asc')));
+        $this->orderDirection = $dir === 'desc' ? 'desc' : 'asc';
+        $this->limitRate = (float) ($this->addition['limit_rate'] ?? 1);
+        $ps = (int) ($this->addition['page_size'] ?? 200);
+        if ($ps <= 0) {
+            $ps = 200;
+        } elseif ($ps > 1150) {
+            $ps = 1150;
+        }
+        $this->pageSize = $ps;
+        $this->accessToken = trim((string) ($this->addition['access_token'] ?? ''));
+        $this->refreshToken = trim((string) ($this->addition['refresh_token'] ?? ''));
+        if ($this->accessToken === '' && $this->refreshToken === '') {
+            throw new \RuntimeException('access token or refresh token is required');
+        }
+        if ($this->accessToken === '') {
+            $this->refreshToken();
+        }
+        // Validate token and trigger a refresh on 401/99.
+        $this->authRequest('GET', '/open/user/info');
+    }
+
+    /**
+     * @return array{status:int,headers:array<string,string>,body:string,json:mixed}
+     */
+    private function http(string $method, string $url, array $headers = [], ?string $body = null, ?string $uploadFile = null): array
+    {
+        $ch = curl_init($url);
+        $rh = [];
+        $opts = [
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_CONNECTTIMEOUT => 15,
+            CURLOPT_TIMEOUT => 300,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$rh): int {
+                $p = strpos($line, ':');
+                if ($p !== false) {
+                    $rh[strtolower(trim(substr($line, 0, $p)))] = trim(substr($line, $p + 1));
+                }
+                return strlen($line);
+            },
+        ];
+        if ($uploadFile !== null) {
+            $fh = @fopen($uploadFile, 'rb');
+            if ($fh === false) {
+                curl_close($ch);
+                throw new \RuntimeException('failed to open upload file');
+            }
+            $opts[CURLOPT_UPLOAD] = true;
+            $opts[CURLOPT_INFILE] = $fh;
+            $opts[CURLOPT_INFILESIZE] = (int) filesize($uploadFile);
+            $opts[CURLOPT_TIMEOUT] = 0;
+        } elseif ($body !== null) {
+            $opts[CURLOPT_POSTFIELDS] = $body;
+        }
+        curl_setopt_array($ch, $opts);
+        $out = curl_exec($ch);
+        $err = curl_error($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        if ($uploadFile !== null && isset($fh)) {
+            fclose($fh);
+        }
+        curl_close($ch);
+        if ($out === false) {
+            throw new \RuntimeException('115 request failed: ' . $err);
+        }
+        return ['status' => $status, 'headers' => $rh, 'body' => (string) $out, 'json' => json_decode((string) $out, true)];
+    }
+
+    private function throttle(): void
+    {
+        if ($this->limitRate <= 0) {
+            return;
+        }
+        $interval = 1.0 / $this->limitRate;
+        $now = microtime(true);
+        $wait = $this->lastRequestAt + $interval - $now;
+        if ($wait > 0) {
+            usleep((int) ($wait * 1000000));
+        }
+        $this->lastRequestAt = microtime(true);
+    }
+
+    private function refreshToken(): void
+    {
+        $resp = $this->http('POST', $this->authBase . '/open/refreshToken', [
+            'Content-Type: application/x-www-form-urlencoded',
+            'Accept: application/json',
+        ], http_build_query(['refresh_token' => $this->refreshToken], '', '&', PHP_QUERY_RFC3986));
+        $json = is_array($resp['json']) ? $resp['json'] : [];
+        $code = (int) ($json['code'] ?? -1);
+        if ($code !== 0 || !empty($json['error'])) {
+            throw new \RuntimeException('refresh token failed: ' . (string) ($json['message'] ?? ($json['error'] ?? 'unknown error')));
+        }
+        $data = is_array($json['data'] ?? null) ? $json['data'] : [];
+        $access = trim((string) ($data['access_token'] ?? ''));
+        $refresh = trim((string) ($data['refresh_token'] ?? ''));
+        if ($access === '' || $refresh === '') {
+            throw new \RuntimeException('invalid refresh token response');
+        }
+        $this->accessToken = $access;
+        $this->refreshToken = $refresh;
+    }
+
+    /**
+     * @param array<string,string|int> $form
+     * @param array<string,string|int> $query
+     * @return array<string,mixed> full response (state/code/message/data)
+     */
+    private function authRequest(string $method, string $path, array $form = [], array $query = [], bool $retried = false): array
+    {
+        $this->throttle();
+        $url = $this->apiBase . $path;
+        $query = array_filter($query, static fn ($v): bool => $v !== '' && $v !== null);
+        if ($query !== []) {
+            $url .= '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        }
+        $headers = ['Authorization: Bearer ' . $this->accessToken, 'Accept: application/json'];
+        $body = null;
+        if ($form !== []) {
+            $form = array_filter($form, static fn ($v): bool => $v !== '' && $v !== null);
+            $body = http_build_query($form, '', '&', PHP_QUERY_RFC3986);
+            $headers[] = 'Content-Type: application/x-www-form-urlencoded';
+        }
+        $res = $this->http($method, $url, $headers, $body);
+        $json = is_array($res['json']) ? $res['json'] : [];
+        $state = !empty($json['state']);
+        $code = (int) ($json['code'] ?? -1);
+        if (!$state) {
+            $codeStr = (string) $code;
+            if (!$retried && ($code === 99 || str_starts_with($codeStr, '401'))) {
+                $this->refreshToken();
+                return $this->authRequest($method, $path, $form, $query, true);
+            }
+            throw new \RuntimeException((string) ($json['message'] ?? ('115 api error, code: ' . $code)) . ' (' . $code . ')');
+        }
+        return $json;
+    }
+
+    /**
+     * @return array<int,array<string,mixed>>
+     */
+    private function getFiles(string $cid): array
+    {
+        $out = [];
+        $offset = 0;
+        for ($guard = 0; $guard < 10000; $guard++) {
+            $resp = $this->authRequest('GET', '/open/ufile/files', [], [
+                'cid' => $cid,
+                'limit' => $this->pageSize,
+                'offset' => $offset,
+                'asc' => $this->orderDirection === 'desc' ? '0' : '1',
+                'o' => $this->orderBy,
+                'show_dir' => '1',
+            ]);
+            $rows = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+            foreach ($rows as $f) {
+                if (is_array($f)) {
+                    $out[] = $f;
+                }
+            }
+            $count = (int) ($resp['count'] ?? 0);
+            $offset += $this->pageSize;
+            if (count($out) >= $count || count($rows) === 0) {
+                break;
+            }
+        }
+        return $out;
+    }
+
+    /** @param array<string,mixed> $f */
+    private function fileToObj(array $f, string $internalPath = ''): Obj
+    {
+        $obj = new Obj();
+        $obj->id = (string) ($f['fid'] ?? '');
+        $obj->name = (string) ($f['fn'] ?? '');
+        $obj->size = (int) ($f['fs'] ?? 0);
+        $obj->isDir = (string) ($f['fc'] ?? '1') === '0';
+        $obj->modified = (int) ($f['upt'] ?? 0);
+        $obj->created = (int) ($f['uppt'] ?? ($f['upt'] ?? 0));
+        $obj->thumb = (string) ($f['thumb'] ?? '');
+        $sha1 = strtolower((string) ($f['sha1'] ?? ''));
+        if (preg_match('/^[0-9a-f]{40}$/', $sha1)) {
+            $obj->hashInfo['sha1'] = $sha1;
+        }
+        $obj->path = $internalPath;
+        $obj->provider = '115 Open';
+        return $obj;
+    }
+
+    /** @return array<string,mixed> */
+    private function resolveInfo(string $internalPath): array
+    {
+        $internalPath = Path::fixAndClean('/' . ltrim($internalPath, '/'));
+        if ($internalPath === '/') {
+            return ['fid' => $this->rootId, 'fn' => '', 'fc' => '0', 'fs' => 0, 'pid' => ''];
+        }
+        if (isset($this->infoCache[$internalPath])) {
+            return $this->infoCache[$internalPath];
+        }
+        $parent = $this->rootId;
+        $curPath = '';
+        $info = null;
+        foreach (explode('/', trim($internalPath, '/')) as $seg) {
+            $curPath .= '/' . $seg;
+            if (isset($this->infoCache[$curPath])) {
+                $info = $this->infoCache[$curPath];
+                $parent = (string) $info['fid'];
+                continue;
+            }
+            $found = null;
+            foreach ($this->getFiles($parent) as $f) {
+                if ((string) ($f['fn'] ?? '') === $seg) {
+                    $found = $f;
+                    break;
+                }
+            }
+            if ($found === null) {
+                throw new \RuntimeException('object not found');
+            }
+            $this->infoCache[$curPath] = $found;
+            $info = $found;
+            $parent = (string) $found['fid'];
+        }
+        return $info ?? ['fid' => $this->rootId, 'fn' => '', 'fc' => '0', 'fs' => 0, 'pid' => ''];
+    }
+
+    private function resolveId(string $internalPath): string
+    {
+        return (string) ($this->resolveInfo($internalPath)['fid'] ?? '');
+    }
+
+    // ------------------------------------------------------------------
+    // Read
+    // ------------------------------------------------------------------
+
+    public function list(string $dir): array
+    {
+        $dir = Path::fixAndClean('/' . ltrim($dir, '/'));
+        if ($dir === '/') {
+            $parent = $this->rootId;
+        } else {
+            $info = $this->resolveInfo($dir);
+            if ((string) ($info['fc'] ?? '1') !== '0') {
+                throw new \RuntimeException('not a directory');
+            }
+            $parent = (string) $info['fid'];
+        }
+        $out = [];
+        foreach ($this->getFiles($parent) as $f) {
+            $name = (string) ($f['fn'] ?? '');
+            if ($name === '') {
+                continue;
+            }
+            $childPath = Path::join($dir, $name);
+            $this->infoCache[$childPath] = $f;
+            $out[] = $this->fileToObj($f, $childPath);
+        }
+        return $out;
+    }
+
+    public function get(string $path): Obj
+    {
+        $path = Path::fixAndClean('/' . ltrim($path, '/'));
+        if ($path === '/') {
+            $obj = Obj::dir('root', (int) ($this->storage['modified_ts'] ?? 0));
+            $obj->id = $this->rootId;
+            $obj->provider = '115 Open';
+            return $obj;
+        }
+        return $this->fileToObj($this->resolveInfo($path), $path);
+    }
+
+    public function link(string $path, Obj $file, array $args = []): array
+    {
+        $info = $this->resolveInfo($path);
+        $fid = (string) ($info['fid'] ?? '');
+        $pc = (string) ($info['pc'] ?? '');
+        if ($fid === '' || $pc === '') {
+            throw new \RuntimeException('missing pick_code');
+        }
+        $ua = trim((string) ($args['user_agent'] ?? ''));
+        if ($ua === '') {
+            $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+        }
+        $resp = $this->authRequest('POST', '/open/ufile/downurl', ['pick_code' => $pc]);
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $entry = is_array($data[$fid] ?? null) ? $data[$fid] : (is_array(reset($data)) ? reset($data) : []);
+        $url = (string) ($entry['url']['url'] ?? ($entry['url'] ?? ''));
+        if ($url === '') {
+            throw new \RuntimeException('empty download url');
+        }
+        return ['kind' => 'remote', 'url' => $url, 'headers' => ['User-Agent' => $ua], 'contentLength' => (int) ($info['fs'] ?? $file->size)];
+    }
+
+    // ------------------------------------------------------------------
+    // Write
+    // ------------------------------------------------------------------
+
+    public function makeDir(string $parentDir, string $name): void
+    {
+        $pid = $this->resolveId($parentDir);
+        $this->authRequest('POST', '/open/folder/add', ['pid' => $pid, 'file_name' => $name]);
+        $this->infoCache = [];
+    }
+
+    public function move(string $srcPath, string $dstDir, string $newName): void
+    {
+        $srcPath = Path::fixAndClean('/' . ltrim($srcPath, '/'));
+        $src = $this->resolveInfo($srcPath);
+        $to = $this->resolveId($dstDir);
+        $this->authRequest('POST', '/open/ufile/move', ['file_ids' => (string) $src['fid'], 'to_cid' => $to]);
+        $this->infoCache = [];
+        $base = Path::base($srcPath);
+        if ($newName !== '' && $newName !== $base) {
+            $this->rename(Path::join($dstDir, $base), $newName);
+        }
+    }
+
+    public function rename(string $path, string $newName): void
+    {
+        $id = $this->resolveId($path);
+        $this->authRequest('POST', '/open/ufile/update', ['file_id' => $id, 'file_name' => $newName]);
+        $this->infoCache = [];
+    }
+
+    public function copy(string $srcPath, string $dstDir, string $newName): void
+    {
+        $srcPath = Path::fixAndClean('/' . ltrim($srcPath, '/'));
+        $srcId = $this->resolveId($srcPath);
+        $dstId = $this->resolveId($dstDir);
+        $this->authRequest('POST', '/open/ufile/copy', ['pid' => $dstId, 'file_id' => $srcId, 'no_dupli' => '1']);
+        $this->infoCache = [];
+        $base = Path::base($srcPath);
+        if ($newName !== '' && $newName !== $base) {
+            $this->rename(Path::join($dstDir, $base), $newName);
+        }
+    }
+
+    public function remove(string $path, bool $isDir): void
+    {
+        $info = $this->resolveInfo($path);
+        $this->authRequest('POST', '/open/ufile/delete', [
+            'file_ids' => (string) $info['fid'],
+            'parent_id' => (string) ($info['pid'] ?? ''),
+        ]);
+        $this->infoCache = [];
+    }
+
+    /** @return array{callback:string,callback_var:string} */
+    private static function callbackOf(array $data): array
+    {
+        $cb = $data['callback'] ?? [];
+        if (is_array($cb) && array_is_list($cb)) {
+            $cb = $cb[0] ?? [];
+        }
+        if (!is_array($cb)) {
+            $cb = [];
+        }
+        return ['callback' => (string) ($cb['callback'] ?? ''), 'callback_var' => (string) ($cb['callback_var'] ?? '')];
+    }
+
+    public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
+    {
+        $dstId = $this->resolveId($dstDir);
+        $size = (int) filesize($sourceFile);
+        $sha1 = strtoupper((string) sha1_file($sourceFile));
+        $hashSize = min($size, 128 * 1024);
+        $fh = @fopen($sourceFile, 'rb');
+        if ($fh === false) {
+            throw new \RuntimeException('failed to open upload file');
+        }
+        $preData = $hashSize > 0 ? (string) fread($fh, $hashSize) : '';
+        $preSha1 = strtoupper((string) sha1($preData));
+        $initArgs = [
+            'file_name' => $name, 'file_size' => $size, 'target' => 'U_1_' . $dstId,
+            'fileid' => $sha1, 'preid' => $preSha1, 'pick_code' => '', 'topupload' => '',
+            'sign_key' => '', 'sign_val' => '',
+        ];
+        $init = $this->authRequest('POST', '/open/upload/init', $initArgs);
+        $data = is_array($init['data'] ?? null) ? $init['data'] : [];
+        $status = (int) ($data['status'] ?? 0);
+        if ($status === 2) {
+            fclose($fh);
+            $this->infoCache = [];
+            return;
+        }
+        if (in_array($status, [6, 7, 8], true)) {
+            $range = explode('-', (string) ($data['sign_check'] ?? ''));
+            if (count($range) === 2 && is_numeric($range[0]) && is_numeric($range[1])) {
+                $start = (int) $range[0];
+                $len = (int) $range[1] - $start + 1;
+                fseek($fh, $start);
+                $signData = $len > 0 ? (string) fread($fh, $len) : '';
+                $initArgs['sign_key'] = (string) ($data['sign_key'] ?? '');
+                $initArgs['sign_val'] = strtoupper((string) sha1($signData));
+                $init = $this->authRequest('POST', '/open/upload/init', $initArgs);
+                $data = is_array($init['data'] ?? null) ? $init['data'] : [];
+                if ((int) ($data['status'] ?? 0) === 2) {
+                    fclose($fh);
+                    $this->infoCache = [];
+                    return;
+                }
+            }
+        }
+        fclose($fh);
+        $tokenResp = $this->authRequest('GET', '/open/upload/get_token');
+        $tok = is_array($tokenResp['data'] ?? null) ? $tokenResp['data'] : [];
+        $endpoint = rtrim((string) ($tok['endpoint'] ?? ''), '/');
+        $ak = (string) ($tok['AccessKeyId'] ?? '');
+        $sk = (string) ($tok['AccessKeySecret'] ?? '');
+        $sec = (string) ($tok['SecurityToken'] ?? '');
+        $bucket = (string) ($data['bucket'] ?? '');
+        $object = ltrim((string) ($data['object'] ?? ''), '/');
+        if ($endpoint === '' || $ak === '' || $sk === '' || $object === '') {
+            throw new \RuntimeException('invalid OSS upload token/init response');
+        }
+        $date = gmdate('D, d M Y H:i:s \G\M\T');
+        $md5b64 = base64_encode((string) md5_file($sourceFile, true));
+        $ctype = 'application/octet-stream';
+        $ossHeaders = 'x-oss-security-token:' . $sec . "\n";
+        $resource = '/' . $bucket . '/' . $object;
+        $sts = "PUT\n" . $md5b64 . "\n" . $ctype . "\n" . $date . "\n" . $ossHeaders . $resource;
+        $sig = base64_encode(hash_hmac('sha1', $sts, $sk, true));
+        $headers = [
+            'Authorization: OSS ' . $ak . ':' . $sig,
+            'Date: ' . $date,
+            'Content-MD5: ' . $md5b64,
+            'Content-Type: ' . $ctype,
+            'Content-Length: ' . $size,
+            'x-oss-security-token: ' . $sec,
+            'Expect:',
+        ];
+        $cb = self::callbackOf($data);
+        if ($cb['callback'] !== '') {
+            $headers[] = 'x-oss-callback: ' . base64_encode($cb['callback']);
+            if ($cb['callback_var'] !== '') {
+                $headers[] = 'x-oss-callback-var: ' . base64_encode($cb['callback_var']);
+            }
+        }
+        $res = $this->http('PUT', $endpoint . '/' . Path::encodePath($object), $headers, null, $sourceFile);
+        if ($res['status'] < 200 || $res['status'] >= 300) {
+            throw new \RuntimeException('115 OSS upload failed, status: ' . $res['status'] . ' body: ' . substr($res['body'], 0, 200));
+        }
+        $this->infoCache = [];
+    }
+
+    public function details(): ?array
+    {
+        try {
+            $resp = $this->authRequest('GET', '/open/user/info');
+        } catch (\Throwable) {
+            return null;
+        }
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $total = (int) ($data['rt_space_info']['all_total']['size'] ?? 0);
+        $used = (int) ($data['rt_space_info']['all_use']['size'] ?? 0);
+        if ($total <= 0) {
+            return null;
+        }
+        return ['total_space' => $total, 'used_space' => $used, 'free_space' => max(0, $total - $used)];
+    }
+}
