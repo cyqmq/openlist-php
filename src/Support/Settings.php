@@ -138,6 +138,8 @@ final class Settings
             ['ldap_login_tips', 'login with ldap', self::TYPE_STRING, '', self::GROUP_LDAP, self::FLAG_PUBLIC],
             ['sso_compatibility_mode', 'false', self::TYPE_BOOL, '', self::GROUP_SSO, self::FLAG_PUBLIC],
             ['sso_postmessage_origin', '', self::TYPE_STRING, '', self::GROUP_SSO, self::FLAG_PUBLIC],
+            ['sso_endpoint_name', '', self::TYPE_STRING, '', self::GROUP_SSO, self::FLAG_PRIVATE],
+            ['sso_auto_register', 'false', self::TYPE_BOOL, '', self::GROUP_SSO, self::FLAG_PRIVATE],
             ['media_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_MEDIA, self::FLAG_PUBLIC],
             ['media_emby_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_MEDIA, self::FLAG_PRIVATE],
             ['media_subsonic_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_MEDIA, self::FLAG_PRIVATE],

@@ -117,6 +117,209 @@ final class AuthController
         return Response::json(['token' => $token]);
     }
 
+    private function ssoStateFile(): string
+    {
+        return $this->app->config->dataDir . DIRECTORY_SEPARATOR . 'sso_states.json';
+    }
+
+    /** @return array<string,array<string,mixed>> */
+    private function ssoStates(): array
+    {
+        $f = $this->ssoStateFile();
+        $d = is_file($f) ? json_decode((string) @file_get_contents($f), true) : [];
+        if (!is_array($d)) {
+            $d = [];
+        }
+        $now = time();
+        foreach ($d as $k => $v) {
+            if (!is_array($v) || (int) ($v['expires'] ?? 0) < $now) {
+                unset($d[$k]);
+            }
+        }
+        return $d;
+    }
+
+    private function ssoSaveStates(array $states): void
+    {
+        @file_put_contents($this->ssoStateFile(), json_encode($states, JSON_UNESCAPED_SLASHES));
+    }
+
+    /** @return array{status:int,json:mixed,headers:array<string,string>} */
+    private function ssoHttp(string $method, string $url, array $headers = [], ?string $body = null): array
+    {
+        $ch = curl_init($url);
+        $rh = [];
+        curl_setopt_array($ch, [
+            CURLOPT_CUSTOMREQUEST => $method, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30,
+            CURLOPT_FOLLOWLOCATION => false, CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$rh): int {
+                $p = strpos($line, ':');
+                if ($p !== false) {
+                    $rh[strtolower(trim(substr($line, 0, $p)))] = trim(substr($line, $p + 1));
+                }
+                return strlen($line);
+            },
+        ]);
+        if ($body !== null) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+        }
+        $out = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+        if ($out === false) {
+            throw new \RuntimeException('SSO request failed: ' . $err);
+        }
+        return ['status' => $status, 'json' => json_decode((string) $out, true), 'headers' => $rh, 'body' => (string) $out];
+    }
+
+    /** @return array<string,mixed> */
+    private function ssoDiscovery(): array
+    {
+        $endpoint = rtrim($this->app->settings->get('sso_endpoint_name'), '/');
+        if ($endpoint === '') {
+            throw new \RuntimeException('sso_endpoint_name is empty');
+        }
+        $res = $this->ssoHttp('GET', $endpoint . '/.well-known/openid-configuration', ['Accept: application/json']);
+        $json = is_array($res['json']) ? $res['json'] : [];
+        foreach (['authorization_endpoint', 'token_endpoint', 'userinfo_endpoint'] as $k) {
+            if (empty($json[$k])) {
+                throw new \RuntimeException('invalid OIDC discovery document: missing ' . $k);
+            }
+        }
+        return $json;
+    }
+
+    /** GET /api/auth/sso?method=login */
+    public function ssoRedirect(Request $request): Response
+    {
+        if (!$this->app->settings->getBool('sso_login_enabled')) {
+            return Response::error('Single sign-on is not enabled', 403);
+        }
+        $method = $request->str('method');
+        if ($method === '') {
+            return Response::error('no method provided', 400);
+        }
+        $platform = strtolower($this->app->settings->get('sso_login_platform'));
+        if ($platform !== 'oidc') {
+            return Response::error('SSO platform not supported by this PHP port: ' . $this->app->settings->get('sso_login_platform'), 400);
+        }
+        try {
+            $disc = $this->ssoDiscovery();
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 500);
+        }
+        $state = bin2hex(random_bytes(8));
+        $states = $this->ssoStates();
+        $states[$state] = ['expires' => time() + 300, 'client_id' => $this->app->settings->get('sso_client_id'), 'method' => $method, 'ip' => $request->clientIp()];
+        $this->ssoSaveStates($states);
+        $redirect = $this->app->apiUrl($request) . '/api/auth/sso_callback?method=' . rawurlencode($method);
+        $query = http_build_query([
+            'response_type' => 'code',
+            'redirect_uri' => $redirect,
+            'client_id' => $this->app->settings->get('sso_client_id'),
+            'scope' => 'openid profile email',
+            'state' => $state,
+        ], '', '&', PHP_QUERY_RFC3986);
+        return Response::redirect($disc['authorization_endpoint'] . (str_contains($disc['authorization_endpoint'], '?') ? '&' : '?') . $query, 302);
+    }
+
+    /** GET /api/auth/sso_callback?method=login&code=...&state=... */
+    public function ssoCallback(Request $request): Response
+    {
+        if (!$this->app->settings->getBool('sso_login_enabled')) {
+            return Response::error('Single sign-on is not enabled', 403);
+        }
+        $state = $request->str('state');
+        $code = $request->str('code');
+        if ($state === '' || $code === '') {
+            return Response::error('missing state or code', 400);
+        }
+        $states = $this->ssoStates();
+        $entry = $states[$state] ?? null;
+        unset($states[$state]);
+        $this->ssoSaveStates($states);
+        if (!is_array($entry)) {
+            return Response::error('invalid or expired state', 400);
+        }
+        try {
+            $disc = $this->ssoDiscovery();
+            $redirect = $this->app->apiUrl($request) . '/api/auth/sso_callback?method=' . rawurlencode((string) $entry['method']);
+            $form = http_build_query([
+                'grant_type' => 'authorization_code',
+                'code' => $code,
+                'redirect_uri' => $redirect,
+                'client_id' => $this->app->settings->get('sso_client_id'),
+                'client_secret' => $this->app->settings->get('sso_client_secret'),
+            ], '', '&', PHP_QUERY_RFC3986);
+            $tok = $this->ssoHttp('POST', $disc['token_endpoint'], ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'], $form);
+            $access = (string) ($tok['json']['access_token'] ?? '');
+            if ($access === '') {
+                return Response::error('token exchange failed', 400);
+            }
+            $info = $this->ssoHttp('GET', $disc['userinfo_endpoint'], ['Authorization: Bearer ' . $access, 'Accept: application/json']);
+            $u = is_array($info['json']) ? $info['json'] : [];
+            $sub = trim((string) ($u['sub'] ?? ($u['id'] ?? '')));
+            if ($sub === '') {
+                return Response::error('userinfo missing sub', 400);
+            }
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 500);
+        }
+        $username = trim((string) ($u['preferred_username'] ?? ($u['username'] ?? ($u['email'] ?? ($u['name'] ?? $sub)))));
+        if (str_contains($username, '@')) {
+            $username = explode('@', $username, 2)[0];
+        }
+        $username = preg_replace('/[^A-Za-z0-9_.-]/', '_', $username) ?? 'sso_user';
+        $user = null;
+        [$rows] = $this->app->store->users(1, 10000);
+        foreach ($rows as $row) {
+            if ((string) ($row['sso_id'] ?? '') === $sub) {
+                $user = $row;
+                break;
+            }
+        }
+        if ($user === null) {
+            $existing = $this->app->store->userByName($username);
+            if ($existing !== null) {
+                if ((string) ($existing['sso_id'] ?? '') !== '' && (string) $existing['sso_id'] !== $sub) {
+                    return Response::error('username already bound to another SSO account', 400);
+                }
+                $existing['sso_id'] = $sub;
+                $this->app->store->updateUser($existing);
+                $user = $existing;
+            } elseif ($this->app->settings->getBool('sso_auto_register')) {
+                $newUser = [
+                    'username' => $username, 'base_path' => '/', 'role' => Users::ROLE_GENERAL,
+                    'disabled' => false, 'permission' => 0, 'otp_secret' => '', 'sso_id' => $sub,
+                    'authn' => '[]', 'allow_ldap' => true,
+                ];
+                Users::setPassword($newUser, bin2hex(random_bytes(16)));
+                $this->app->store->createUser($newUser);
+                $user = $this->app->store->userByName($username);
+            }
+        }
+        if ($user === null) {
+            return Response::error('SSO user not registered (enable sso_auto_register)', 400);
+        }
+        if (!empty($user['disabled'])) {
+            return Response::error('user is disabled', 403);
+        }
+        $token = $this->app->auth->generateToken($user);
+        $payload = ['token' => $token, 'username' => (string) $user['username'], 'sso_id' => $sub, 'method' => (string) ($entry['method'] ?? 'login')];
+        $origin = trim($this->app->settings->get('sso_postmessage_origin'));
+        if ($origin === '') {
+            $p = parse_url($this->app->apiUrl($request));
+            $origin = (($p['scheme'] ?? 'http') . '://' . ($p['host'] ?? 'localhost') . (isset($p['port']) ? ':' . $p['port'] : ''));
+        } else {
+            $p = parse_url($origin);
+            $origin = (($p['scheme'] ?? 'http') . '://' . ($p['host'] ?? 'localhost') . (isset($p['port']) ? ':' . $p['port'] : ''));
+        }
+        $html = '<!DOCTYPE html><html><body><script>if (window.opener) { window.opener.postMessage('
+            . json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . ', ' . json_encode($origin, JSON_UNESCAPED_SLASHES) . ') } window.close()</script></body></html>';
+        return Response::raw($html, 'text/html; charset=utf-8');
+    }
+
     public function logout(Request $request): Response
     {
         $this->app->auth->invalidateToken($request->bearerToken());
