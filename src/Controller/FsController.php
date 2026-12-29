@@ -10,6 +10,7 @@ use OpenList\Driver\DriverRegistry;
 use OpenList\Fs\Fs;
 use OpenList\Fs\IndexService;
 use OpenList\Fs\Obj;
+use OpenList\Fs\OfflineDownloadService;
 use OpenList\Fs\Policy;
 use OpenList\Fs\Types;
 use OpenList\Http\ApiException;
@@ -938,6 +939,63 @@ final class FsController
         $meta = $this->app->fs->nearestMeta($reqPath);
         $this->requireAccess($user, $meta, $reqPath, $request->str('password'));
         $this->fail('not implement', 500);
+    }
+
+    /** POST /api/fs/add_offline_download */
+    public function addOfflineDownload(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (!Users::can($user, 2)) {
+            $this->fail('permission denied', 403);
+        }
+        $reqPath = $this->joinUserPath($user, $request->str('path', '/'));
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        if (!Policy::canWrite($user, $meta, $reqPath)) {
+            $this->fail('permission denied', 403);
+        }
+        try {
+            $node = $this->app->fs->rawGet($reqPath);
+            if (!$node->isDir) {
+                $this->fail('destination is not a directory', 500);
+            }
+        } catch (ApiException $e) {
+            throw $e;
+        } catch (\Throwable) {
+            $this->fail('destination directory does not exist', 500);
+        }
+        try {
+            $tool = OfflineDownloadService::normalizeTool($request->str('tool'));
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        $deletePolicy = $request->str('delete_policy', 'delete_on_upload_succeed');
+        $urlsParam = $request->param('urls', []);
+        if (is_string($urlsParam)) {
+            $urlsParam = preg_split('/[\r\n]+/', $urlsParam) ?: [];
+        }
+        $urls = is_array($urlsParam) ? $urlsParam : [];
+        $tasks = $this->app->tasks();
+        $out = [];
+        $uid = (int) $user['id'];
+        foreach ($urls as $rawUrl) {
+            $url = trim((string) $rawUrl);
+            if ($url === '') {
+                continue;
+            }
+            $name = OfflineDownloadService::filenameFromUrl($url);
+            $row = $tasks->create('offline_download', $name, $uid, [
+                'url' => $url,
+                'dst_dir' => $reqPath,
+                'tool' => $tool,
+                'delete_policy' => $deletePolicy,
+                'name' => $name,
+            ]);
+            $out[] = $tasks->toInfo($row);
+        }
+        if ($out === []) {
+            $this->fail('no valid urls', 400);
+        }
+        return Response::json(['tasks' => $out]);
     }
 
     private static function isInvalidName(string $name): bool

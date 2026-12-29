@@ -173,6 +173,7 @@ final class App
             '/api/fs/archive/meta' => [['GET', 'POST'], 'auth', ArchiveController::class . '::meta'],
             '/api/fs/archive/list' => [['GET', 'POST'], 'auth', ArchiveController::class . '::list'],
             '/api/fs/archive/decompress' => [['POST'], 'auth', ArchiveController::class . '::decompress'],
+            '/api/fs/add_offline_download' => [['POST'], 'auth', $fs . '::addOfflineDownload'],
             '/api/fs/put' => [['PUT'], 'auth', $fs . '::put'],
             '/api/fs/form' => [['PUT', 'POST'], 'auth', $fs . '::form'],
             '/api/fs/link' => [['POST'], 'admin', $fs . '::link'],

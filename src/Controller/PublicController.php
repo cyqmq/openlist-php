@@ -95,8 +95,7 @@ final class PublicController
 
     public function offlineDownloadTools(Request $request): Response
     {
-        // Offline download tools are not implemented in the PHP port.
-        return Response::json([]);
+        return Response::json(\OpenList\Fs\OfflineDownloadService::tools($request->str('path')));
     }
 
     public function archiveExtensions(Request $request): Response

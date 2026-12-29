@@ -29,7 +29,7 @@ final class TaskService
     ];
 
     /** Task types actually executed by the PHP worker. */
-    public const RUNNABLE_TYPES = ['upload', 'copy', 'move', 'decompress'];
+    public const RUNNABLE_TYPES = ['upload', 'copy', 'move', 'decompress', 'offline_download'];
 
     private App $app;
     /** @var array<int,array<string,mixed>|null> */
@@ -237,7 +237,13 @@ final class TaskService
         if (!is_array($payload)) {
             $payload = [];
         }
-        $statusText = $type === 'copy' ? 'copying' : ($type === 'move' ? 'moving' : ($type === 'decompress' ? 'decompressing' : 'uploading'));
+        $statusText = match ($type) {
+            'copy' => 'copying',
+            'move' => 'moving',
+            'decompress' => 'decompressing',
+            'offline_download' => 'downloading',
+            default => 'uploading',
+        };
         $store->updateTask($id, ['status' => $statusText, 'state' => 'running', 'error' => '']);
         try {
             $fresh = $store->taskById($id);
@@ -273,6 +279,11 @@ final class TaskService
                         !empty($payload['overwrite']),
                         (string) ($payload['archive_pass'] ?? '')
                     );
+                    break;
+                case 'offline_download':
+                    (new OfflineDownloadService($this->app))->download($this->app, $payload, static function (float $pct, int $received) use ($store, $id): void {
+                        $store->updateTask($id, ['progress' => max(0.0, min(100.0, $pct)), 'total_bytes' => $received, 'status' => 'downloading']);
+                    });
                     break;
                 default:
                     throw new \RuntimeException('task type not supported by the PHP port: ' . $type);
