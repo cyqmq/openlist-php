@@ -103,24 +103,90 @@ final class WebAuthn
         throw new \RuntimeException('unsupported CBOR major type ' . $major);
     }
 
-    /** Convert a COSE EC2 ES256 public key map to an OpenSSL PEM public key. */
-    public static function coseToPem(array $cose): string
+    /**
+     * Convert a COSE public key map (EC2 P-256/P-384/P-521 or RSA) to [PEM, COSE alg].
+     *
+     * @return array{0:string,1:int}
+     */
+    public static function coseToPublicKey(array $cose): array
     {
-        if (($cose[1] ?? null) !== 2 || ($cose[3] ?? null) !== -7) {
-            throw new \RuntimeException('only COSE EC2 ES256 keys are supported');
+        $kty = $cose[1] ?? null;
+        $alg = (int) ($cose[3] ?? 0);
+        if ($kty === 2) {
+            $crv = $cose[-1] ?? null;
+            $curves = [
+                1 => ['prime256v1', '3059301306072a8648ce3d020106082a8648ce3d030107034200', 32],
+                2 => ['secp384r1', '3076301006072a8648ce3d020106052b81040022036200', 48],
+                3 => ['secp521r1', '30819b301006072a8648ce3d020106052b8104002303818600', 66],
+            ];
+            if (!is_int($crv) || !isset($curves[$crv])) {
+                throw new \RuntimeException('unsupported COSE EC curve');
+            }
+            $x = $cose[-2] ?? null;
+            $y = $cose[-3] ?? null;
+            $len = $curves[$crv][2];
+            if (!is_string($x) || !is_string($y) || strlen($x) !== $len || strlen($y) !== $len) {
+                throw new \RuntimeException('invalid EC2 key coordinates');
+            }
+            $der = hex2bin($curves[$crv][1]) . "\x04" . $x . $y;
+            return ["-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n", $alg];
         }
-        $x = $cose[-2] ?? null;
-        $y = $cose[-3] ?? null;
-        if (!is_string($x) || !is_string($y) || strlen($x) !== 32 || strlen($y) !== 32) {
-            throw new \RuntimeException('invalid EC2 key coordinates');
+        if ($kty === 3) {
+            $n = $cose[-1] ?? null;
+            $e = $cose[-2] ?? null;
+            if (!is_string($n) || !is_string($e) || $n === '' || $e === '') {
+                throw new \RuntimeException('invalid RSA key parameters');
+            }
+            $derInt = static function (string $v): string {
+                $v = ltrim($v, "\0");
+                if ($v === '' || (ord($v[0]) & 0x80)) {
+                    $v = "\0" . $v;
+                }
+                return "\x02" . self::derLength(strlen($v)) . $v;
+            };
+            $rsaKey = $derInt($n) . $derInt($e);
+            $rsaSeq = "\x30" . self::derLength(strlen($rsaKey)) . $rsaKey;
+            $algId = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+            $bit = "\x03" . self::derLength(strlen($rsaSeq) + 1) . "\x00" . $rsaSeq;
+            $spki = $algId . $bit;
+            $der = "\x30" . self::derLength(strlen($spki)) . $spki;
+            return ["-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n", $alg];
         }
-        $prefix = hex2bin('3059301306072a8648ce3d020106082a8648ce3d030107034200');
-        $der = $prefix . "\x04" . $x . $y;
-        return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n";
+        throw new \RuntimeException('only COSE EC2 and RSA keys are supported');
     }
 
-    /** @return array{id:string,public_key:string,sign_count:int,aaguid:string,created_at:int} */
-    public static function parseAttestation(string $attestationObject, string $rpId): array
+    private static function derLength(int $len): string
+    {
+        if ($len < 128) {
+            return chr($len);
+        }
+        $bytes = '';
+        while ($len > 0) {
+            $bytes = chr($len & 0xFF) . $bytes;
+            $len >>= 8;
+        }
+        return chr(0x80 | strlen($bytes)) . $bytes;
+    }
+
+    /** Convert a COSE public key map to an OpenSSL PEM public key (kept for callers). */
+    public static function coseToPem(array $cose): string
+    {
+        return self::coseToPublicKey($cose)[0];
+    }
+
+    /** @return int|string OpenSSL algorithm constant for a COSE alg value */
+    public static function opensslAlgFor(int $coseAlg): int|string
+    {
+        return match ($coseAlg) {
+            -7, -257, -37 => OPENSSL_ALGO_SHA256,
+            -35, -258 => OPENSSL_ALGO_SHA384,
+            -36, -259 => OPENSSL_ALGO_SHA512,
+            default => throw new \RuntimeException('unsupported COSE signature algorithm: ' . $coseAlg),
+        };
+    }
+
+    /** @return array{id:string,public_key:string,sign_count:int,aaguid:string,created_at:int,alg:int} */
+    public static function parseAttestation(string $attestationObject, string $rpId, ?string $clientDataHash = null): array
     {
         $cbor = self::cborDecode($attestationObject);
         if (!is_array($cbor) || !isset($cbor['authData']) || !is_string($cbor['authData'])) {
@@ -149,7 +215,26 @@ final class WebAuthn
         $pos += 2;
         $credId = substr($authData, $pos, $credLen);
         $pos += $credLen;
-        $pem = self::coseToPem(self::cborDecode($authData, $pos));
-        return ['id' => self::b64uEncode($credId), 'public_key' => $pem, 'sign_count' => $signCount, 'aaguid' => bin2hex($aaguid), 'created_at' => time()];
+        [$pem, $alg] = self::coseToPublicKey(self::cborDecode($authData, $pos));
+        $fmt = strtolower((string) ($cbor['fmt'] ?? 'none'));
+        if ($fmt !== 'none') {
+            if ($fmt !== 'packed') {
+                throw new \RuntimeException('unsupported attestation format: ' . $fmt);
+            }
+            $stmt = is_array($cbor['attStmt'] ?? null) ? $cbor['attStmt'] : [];
+            if (!empty($stmt['x5c'])) {
+                throw new \RuntimeException('x5c attestation verification is not supported');
+            }
+            $sig = $stmt['sig'] ?? null;
+            if (!is_string($sig) || $sig === '' || $clientDataHash === null) {
+                throw new \RuntimeException('invalid packed attestation statement');
+            }
+            $stmtAlg = (int) ($stmt['alg'] ?? $alg);
+            $ok = @openssl_verify($authData . $clientDataHash, $sig, $pem, self::opensslAlgFor($stmtAlg));
+            if ($ok !== 1) {
+                throw new \RuntimeException('attestation verification failed');
+            }
+        }
+        return ['id' => self::b64uEncode($credId), 'public_key' => $pem, 'sign_count' => $signCount, 'aaguid' => bin2hex($aaguid), 'created_at' => time(), 'alg' => $alg];
     }
 }

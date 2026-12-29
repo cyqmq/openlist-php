@@ -15,18 +15,26 @@ final class Ldap
     private const RESULT_SUCCESS = 0;
 
     /** @return bool true when credentials are valid */
-    public static function authenticate(string $server, string $username, string $password, string $managerDn, string $managerPw, string $searchBase, string $searchFilter): bool
+    public static function authenticate(string $server, string $username, string $password, string $managerDn, string $managerPw, string $searchBase, string $searchFilter, bool $startTls = false, bool $skipTlsVerify = false): bool
     {
         if ($password === '') {
             return false;
         }
         [$host, $port, $ssl] = self::parseServer($server);
-        $fp = @stream_socket_client(($ssl ? 'ssl://' : 'tcp://') . $host . ':' . $port, $errno, $errstr, 10);
+        $ctx = stream_context_create(['ssl' => [
+            'verify_peer' => !$skipTlsVerify,
+            'verify_peer_name' => !$skipTlsVerify,
+            'allow_self_signed' => $skipTlsVerify,
+        ]]);
+        $fp = @stream_socket_client(($ssl ? 'ssl://' : 'tcp://') . $host . ':' . $port, $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $ctx);
         if ($fp === false) {
             throw new \RuntimeException('failed to connect ldap server: ' . $errstr);
         }
         stream_set_timeout($fp, 10);
         try {
+            if (!$ssl && $startTls) {
+                self::startTls($fp, $skipTlsVerify);
+            }
             if ($managerDn !== '') {
                 if (!self::bind($fp, $managerDn, $managerPw)) {
                     throw new \RuntimeException('ldap manager bind failed');
@@ -41,6 +49,44 @@ final class Ldap
             return self::bind($fp, $dn, $password);
         } finally {
             @fclose($fp);
+        }
+    }
+
+    private static function startTls($fp, bool $skipTlsVerify): void
+    {
+        static $msgId = 1000;
+        $msgId++;
+        $oid = '1.3.6.1.4.1.1466.20037';
+        $req = self::message($msgId, self::tlv(0x77, self::str($oid, 0x80)));
+        if (@fwrite($fp, $req) === false) {
+            throw new \RuntimeException('ldap starttls request failed');
+        }
+        $ok = false;
+        while (($res = self::readMessage($fp)) !== null) {
+            if ($res['id'] !== $msgId) {
+                continue;
+            }
+            if ($res['tag'] === 0x78) {
+                $ok = self::resultCode($res['content']) === self::RESULT_SUCCESS;
+            }
+            break;
+        }
+        if (!$ok) {
+            throw new \RuntimeException('ldap starttls rejected by server');
+        }
+        @stream_context_set_option($fp, ['ssl' => [
+            'verify_peer' => !$skipTlsVerify,
+            'verify_peer_name' => !$skipTlsVerify,
+            'allow_self_signed' => $skipTlsVerify,
+            'capture_peer_cert' => false,
+        ]]);
+        $method = STREAM_CRYPTO_METHOD_TLS_CLIENT;
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT')) {
+            $method |= STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
+        }
+        if (@stream_socket_enable_crypto($fp, true, $method) !== true) {
+            $err = error_get_last();
+            throw new \RuntimeException('ldap starttls handshake failed' . (isset($err['message']) ? ': ' . $err['message'] : ''));
         }
     }
 

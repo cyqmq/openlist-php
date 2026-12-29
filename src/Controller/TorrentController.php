@@ -196,7 +196,41 @@ final class TorrentController
             $body = $request->form();
         }
         try {
-            $res = $this->svc()->generateSeed($body, $this->app->user);
+            $svc = $this->svc();
+            $outPath = trim((string) (($body['output_path'] ?? '') ?: ($body['save_path'] ?? '')));
+            $async = !empty($body['async']);
+            $totalBytes = 0;
+            if (!$async && is_array($body['paths'] ?? null) && $body['paths'] !== []) {
+                $threshold = max(0, $this->app->settings->getInt('seed_async_threshold_mb', 512));
+                if ($threshold > 0) {
+                    try {
+                        $entries = $svc->expandPaths(array_values(array_map('strval', (array) $body['paths'])), $this->basePath());
+                        foreach ($entries as $e) {
+                            $totalBytes += $e['obj']->size;
+                        }
+                        if ($totalBytes > $threshold * 1024 * 1024) {
+                            $async = true;
+                        }
+                    } catch (\Throwable) {
+                        // Let the synchronous path report detailed path errors.
+                    }
+                }
+            }
+            if ($async) {
+                if ($outPath === '') {
+                    return $this->error('asynchronous seed generation requires an output_path');
+                }
+                $uid = (int) ($this->app->user['id'] ?? 0);
+                $req = $body;
+                unset($req['async']);
+                $name = trim((string) ($req['name'] ?? ''));
+                if ($name === '') {
+                    $name = $svc->deriveSeedName((array) ($req['paths'] ?? []));
+                }
+                $task = $this->app->tasks()->create('seed_generate', 'Generate seed ' . $name, $uid, ['request' => $req, 'user_id' => $uid], $totalBytes);
+                return Response::json(['task' => $this->app->tasks()->toInfo($task), 'async' => true]);
+            }
+            $res = $svc->generateSeed($body, $this->app->user);
             return Response::json($res);
         } catch (\Throwable $e) {
             return $this->error($e->getMessage());
@@ -510,10 +544,127 @@ final class TorrentController
             $body = $request->form();
         }
         $rapidOnly = str_ends_with($request->path, '/rapid_upload');
-        $res = $this->svc()->quickSave($body, $this->app->user, $rapidOnly);
+        $svc = $this->svc();
+        $basePath = $this->basePath();
+        $transit = trim((string) ($body['transit_path'] ?? ''));
+        $finalPath = trim((string) ($body['path'] ?? ''));
+        $saveBody = $body;
+        if ($transit !== '') {
+            $transitDir = Path::joinBasePath($basePath, $transit);
+            try {
+                if (!$this->app->fs->rawGet($transitDir)->isDir) {
+                    return Response::error('not a folder', 400);
+                }
+            } catch (\Throwable) {
+                return Response::error('not a folder', 400);
+            }
+            $saveBody['path'] = $transit;
+        }
+        $res = $svc->quickSave($saveBody, $this->app->user, $rapidOnly);
         if (($res['status'] ?? 500) !== 200) {
             return Response::error((string) ($res['error'] ?? 'failed to save seed files'), (int) ($res['status'] ?? 400), $res['data'] ?? null);
         }
-        return Response::json($res['data']);
+        $data = $res['data'];
+        if ($transit !== '' && $finalPath !== '' && $finalPath !== $transit) {
+            $finalDir = Path::joinBasePath($basePath, $finalPath);
+            $transitFull = Path::joinBasePath($basePath, $transit);
+            try {
+                $svc->ensureVirtualDir($finalDir);
+            } catch (\Throwable) {
+                return Response::error('failed to create destination folder', 500);
+            }
+            $failed = 0;
+            $results = [];
+            foreach ((array) ($data['results'] ?? []) as $r) {
+                if (($r['method'] ?? '') === 'unavailable' || isset($r['error'])) {
+                    $failed++;
+                    $results[] = $r;
+                    continue;
+                }
+                $rel = (string) ($r['path'] ?? '');
+                if ($rel === '') {
+                    continue;
+                }
+                $src = Path::join($transitFull, $rel);
+                try {
+                    $targetDir = Path::dir(Path::join($finalDir, $rel));
+                    $svc->ensureVirtualDir($targetDir);
+                    $this->app->fs->rawCopyTo($src, $targetDir, Path::base($rel));
+                    $results[] = ['path' => $rel, 'name' => Path::base($rel), 'method' => 'transfer'];
+                } catch (\Throwable $e) {
+                    $failed++;
+                    $results[] = ['path' => $rel, 'name' => Path::base($rel), 'method' => 'transfer', 'error' => $e->getMessage()];
+                }
+            }
+            $data = ['results' => $results];
+            if ($failed > 0) {
+                return Response::error($failed . '/' . count($results) . ' seed files failed to transfer', 400, $data);
+            }
+        }
+        if (!empty($body['update_channel'])) {
+            try {
+                $decoded = $svc->decodeSeedRequest($body);
+                $seed = $decoded['seed'];
+                $fmt = $decoded['format'];
+                $dstDir = Path::joinBasePath($basePath, $finalPath !== '' ? $finalPath : '/');
+                $driverName = '';
+                $mountPath = '';
+                try {
+                    [, , $storage] = $this->app->fs->resolve($dstDir);
+                    $driverName = (string) ($storage['driver'] ?? '');
+                    $mountPath = (string) ($storage['mount_path'] ?? '');
+                } catch (\Throwable) {
+                }
+                $successByPath = [];
+                $anySuccess = false;
+                foreach ((array) ($data['results'] ?? []) as $r) {
+                    $rel = (string) ($r['path'] ?? '');
+                    if ($rel === '') {
+                        continue;
+                    }
+                    $ok = ($r['method'] ?? '') !== 'unavailable' && !isset($r['error']);
+                    $successByPath[$rel] = $ok;
+                    if ($ok) {
+                        $anySuccess = true;
+                    }
+                }
+                if ($driverName !== '' && $anySuccess) {
+                    $exists = false;
+                    foreach ($seed['channels'] as $ch) {
+                        if (($ch['driver'] ?? '') === $driverName) {
+                            $exists = true;
+                            break;
+                        }
+                    }
+                    if (!$exists) {
+                        $seed['channels'][] = ['driver' => $driverName, 'mount_path' => $mountPath];
+                    }
+                }
+                foreach ($seed['files'] as &$f) {
+                    $rel = (string) ($f['path'] ?? '');
+                    if (!array_key_exists($rel, $successByPath)) {
+                        continue;
+                    }
+                    $missing = array_values((array) ($f['missing_channels'] ?? []));
+                    if ($successByPath[$rel]) {
+                        $missing = array_values(array_filter($missing, static fn ($x) => (string) $x !== $driverName));
+                    } elseif (!in_array($driverName, $missing, true)) {
+                        $missing[] = $driverName;
+                    }
+                    if ($missing !== []) {
+                        $f['missing_channels'] = $missing;
+                    } else {
+                        unset($f['missing_channels']);
+                    }
+                }
+                unset($f);
+                [$encoded, $outSeed] = $svc->encodeSeed($seed, $fmt);
+                $data['seed'] = $outSeed;
+                $data['seed_data'] = base64_encode($encoded);
+            } catch (\Throwable $e) {
+                return Response::error('failed to update seed channels: ' . $e->getMessage(), 500, $data);
+            }
+        }
+        return Response::json($data);
     }
 }

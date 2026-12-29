@@ -155,6 +155,9 @@ scheck2(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['
 [$r, $q] = sstartState();
 $r = sreq2('GET', $base . '/api/auth/sso_callback?method=login&code=bad-code&state=' . rawurlencode((string) $q['state']));
 scheck2(($r['json']['code'] ?? 0) === 400, 'token exchange failure rejected', $r['json'] ?? $r['body']);
+[$r, $q] = sstartState();
+$r = sreq2('GET', $base . '/api/auth/sso_callback?method=login&code=badid-code&state=' . rawurlencode((string) $q['state']));
+scheck2(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['message'] ?? ''), 'id_token'), 'invalid id_token signature rejected', $r['json'] ?? $r['body']);
 $r = sreq2('GET', $base . '/api/auth/sso?method=login');
 $r2 = sreq2('GET', $base . '/api/auth/sso_callback');
 scheck2(($r2['json']['code'] ?? 0) === 400, 'callback without state/code rejected', $r2['json'] ?? $r2['body']);

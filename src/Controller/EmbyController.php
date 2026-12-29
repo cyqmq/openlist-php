@@ -7,9 +7,11 @@ namespace OpenList\Controller;
 use OpenList\App;
 use OpenList\Auth\Jwt;
 use OpenList\Auth\Users;
+use OpenList\Fs\MediaExtraService;
 use OpenList\Fs\MediaService;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
+use OpenList\Support\MediaCover;
 use OpenList\Support\Path;
 use OpenList\Support\Settings;
 
@@ -73,6 +75,10 @@ final class EmbyController
         if (hash_equals($this->app->settings->get('token'), $token)) {
             return ['id' => 0, 'username' => 'admin', 'role' => Users::ROLE_ADMIN, 'disabled' => false, 'pwd_ts' => 0, 'permission' => Users::ADMIN_DEFAULT_PERMISSION];
         }
+        $keyUser = (new MediaExtraService($this->app))->lookupAppKey($token);
+        if ($keyUser !== null) {
+            return $keyUser;
+        }
         try {
             $claims = Jwt::decode($token, $this->app->config->jwtSecret());
         } catch (\Throwable) {
@@ -92,7 +98,11 @@ final class EmbyController
         $mtMap = ['video' => 'Video', 'music' => 'Audio', 'image' => 'Photo', 'book' => 'Book'];
         $type = $typeMap[$item['media_type']] ?? 'Video';
         $ext = Path::ext((string) $item['file_name']);
-        return [
+        $cover = (string) ($item['cover'] ?? '');
+        if ($cover === '') {
+            $cover = (string) ($item['poster'] ?? '');
+        }
+        $out = [
             'Name' => (string) ($item['title'] !== '' ? $item['title'] : $item['file_name']),
             'Id' => (string) $item['id'],
             'ServerId' => self::SERVER_ID,
@@ -116,6 +126,10 @@ final class EmbyController
                 'IsRemote' => true,
             ]],
         ];
+        if ($cover !== '') {
+            $out['ImageTags'] = ['Primary' => substr(md5($cover), 0, 16)];
+        }
+        return $out;
     }
 
     private function streamUrl(Request $request, int $itemId): string
@@ -181,6 +195,9 @@ final class EmbyController
             return $this->json(200, $rows);
         }
         if ($lower === '/system/info' && $method === 'GET') {
+            if ($this->authUser($request) === null) {
+                return $this->err(401, 'Access token is invalid or expired');
+            }
             return $this->json(200, [
                 'ServerName' => $this->app->settings->get('site_title') ?: 'OpenList',
                 'Version' => '4.8.0',
@@ -240,6 +257,20 @@ final class EmbyController
             }
             return $this->json(200, $this->embyItem($item));
         }
+        if (preg_match('#^/(?:users/\d+/)?items/(\d+)/images/([^/]+)(?:/(\d+))?$#i', $sub, $m) && $method === 'GET') {
+            $item = $media->item((int) $m[1]);
+            if ($item === null || $item['hidden']) {
+                return $this->err(404, 'Item not found');
+            }
+            $resp = MediaCover::response($this->app, $item);
+            if ($resp === null) {
+                return $this->err(404, 'Image not found');
+            }
+            return $resp;
+        }
+        if (preg_match('#^/users/(\d+)/images/([^/]+)#i', $sub, $m) && $method === 'GET') {
+            return $this->err(404, 'Image not found');
+        }
         if (preg_match('#^/items/(\d+)/playbackinfo$#i', $sub, $m)) {
             $item = $media->item((int) $m[1]);
             if ($item === null || $item['hidden']) {
@@ -283,9 +314,15 @@ final class EmbyController
             $media->saveProgress((int) $m[1], (int) $m[2], $ticks, false);
             return new Response();
         }
-        if (preg_match('#^/users/(\d+)/playeditems/(\d+)$#i', $sub, $m) && $method === 'POST') {
-            $media->saveProgress((int) $m[1], (int) $m[2], 0, true);
-            return new Response();
+        if (preg_match('#^/users/(\d+)/playeditems/(\d+)$#i', $sub, $m)) {
+            if ($method === 'POST') {
+                $media->saveProgress((int) $m[1], (int) $m[2], 0, true);
+                return new Response();
+            }
+            if ($method === 'DELETE') {
+                $media->saveProgress((int) $m[1], (int) $m[2], 0, false);
+                return new Response();
+            }
         }
         if (preg_match('#^/users/(\d+)/items/resume$#i', $sub, $m) && $method === 'GET') {
             $rows = $media->resumeItems((int) $m[1]);

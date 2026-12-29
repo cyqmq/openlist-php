@@ -230,7 +230,12 @@ final class WebAuthnController
         }
         $pem = (string) ($cred['public_key'] ?? '');
         $signed = $authData . hash('sha256', $clientJson, true);
-        $ok = openssl_verify($signed, $sig, $pem, OPENSSL_ALGO_SHA256);
+        try {
+            $vAlg = WebAuthn::opensslAlgFor((int) ($cred['alg'] ?? -7));
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+        $ok = @openssl_verify($signed, $sig, $pem, $vAlg);
         if ($ok !== 1) {
             return Response::error('signature verification failed', 400);
         }
@@ -268,7 +273,11 @@ final class WebAuthnController
             'challenge' => $ch,
             'rp' => ['name' => $this->app->settings->get('site_title') ?: 'OpenList', 'id' => $rpId],
             'user' => ['id' => WebAuthn::b64uEncode((string) $uid), 'name' => (string) $user['username'], 'displayName' => (string) $user['username']],
-            'pubKeyCredParams' => [['type' => 'public-key', 'alg' => -7], ['type' => 'public-key', 'alg' => -257]],
+            'pubKeyCredParams' => [
+                ['type' => 'public-key', 'alg' => -7], ['type' => 'public-key', 'alg' => -35],
+                ['type' => 'public-key', 'alg' => -36], ['type' => 'public-key', 'alg' => -257],
+                ['type' => 'public-key', 'alg' => -258], ['type' => 'public-key', 'alg' => -259],
+            ],
             'timeout' => 60000,
             'attestation' => 'none',
             'authenticatorSelection' => ['residentKey' => 'required', 'userVerification' => 'preferred'],
@@ -317,7 +326,7 @@ final class WebAuthnController
             return Response::error('invalid or expired challenge', 400);
         }
         try {
-            $cred = WebAuthn::parseAttestation($att, $rpId);
+            $cred = WebAuthn::parseAttestation($att, $rpId, hash('sha256', $clientJson, true));
         } catch (\Throwable $e) {
             return Response::error($e->getMessage(), 400);
         }

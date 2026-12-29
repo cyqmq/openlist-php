@@ -112,6 +112,30 @@ $r = lapi('POST', '/api/admin/user/update', [
 $r2 = lreq('POST', $base . '/api/auth/login/ldap', ['username' => 'alice', 'password' => 'alicepass']);
 lcheck(($r['json']['code'] ?? 0) === 200 && ($r2['json']['code'] ?? 0) === 403 && str_contains((string) ($r2['json']['message'] ?? ''), 'not allowed'), 'existing user with allow_ldap=false cannot use LDAP login', $r2['json'] ?? $r2['body']);
 
+echo "== LDAP StartTLS / LDAPS ==\n";
+lapi('POST', '/api/admin/user/update', [
+    'id' => $aliceId, 'username' => 'alice', 'base_path' => '/ldapdir', 'role' => 0,
+    'disabled' => false, 'permission' => 0, 'allow_ldap' => true,
+]);
+lapi('POST', '/api/admin/setting/save', [
+    ['key' => 'ldap_server', 'value' => 'ldap://127.0.0.1:13891'],
+    ['key' => 'ldap_start_tls', 'value' => 'true'],
+    ['key' => 'ldap_skip_tls_verify', 'value' => 'true'],
+]);
+$r = lreq('POST', $base . '/api/auth/login/ldap', ['username' => 'alice', 'password' => 'alicepass']);
+lcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['token'] ?? '') !== '', 'LDAP StartTLS with skip_tls_verify accepts self-signed server', $r['json'] ?? $r['body']);
+lapi('POST', '/api/admin/setting/save', [['key' => 'ldap_skip_tls_verify', 'value' => 'false']]);
+$r = lreq('POST', $base . '/api/auth/login/ldap', ['username' => 'alice', 'password' => 'alicepass']);
+lcheck(($r['json']['code'] ?? 0) === 500 && str_contains((string) ($r['json']['message'] ?? ''), 'ldap error'), 'LDAP StartTLS verifies certificate by default', $r['json'] ?? $r['body']);
+lapi('POST', '/api/admin/setting/save', [
+    ['key' => 'ldap_server', 'value' => 'ldaps://127.0.0.1:13892'],
+    ['key' => 'ldap_start_tls', 'value' => 'false'],
+    ['key' => 'ldap_skip_tls_verify', 'value' => 'true'],
+]);
+$r = lreq('POST', $base . '/api/auth/login/ldap', ['username' => 'alice', 'password' => 'alicepass']);
+lcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['token'] ?? '') !== '', 'LDAPS with skip_tls_verify accepts self-signed server', $r['json'] ?? $r['body']);
+lapi('POST', '/api/admin/setting/save', [['key' => 'ldap_start_tls', 'value' => 'false'], ['key' => 'ldap_skip_tls_verify', 'value' => 'false']]);
+
 $r = lapi('POST', '/api/admin/setting/save', [['key' => 'ldap_login_enabled', 'value' => 'false']]);
 ldeleteAlice();
 lcheck(true, 'cleanup complete');

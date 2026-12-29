@@ -168,6 +168,50 @@ tck(($r['json']['code'] ?? 0) === 429, 'per-user quota rejects fourth active job
 foreach (ta('GET', '/api/admin/transcode/jobs')['json']['data'] ?? [] as $x) {
     if (in_array($x['status'] ?? '', ['pending', 'running', 'ready'], true)) ta('POST', '/api/admin/transcode/cancel', ['job_id' => $x['id']]);
 }
+echo "== MP4 / DASH outputs ==\n";
+tr('POST', $base . '/api/transcode/worker/heartbeat', ['worker_id' => $workerId, 'load' => 0, 'running' => [], 'free_slots' => 1]);
+ta('POST', '/api/admin/setting/save', [['key' => 'transcode_output_format', 'value' => 'mp4']]);
+$r = ta('POST', '/api/transcode/play', ['path' => '/tc/movie5.mkv']);
+$mp4Master = (string) ($r['json']['data']['master_url'] ?? '');
+$mp4Job = (string) ($r['json']['data']['job_id'] ?? '');
+tck(($r['json']['data']['transcode'] ?? false) === true && str_ends_with($mp4Master, '/video.mp4'), 'mp4 output format returns video.mp4 master_url', $r['json'] ?? $r['body']);
+$r = tr('POST', $base . '/api/transcode/worker/claim', ['worker_id' => $workerId, 'slots' => 1, 'wait' => 0], ['Authorization: Bearer worker-secret']);
+$mp4Tok = (string) ($r['json']['data']['jobs'][0]['callback_token'] ?? '');
+$tmpBody = 'FAKE-MP4-DATA';
+$ch = curl_init($base . '/api/transcode/worker/file?job=' . rawurlencode($mp4Job) . '&profile=720p&name=video.mp4');
+curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $tmpBody, CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $mp4Tok]]);
+curl_exec($ch);
+$stFile = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+curl_close($ch);
+$r = tr('GET', $mp4Master);
+tck($stFile === 204 && $r['status'] === 200 && $r['body'] === $tmpBody && str_contains((string) ($r['headers']['content-type'] ?? ''), 'video/mp4'), 'worker file upload stores MP4 and playback serves video/mp4', $r['status']);
+$r = tr('POST', $base . '/api/transcode/worker/job/finish', ['job_id' => $mp4Job, 'status' => 'finished', 'stats' => []], ['Authorization: Bearer ' . $mp4Tok]);
+tck(($r['json']['code'] ?? 0) === 200, 'finish MP4 job accepted', $r['json'] ?? $r['body']);
+ta('POST', '/api/admin/setting/save', [['key' => 'transcode_output_format', 'value' => 'dash']]);
+$r = ta('POST', '/api/transcode/play', ['path' => '/tc/movie5.mkv']);
+$dashMaster = (string) ($r['json']['data']['master_url'] ?? '');
+$dashJob = (string) ($r['json']['data']['job_id'] ?? '');
+tck(($r['json']['data']['transcode'] ?? false) === true && str_ends_with($dashMaster, '/720p/manifest.mpd'), 'dash output format returns manifest.mpd master_url', $r['json'] ?? $r['body']);
+tr('POST', $base . '/api/transcode/worker/heartbeat', ['worker_id' => $workerId, 'load' => 0, 'running' => [], 'free_slots' => 1]);
+$r = tr('POST', $base . '/api/transcode/worker/claim', ['worker_id' => $workerId, 'slots' => 1, 'wait' => 0], ['Authorization: Bearer worker-secret']);
+$dashTok = (string) ($r['json']['data']['jobs'][0]['callback_token'] ?? '');
+$r = tr('PUT', $base . '/api/transcode/worker/file?job=' . rawurlencode($dashJob) . '&profile=720p&name=manifest.mpd', null, ['Authorization: Bearer wrong']);
+tck(($r['json']['code'] ?? 0) === 401, 'worker file upload rejects wrong callback token', $r['json'] ?? $r['body']);
+$r = tr('PUT', $base . '/api/transcode/worker/file?job=' . rawurlencode($dashJob) . '&profile=720p&name=../evil.mpd', null, ['Authorization: Bearer ' . $dashTok]);
+tck(($r['json']['code'] ?? 0) === 400, 'worker file upload rejects path traversal name', $r['json'] ?? $r['body']);
+foreach (['manifest.mpd' => '<MPD>test</MPD>', 'chunk-stream0-00001.m4s' => 'FAKEM4S'] as $name => $body) {
+    $ch = curl_init($base . '/api/transcode/worker/file?job=' . rawurlencode($dashJob) . '&profile=720p&name=' . rawurlencode($name));
+    curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $body, CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $dashTok]]);
+    curl_exec($ch);
+    curl_close($ch);
+}
+$r = tr('GET', $dashMaster);
+tck($r['status'] === 200 && $r['body'] === '<MPD>test</MPD>' && str_contains((string) ($r['headers']['content-type'] ?? ''), 'dash+xml'), 'DASH manifest is served with application/dash+xml', $r['status']);
+$r2 = tr('GET', str_replace('manifest.mpd', 'chunk-stream0-00001.m4s', $dashMaster));
+tck($r2['status'] === 200 && $r2['body'] === 'FAKEM4S', 'DASH segment file is served', $r2['status']);
+tr('POST', $base . '/api/transcode/worker/job/finish', ['job_id' => $dashJob, 'status' => 'finished', 'stats' => []], ['Authorization: Bearer ' . $dashTok]);
+ta('POST', '/api/admin/setting/save', [['key' => 'transcode_output_format', 'value' => 'hls']]);
+
 ta('POST', '/api/admin/setting/save', [['key' => 'transcode_min_size_gb', 'value' => '5']]);
 ta('POST', '/api/admin/setting/save', [['key' => 'transcode_worker_secret', 'value' => 'worker-secret']]);
 $r = ta('POST', '/api/transcode/play', ['path' => '/tc/movie.mkv']);

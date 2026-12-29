@@ -165,13 +165,19 @@ final class App
             // public
             '/api/public/settings' => [['GET', 'POST'], 'none', $pub . '::settings'],
             '/api/public/media_status' => [['GET', 'POST'], 'none', $pub . '::mediaStatus'],
+            '/api/public/media/proxy' => [['GET'], 'none', $pub . '::mediaProxy'],
+            '/api/public/media/thumb' => [['GET'], 'none', $pub . '::mediaThumb'],
             '/api/public/offline_download_tools' => [['GET', 'POST'], 'none', $pub . '::offlineDownloadTools'],
             '/api/public/archive_extensions' => [['GET', 'POST'], 'none', $pub . '::archiveExtensions'],
             '/api/public/plugins' => [['GET'], 'none', $pub . '::plugins'],
             '/api/public/init_status' => [['GET', 'POST'], 'none', $pub . '::initStatus'],
             '/api/public/init/setup' => [['POST'], 'none', $pub . '::initSetup'],
             '/api/me/sshkey/list' => [['GET'], 'auth', $auth . '::sshkeyList'],
+            '/api/me/sshkey/add' => [['POST'], 'auth', $auth . '::sshkeyAdd'],
+            '/api/me/sshkey/delete' => [['POST'], 'auth', $auth . '::sshkeyDelete'],
             '/api/me/appkey/list' => [['GET'], 'auth', $auth . '::appkeyList'],
+            '/api/me/appkey/create' => [['POST'], 'auth', $auth . '::appkeyCreate'],
+            '/api/me/appkey/delete' => [['POST'], 'auth', $auth . '::appkeyDelete'],
             // fs
             '/api/fs/list' => [['GET', 'POST'], 'auth', $fs . '::list'],
             '/api/fs/get' => [['GET', 'POST'], 'auth', $fs . '::get'],
@@ -196,6 +202,7 @@ final class App
             '/api/transcode/worker/heartbeat' => [['POST'], 'none', TranscodeController::class . '::workerHeartbeat'],
             '/api/transcode/worker/claim' => [['POST'], 'none', TranscodeController::class . '::workerClaim'],
             '/api/transcode/worker/segment' => [['PUT', 'POST'], 'none', TranscodeController::class . '::workerSegment'],
+            '/api/transcode/worker/file' => [['PUT', 'POST'], 'none', TranscodeController::class . '::workerFile'],
             '/api/transcode/worker/job/finish' => [['POST'], 'none', TranscodeController::class . '::workerFinish'],
             '/api/admin/transcode/workers' => [['GET'], 'admin', TranscodeController::class . '::listWorkers'],
             '/api/admin/transcode/jobs' => [['GET'], 'admin', TranscodeController::class . '::listJobs'],
@@ -218,6 +225,11 @@ final class App
             // media library (public under /api/fs/media)
             '/api/fs/media/list' => [['GET', 'POST'], 'auth', MediaController::class . '::publicList'],
             '/api/fs/media/folders' => [['GET'], 'auth', MediaController::class . '::folders'],
+            '/api/fs/media/albums' => [['GET'], 'auth', MediaController::class . '::publicAlbums'],
+            '/api/fs/media/artists' => [['GET'], 'auth', MediaController::class . '::publicArtists'],
+            '/api/fs/media/album' => [['GET'], 'auth', MediaController::class . '::publicAlbum'],
+            '/api/fs/media/exif' => [['GET'], 'auth', MediaController::class . '::publicExif'],
+            '/api/fs/media/annotations' => [['GET', 'POST'], 'auth', null],
             '/api/fs/media/scan_paths' => [['GET'], 'auth', MediaController::class . '::publicScanPaths'],
             '/api/fs/media/stream_url' => [['GET'], 'auth', MediaController::class . '::streamUrl'],
             '/api/fs/media/strm' => [['GET'], 'auth', MediaController::class . '::getStrm'],
@@ -260,6 +272,7 @@ final class App
             '/api/admin/user/cancel_2fa' => [['POST'], 'admin', $admin . '::userCancel2fa'],
             '/api/admin/user/del_cache' => [['POST'], 'admin', $admin . '::userDelCache'],
             '/api/admin/user/sshkey/list' => [['GET'], 'admin', $admin . '::userSshkeyList'],
+            '/api/admin/user/sshkey/delete' => [['POST'], 'admin', $admin . '::userSshkeyDelete'],
             // admin: setting
             '/api/admin/setting/list' => [['GET'], 'admin', $admin . '::settingList'],
             '/api/admin/setting/get' => [['GET'], 'admin', $admin . '::settingGet'],
@@ -292,6 +305,13 @@ final class App
             '/api/admin/media/items' => [['GET'], 'admin', MediaController::class . '::adminItems'],
             '/api/admin/media/items/update' => [['POST'], 'admin', MediaController::class . '::updateItem'],
             '/api/admin/media/items/delete' => [['POST'], 'admin', MediaController::class . '::deleteItem'],
+            '/api/admin/media/items/cover' => [['POST'], 'admin', MediaController::class . '::uploadCover'],
+            '/api/admin/media/albums' => [['GET'], 'admin', MediaController::class . '::adminAlbums'],
+            '/api/admin/media/album/items' => [['GET'], 'admin', MediaController::class . '::adminAlbumItems'],
+            '/api/admin/media/album/update' => [['POST'], 'admin', MediaController::class . '::updateAlbum'],
+            '/api/admin/media/appkey/list' => [['GET'], 'admin', MediaController::class . '::appkeyList'],
+            '/api/admin/media/appkey/create' => [['POST'], 'admin', MediaController::class . '::appkeyCreate'],
+            '/api/admin/media/appkey/delete' => [['POST'], 'admin', MediaController::class . '::appkeyDelete'],
             '/api/admin/media/clear' => [['POST'], 'admin', MediaController::class . '::clearItems'],
             '/api/admin/media/strm/generate' => [['POST'], 'admin', MediaController::class . '::generateStrm'],
             '/api/admin/media/scrape/start' => [['POST'], 'admin', MediaController::class . '::scrapeStart'],
@@ -344,6 +364,15 @@ final class App
             }
             if (preg_match('#^/sd/([^/]+)(?:/(.*))?$#', $path, $m)) {
                 return (new DownController($this))->sharedDownload($request, $m[1], $m[2] ?? '');
+            }
+            if (preg_match('#^/tc/([^/]+)/([^/]+)/video\.mp4$#', $path, $m)) {
+                return (new TranscodeController($this))->tcVideo($request, $m[1], $m[2]);
+            }
+            if (preg_match('#^/tc/([^/]+)/([^/]+)/([^/]+)/manifest\.mpd$#', $path, $m)) {
+                return (new TranscodeController($this))->tcDashManifest($request, $m[1], $m[2], $m[3]);
+            }
+            if (preg_match('#^/tc/([^/]+)/([^/]+)/([^/]+)/([A-Za-z0-9_-]+\.m4s)$#', $path, $m)) {
+                return (new TranscodeController($this))->tcDashFile($request, $m[1], $m[2], $m[3], $m[4]);
             }
             if (preg_match('#^/tc/([^/]+)/([^/]+)/master\.m3u8$#', $path, $m)) {
                 return (new TranscodeController($this))->tcMaster($request, $m[1], $m[2]);
@@ -398,6 +427,20 @@ final class App
             $this->user = $user;
             $request->query['id'] = $m[1];
             return (new MediaController($this))->item($request);
+        }
+        if ($path === '/api/fs/media/annotations') {
+            if (!in_array($method, ['GET', 'POST'], true)) {
+                return Response::raw('Method Not Allowed', 'text/plain', 405);
+            }
+            try {
+                $user = $this->auth->authenticate($request, false);
+            } catch (ApiException $e) {
+                return Response::error($e->getMessage(), $e->apiCode);
+            }
+            $this->user = $user;
+            return $method === 'GET'
+                ? (new MediaController($this))->annotations($request)
+                : (new MediaController($this))->syncAnnotations($request);
         }
         if ($path === '/api/fs/media/progress') {
             if (!in_array($method, ['GET', 'POST'], true)) {

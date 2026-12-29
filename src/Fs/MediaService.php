@@ -78,7 +78,7 @@ final class MediaService
         foreach ($this->pdo->query('PRAGMA table_info("' . $p . 'media_items")')->fetchAll() as $ci) {
             $cols[(string) $ci['name']] = true;
         }
-        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0', 'poster' => "TEXT DEFAULT ''", 'artist' => "TEXT DEFAULT ''", 'album' => "TEXT DEFAULT ''"] as $col => $decl) {
+        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0', 'poster' => "TEXT DEFAULT ''", 'artist' => "TEXT DEFAULT ''", 'album' => "TEXT DEFAULT ''", 'album_artist' => "TEXT DEFAULT ''", 'cover' => "TEXT DEFAULT ''", 'release_date' => "TEXT DEFAULT ''", 'genre' => "TEXT DEFAULT ''", 'plot' => "TEXT DEFAULT ''"] as $col => $decl) {
             if (!isset($cols[$col])) {
                 try {
                     $this->pdo->exec('ALTER TABLE "' . $p . 'media_items" ADD COLUMN "' . $col . '" ' . $decl);
@@ -93,9 +93,20 @@ final class MediaService
             "play_count" INTEGER DEFAULT 0,
             "is_favorite" INTEGER DEFAULT 0,
             "played" INTEGER DEFAULT 0,
+            "rating" INTEGER DEFAULT 0,
             "updated_at" INTEGER,
             PRIMARY KEY ("user_id", "item_id")
         )');
+        $udCols = [];
+        foreach ($this->pdo->query('PRAGMA table_info("' . $p . 'media_user_data")')->fetchAll() as $ci) {
+            $udCols[(string) $ci['name']] = true;
+        }
+        if (!isset($udCols['rating'])) {
+            try {
+                $this->pdo->exec('ALTER TABLE "' . $p . 'media_user_data" ADD COLUMN "rating" INTEGER DEFAULT 0');
+            } catch (\Throwable) {
+            }
+        }
     }
 
     private static function normalizeType(string $type): string
@@ -139,6 +150,12 @@ final class MediaService
             'poster' => (string) ($r['poster'] ?? ''),
             'artist' => (string) ($r['artist'] ?? ''),
             'album' => (string) ($r['album'] ?? ''),
+            'album_name' => (string) ($r['album'] ?? ''),
+            'album_artist' => (string) ($r['album_artist'] ?? ''),
+            'cover' => (string) ($r['cover'] ?? ''),
+            'release_date' => (string) ($r['release_date'] ?? ''),
+            'genre' => (string) ($r['genre'] ?? ''),
+            'plot' => (string) ($r['plot'] ?? ''),
             'full_path' => (string) $r['full_path'],
             'folder_path' => (string) $r['folder_path'],
             'modified' => Util::rfc3339((int) ($r['modified'] ?? 0)),
@@ -358,13 +375,29 @@ final class MediaService
         }
         $sets = [];
         $params = [];
-        if (array_key_exists('hidden', $d)) {
-            $sets[] = '"hidden" = ?';
-            $params[] = !empty($d['hidden']) ? 1 : 0;
-        }
-        if (array_key_exists('scraped_name', $d) || array_key_exists('title', $d)) {
-            $sets[] = '"title" = ?';
-            $params[] = (string) ($d['scraped_name'] ?? ($d['title'] ?? ''));
+        $fields = [
+            'hidden' => null, 'title' => 'scraped_name', 'description' => null, 'year' => null, 'rating' => null,
+            'poster' => null, 'artist' => null, 'album' => null, 'album_artist' => null, 'cover' => null,
+            'release_date' => null, 'genre' => null, 'plot' => null,
+        ];
+        foreach ($fields as $col => $alias) {
+            $key = null;
+            if (array_key_exists($col, $d)) {
+                $key = $col;
+            } elseif ($alias !== null && array_key_exists($alias, $d)) {
+                $key = $alias;
+            }
+            if ($key === null) {
+                continue;
+            }
+            $sets[] = '"' . $col . '" = ?';
+            if ($col === 'hidden') {
+                $params[] = !empty($d[$key]) ? 1 : 0;
+            } elseif (in_array($col, ['year', 'rating'], true)) {
+                $params[] = $d[$key];
+            } else {
+                $params[] = (string) $d[$key];
+            }
         }
         if ($sets !== []) {
             $sets[] = '"updated_at" = ?';
@@ -373,6 +406,172 @@ final class MediaService
             $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET ' . implode(', ', $sets) . ' WHERE "id" = ?')->execute($params);
         }
         return $this->item($id);
+    }
+
+    /**
+     * Aggregate music albums by (album, album_artist).
+     *
+     * @return array{content:array<int,array<string,mixed>>,total:int}
+     */
+    public function albums(int $page = 1, int $pageSize = 40, string $keyword = '', int $scanPathId = 0, ?string $albumArtist = null, bool $includeHidden = false): array
+    {
+        $page = max(1, $page);
+        $pageSize = max(1, min(200, $pageSize));
+        $where = ['"media_type" = \'music\''];
+        $params = [];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        if ($scanPathId > 0) {
+            $where[] = '"scan_path_id" = ?';
+            $params[] = $scanPathId;
+        }
+        if ($albumArtist !== null) {
+            if ($albumArtist === '') {
+                $where[] = '("album_artist" = \'\' OR "album_artist" IS NULL)';
+            } else {
+                $where[] = '"album_artist" = ?';
+                $params[] = $albumArtist;
+            }
+        }
+        if ($keyword !== '') {
+            $where[] = '("album" LIKE ? OR "album_artist" LIKE ? OR "title" LIKE ?)';
+            array_push($params, '%' . $keyword . '%', '%' . $keyword . '%', '%' . $keyword . '%');
+        }
+        $w = ' WHERE ' . implode(' AND ', $where);
+        $countSt = $this->pdo->prepare('SELECT COUNT(*) FROM (SELECT 1 FROM "' . $this->p . 'media_items"' . $w . ' GROUP BY "album", "album_artist") t');
+        $countSt->execute($params);
+        $total = (int) $countSt->fetchColumn();
+        $offset = ($page - 1) * $pageSize;
+        $sql = 'SELECT "album" AS album_name, "album_artist", MAX("cover") AS cover, MAX("release_date") AS release_date,'
+            . ' COUNT(*) AS track_count, MAX("scan_path_id") AS scan_path_id'
+            . ' FROM "' . $this->p . 'media_items"' . $w
+            . ' GROUP BY "album", "album_artist" ORDER BY "album" ASC, "album_artist" ASC LIMIT ' . $pageSize . ' OFFSET ' . $offset;
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        $out = [];
+        foreach ($st->fetchAll() as $r) {
+            $out[] = [
+                'album_name' => (string) ($r['album_name'] ?? ''),
+                'album_artist' => (string) ($r['album_artist'] ?? ''),
+                'cover' => (string) ($r['cover'] ?? ''),
+                'release_date' => (string) ($r['release_date'] ?? ''),
+                'track_count' => (int) ($r['track_count'] ?? 0),
+                'scan_path_id' => (int) ($r['scan_path_id'] ?? 0),
+            ];
+        }
+        return ['content' => $out, 'total' => $total];
+    }
+
+    /**
+     * Aggregate music artists by album_artist.
+     *
+     * @return array{content:array<int,array<string,mixed>>,total:int}
+     */
+    public function artists(int $page = 1, int $pageSize = 40, string $keyword = '', int $scanPathId = 0, bool $includeHidden = false): array
+    {
+        $page = max(1, $page);
+        $pageSize = max(1, min(200, $pageSize));
+        $where = ['"media_type" = \'music\''];
+        $params = [];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        if ($scanPathId > 0) {
+            $where[] = '"scan_path_id" = ?';
+            $params[] = $scanPathId;
+        }
+        if ($keyword !== '') {
+            $where[] = '"album_artist" LIKE ?';
+            $params[] = '%' . $keyword . '%';
+        }
+        $w = ' WHERE ' . implode(' AND ', $where);
+        $countSt = $this->pdo->prepare('SELECT COUNT(*) FROM (SELECT 1 FROM "' . $this->p . 'media_items"' . $w . ' GROUP BY "album_artist") t');
+        $countSt->execute($params);
+        $total = (int) $countSt->fetchColumn();
+        $offset = ($page - 1) * $pageSize;
+        $sql = 'SELECT "album_artist" AS artist, COUNT(DISTINCT "album") AS album_count, COUNT(*) AS track_count,'
+            . ' MAX("cover") AS cover, MAX("scan_path_id") AS scan_path_id'
+            . ' FROM "' . $this->p . 'media_items"' . $w
+            . ' GROUP BY "album_artist" ORDER BY "album_artist" ASC LIMIT ' . $pageSize . ' OFFSET ' . $offset;
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        $out = [];
+        foreach ($st->fetchAll() as $r) {
+            $out[] = [
+                'artist' => (string) ($r['artist'] ?? ''),
+                'album_count' => (int) ($r['album_count'] ?? 0),
+                'track_count' => (int) ($r['track_count'] ?? 0),
+                'cover' => (string) ($r['cover'] ?? ''),
+                'scan_path_id' => (int) ($r['scan_path_id'] ?? 0),
+            ];
+        }
+        return ['content' => $out, 'total' => $total];
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    public function albumItems(string $albumName, string $albumArtist, int $scanPathId = 0, bool $includeHidden = true): array
+    {
+        $where = ['"media_type" = \'music\''];
+        $params = [];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        if ($albumName === '') {
+            $where[] = '("album" = \'\' OR "album" IS NULL)';
+        } else {
+            $where[] = '"album" = ?';
+            $params[] = $albumName;
+        }
+        if ($albumArtist === '') {
+            $where[] = '("album_artist" = \'\' OR "album_artist" IS NULL)';
+        } else {
+            $where[] = '"album_artist" = ?';
+            $params[] = $albumArtist;
+        }
+        if ($scanPathId > 0) {
+            $where[] = '"scan_path_id" = ?';
+            $params[] = $scanPathId;
+        }
+        $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_items" WHERE ' . implode(' AND ', $where) . ' ORDER BY "file_name" ASC, "id" ASC');
+        $st->execute($params);
+        return array_map(fn (array $r): array => $this->formatItem($r), $st->fetchAll());
+    }
+
+    /**
+     * Batch update all tracks of an album.
+     *
+     * @param array<string,mixed> $patch keys: new_album_name, new_album_artist, cover, release_date, genre, plot, description
+     */
+    public function updateAlbum(string $albumName, string $albumArtist, int $scanPathId, array $patch): int
+    {
+        $items = $this->albumItems($albumName, $albumArtist, $scanPathId, true);
+        $mapped = [];
+        if (array_key_exists('new_album_name', $patch)) {
+            $mapped['album'] = (string) $patch['new_album_name'];
+        }
+        if (array_key_exists('new_album_artist', $patch)) {
+            $mapped['album_artist'] = (string) $patch['new_album_artist'];
+        }
+        foreach (['cover', 'release_date', 'genre', 'plot', 'description'] as $k) {
+            if (array_key_exists($k, $patch)) {
+                $mapped[$k] = (string) $patch[$k];
+            }
+        }
+        foreach ($items as $it) {
+            $this->updateItem((int) $it['id'], $mapped);
+        }
+        return count($items);
+    }
+
+    public function coverReferenced(string $cover): bool
+    {
+        if ($cover === '') {
+            return false;
+        }
+        $st = $this->pdo->prepare('SELECT COUNT(*) FROM "' . $this->p . 'media_items" WHERE "cover" = ?');
+        $st->execute([$cover]);
+        return (int) $st->fetchColumn() > 0;
     }
 
     public function deleteItem(int $id): void
@@ -405,7 +604,7 @@ final class MediaService
                     !empty($p['updated_at']) ? (int) strtotime((string) $p['updated_at']) : time(),
                 ]);
             }
-            $is = $this->pdo->prepare('INSERT OR REPLACE INTO "' . $this->p . 'media_items" ("id","media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","description","year","rating","poster","artist","album","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+            $is = $this->pdo->prepare('INSERT OR REPLACE INTO "' . $this->p . 'media_items" ("id","media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","description","year","rating","poster","artist","album","album_artist","cover","release_date","genre","plot","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
             foreach ($items as $it) {
                 if (!is_array($it) || empty($it['full_path'])) {
                     continue;
@@ -416,8 +615,9 @@ final class MediaService
                     (string) ($it['mime_type'] ?? ''), !empty($it['hidden']) ? 1 : 0,
                     (string) ($it['title'] ?? ''), (string) ($it['description'] ?? ''), (int) ($it['year'] ?? 0),
                     (float) ($it['rating'] ?? 0), (string) ($it['poster'] ?? ''), (string) ($it['artist'] ?? ''),
-                    (string) ($it['album'] ?? ''), (string) $it['full_path'],
-                    (string) ($it['folder_path'] ?? Path::dir((string) $it['full_path'])),
+                    (string) ($it['album'] ?? ''), (string) ($it['album_artist'] ?? ''), (string) ($it['cover'] ?? ''),
+                    (string) ($it['release_date'] ?? ''), (string) ($it['genre'] ?? ''), (string) ($it['plot'] ?? ''),
+                    (string) $it['full_path'], (string) ($it['folder_path'] ?? Path::dir((string) $it['full_path'])),
                     !empty($it['modified']) ? (int) strtotime((string) $it['modified']) : time(),
                     !empty($it['created_at']) ? (int) strtotime((string) $it['created_at']) : time(),
                     !empty($it['updated_at']) ? (int) strtotime((string) $it['updated_at']) : time(),
@@ -872,8 +1072,19 @@ final class MediaService
             'play_count' => (int) ($r['play_count'] ?? 0),
             'is_favorite' => (bool) ($r['is_favorite'] ?? false),
             'played' => (bool) ($r['played'] ?? false),
+            'rating' => (int) ($r['rating'] ?? 0),
             'updated_at' => !empty($r['updated_at']) ? Util::rfc3339((int) $r['updated_at']) : null,
         ];
+    }
+
+    public function setRating(int $userId, int $itemId, int $rating): array
+    {
+        $cur = $this->getUserData($userId, $itemId);
+        $rating = max(0, min(5, $rating));
+        $st = $this->pdo->prepare('INSERT INTO "' . $this->p . 'media_user_data" ("user_id","item_id","playback_position_ticks","play_count","is_favorite","played","rating","updated_at") VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT("user_id","item_id") DO UPDATE SET "rating"=excluded."rating","updated_at"=excluded."updated_at"');
+        $st->execute([$userId, $itemId, $cur['playback_position_ticks'], $cur['play_count'], $cur['is_favorite'] ? 1 : 0, $cur['played'] ? 1 : 0, $rating, time()]);
+        return $this->getUserData($userId, $itemId);
     }
 
     public function saveProgress(int $userId, int $itemId, int $ticks, ?bool $played = null): array

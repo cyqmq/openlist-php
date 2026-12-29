@@ -8,6 +8,7 @@ use OpenList\App;
 use OpenList\Auth\Ldap;
 use OpenList\Auth\Totp;
 use OpenList\Auth\Users;
+use OpenList\Fs\MediaExtraService;
 use OpenList\Http\ApiException;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
@@ -82,7 +83,9 @@ final class AuthController
                 $this->app->settings->get('ldap_manager_dn'),
                 $this->app->settings->get('ldap_manager_password'),
                 $this->app->settings->get('ldap_user_search_base'),
-                $this->app->settings->get('ldap_user_search_filter', '(uid=%s)')
+                $this->app->settings->get('ldap_user_search_filter', '(uid=%s)'),
+                $this->app->settings->getBool('ldap_start_tls'),
+                $this->app->settings->getBool('ldap_skip_tls_verify')
             );
         } catch (\Throwable $e) {
             return Response::error('ldap error: ' . $e->getMessage(), 500);
@@ -435,6 +438,10 @@ final class AuthController
         if ($access === '') {
             throw new \RuntimeException('token exchange failed');
         }
+        $idToken = trim((string) ($tok['json']['id_token'] ?? ''));
+        if ($idToken !== '') {
+            $this->ssoVerifyIdToken($idToken, $clientId, $clientSecret, $disc);
+        }
         $info = $this->ssoHttp('GET', $disc['userinfo_endpoint'], ['Authorization: Bearer ' . $access, 'Accept: application/json']);
         $u = is_array($info['json']) ? $info['json'] : [];
         $sub = trim((string) ($u['sub'] ?? ($u['id'] ?? '')));
@@ -454,6 +461,189 @@ final class AuthController
             $uname = explode('@', $uname, 2)[0];
         }
         return [$sub, $uname];
+    }
+
+    /**
+     * Verify an OIDC id_token when the provider returns one. Supports HS256/384/512
+     * with the client secret and RS/ES algorithms via sso_jwt_public_key (PEM or
+     * JWKS JSON) or the provider's jwks_uri. Validates exp/nbf/aud/iss.
+     *
+     * @param array<string,mixed> $disc
+     * @return array<string,mixed> claims
+     */
+    private function ssoVerifyIdToken(string $idToken, string $clientId, string $clientSecret, array $disc): array
+    {
+        $parts = explode('.', $idToken);
+        if (count($parts) !== 3) {
+            throw new \RuntimeException('malformed id_token');
+        }
+        $decode = static function (string $b64): string {
+            $pad = strlen($b64) % 4;
+            $raw = base64_decode(strtr($b64 . ($pad > 0 ? str_repeat('=', 4 - $pad) : ''), '-_', '+/'), true);
+            if ($raw === false) {
+                throw new \RuntimeException('malformed id_token encoding');
+            }
+            return $raw;
+        };
+        $header = json_decode($decode($parts[0]), true);
+        $claims = json_decode($decode($parts[1]), true);
+        if (!is_array($header) || !is_array($claims)) {
+            throw new \RuntimeException('malformed id_token JSON');
+        }
+        $alg = strtoupper((string) ($header['alg'] ?? ''));
+        $sig = $decode($parts[2]);
+        $signingInput = $parts[0] . '.' . $parts[1];
+        if ($alg === '') {
+            throw new \RuntimeException('id_token alg missing');
+        }
+        $hmac = ['HS256' => 'sha256', 'HS384' => 'sha384', 'HS512' => 'sha512'];
+        if (isset($hmac[$alg])) {
+            $expected = hash_hmac($hmac[$alg], $signingInput, $clientSecret, true);
+            if (!hash_equals($expected, $sig)) {
+                throw new \RuntimeException('id_token signature invalid');
+            }
+        } else {
+            $publicKey = $this->ssoResolveIdTokenKey($header, $disc);
+            if ($publicKey === null) {
+                throw new \RuntimeException('id_token verification key not found');
+            }
+            $opensslAlg = match ($alg) {
+                'RS256', 'ES256' => OPENSSL_ALGO_SHA256,
+                'RS384', 'ES384' => OPENSSL_ALGO_SHA384,
+                'RS512', 'ES512' => OPENSSL_ALGO_SHA512,
+                default => throw new \RuntimeException('unsupported id_token alg: ' . $alg),
+            };
+            $ok = @openssl_verify($signingInput, $sig, $publicKey, $opensslAlg);
+            if ($ok !== 1) {
+                throw new \RuntimeException('id_token signature invalid');
+            }
+        }
+        $now = time();
+        if (isset($claims['exp']) && $now > (int) $claims['exp'] + 60) {
+            throw new \RuntimeException('id_token expired');
+        }
+        if (isset($claims['nbf']) && $now + 60 < (int) $claims['nbf']) {
+            throw new \RuntimeException('id_token not active yet');
+        }
+        if (isset($claims['aud'])) {
+            $aud = $claims['aud'];
+            $okAud = is_array($aud) ? in_array($clientId, array_map('strval', $aud), true) : (string) $aud === $clientId;
+            if (!$okAud) {
+                throw new \RuntimeException('id_token audience mismatch');
+            }
+        }
+        if (!empty($disc['issuer']) && !empty($claims['iss'])) {
+            if (rtrim((string) $claims['iss'], '/') !== rtrim((string) $disc['issuer'], '/')) {
+                throw new \RuntimeException('id_token issuer mismatch');
+            }
+        }
+        return $claims;
+    }
+
+    /** @param array<string,mixed> $header @param array<string,mixed> $disc */
+    private function ssoResolveIdTokenKey(array $header, array $disc): ?string
+    {
+        $configured = trim($this->app->settings->get('sso_jwt_public_key', ''));
+        $keys = null;
+        if ($configured !== '') {
+            $j = str_starts_with(ltrim($configured), '{') ? json_decode($configured, true) : null;
+            if (is_array($j)) {
+                $keys = is_array($j['keys'] ?? null) ? $j['keys'] : [];
+            } elseif (str_contains($configured, 'BEGIN PUBLIC KEY')) {
+                return $configured;
+            }
+        }
+        if ($keys === null) {
+            $jwksUri = (string) ($disc['jwks_uri'] ?? '');
+            if ($jwksUri === '') {
+                return null;
+            }
+            try {
+                $res = $this->ssoHttp('GET', $jwksUri, ['Accept: application/json']);
+            } catch (\Throwable) {
+                return null;
+            }
+            $j = is_array($res['json']) ? $res['json'] : [];
+            $keys = is_array($j['keys'] ?? null) ? $j['keys'] : [];
+        }
+        $kid = (string) ($header['kid'] ?? '');
+        foreach ($keys as $k) {
+            if (!is_array($k)) {
+                continue;
+            }
+            if ($kid !== '' && isset($k['kid']) && (string) $k['kid'] !== $kid) {
+                continue;
+            }
+            try {
+                return $this->ssoJwkToPem($k);
+            } catch (\Throwable) {
+                continue;
+            }
+        }
+        return null;
+    }
+
+    /** @param array<string,mixed> $jwk */
+    private function ssoJwkToPem(array $jwk): string
+    {
+        $kty = (string) ($jwk['kty'] ?? '');
+        $b64u = static function (string $s): string {
+            $pad = strlen($s) % 4;
+            $r = base64_decode(strtr($s . ($pad > 0 ? str_repeat('=', 4 - $pad) : ''), '-_', '+/'), true);
+            if ($r === false) {
+                throw new \RuntimeException('invalid base64url');
+            }
+            return $r;
+        };
+        if ($kty === 'RSA') {
+            $n = $b64u((string) ($jwk['n'] ?? ''));
+            $e = $b64u((string) ($jwk['e'] ?? ''));
+            $derInt = static function (string $v): string {
+                $v = ltrim($v, "\0");
+                if ($v === '' || (ord($v[0]) & 0x80)) {
+                    $v = "\0" . $v;
+                }
+                return "\x02" . self::ssoDerLen(strlen($v)) . $v;
+            };
+            $rsaKey = $derInt($n) . $derInt($e);
+            $rsaPub = "\x30" . self::ssoDerLen(strlen($rsaKey)) . $rsaKey;
+            $algId = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+            $bit = "\x03" . self::ssoDerLen(strlen($rsaPub) + 1) . "\x00" . $rsaPub;
+            $spki = "\x30" . self::ssoDerLen(strlen($algId . $bit)) . $algId . $bit;
+            return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($spki), 64, "\n") . "-----END PUBLIC KEY-----\n";
+        }
+        if ($kty === 'EC') {
+            $crv = (string) ($jwk['crv'] ?? '');
+            $prefixes = [
+                'P-256' => ['3059301306072a8648ce3d020106082a8648ce3d030107034200', 32],
+                'P-384' => ['3076301006072a8648ce3d020106052b81040022036200', 48],
+                'P-521' => ['30819b301006072a8648ce3d020106052b8104002303818600', 66],
+            ];
+            if (!isset($prefixes[$crv])) {
+                throw new \RuntimeException('unsupported EC curve');
+            }
+            $x = $b64u((string) ($jwk['x'] ?? ''));
+            $y = $b64u((string) ($jwk['y'] ?? ''));
+            if (strlen($x) !== $prefixes[$crv][1] || strlen($y) !== $prefixes[$crv][1]) {
+                throw new \RuntimeException('invalid EC coordinates');
+            }
+            $der = hex2bin($prefixes[$crv][0]) . "\x04" . $x . $y;
+            return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n";
+        }
+        throw new \RuntimeException('unsupported JWK type');
+    }
+
+    private static function ssoDerLen(int $len): string
+    {
+        if ($len < 128) {
+            return chr($len);
+        }
+        $b = '';
+        while ($len > 0) {
+            $b = chr($len & 0xFF) . $b;
+            $len >>= 8;
+        }
+        return chr(0x80 | strlen($b)) . $b;
     }
 
     /** Normalize a username the same way the original handler does. */
@@ -692,16 +882,87 @@ final class AuthController
         return Response::json(null);
     }
 
-    /** SSH public keys are not implemented in the PHP port; report an empty page. */
+    /** GET /api/me/sshkey/list */
     public function sshkeyList(Request $request): Response
     {
-        return Response::json(['content' => [], 'total' => 0]);
+        $user = $this->app->user;
+        if ($user === null || Users::isGuest($user)) {
+            return Response::error('user invalid', 401);
+        }
+        $extra = new MediaExtraService($this->app);
+        return Response::json($extra->sshKeys((int) $user['id'], $request->int('page', 1), $request->int('per_page', 0)));
     }
 
-    /** Media app keys are not implemented in the PHP port; report an empty list. */
+    /** POST /api/me/sshkey/add */
+    public function sshkeyAdd(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null || Users::isGuest($user)) {
+            return Response::error('user invalid', 401);
+        }
+        $title = $request->str('title');
+        $key = $request->str('key', $request->str('key_str'));
+        if ($title === '' || $key === '') {
+            return Response::error('request invalid', 400);
+        }
+        try {
+            (new MediaExtraService($this->app))->addSshKey((int) $user['id'], $title, $key);
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+        return Response::json(null);
+    }
+
+    /** POST /api/me/sshkey/delete?id= */
+    public function sshkeyDelete(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null || Users::isGuest($user)) {
+            return Response::error('user invalid', 401);
+        }
+        $id = $request->int('id', 0);
+        if ($id <= 0) {
+            return Response::error('id format invalid', 400);
+        }
+        if (!(new MediaExtraService($this->app))->deleteSshKey($id, (int) $user['id'])) {
+            return Response::error('failed to get public key', 404);
+        }
+        return Response::json(null);
+    }
+
+    /** GET /api/me/appkey/list */
     public function appkeyList(Request $request): Response
     {
-        return Response::json([]);
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('未登录', 401);
+        }
+        return Response::json((new MediaExtraService($this->app))->appKeys((int) $user['id']));
+    }
+
+    /** POST /api/me/appkey/create */
+    public function appkeyCreate(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('未登录', 401);
+        }
+        return Response::json((new MediaExtraService($this->app))->createAppKey((int) $user['id'], $request->str('name')));
+    }
+
+    /** POST /api/me/appkey/delete?id= */
+    public function appkeyDelete(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('未登录', 401);
+        }
+        $id = $request->int('id', 0);
+        if ($id <= 0) {
+            return Response::error('无效的ID', 400);
+        }
+        (new MediaExtraService($this->app))->deleteAppKey((int) $user['id'], $id);
+        return Response::json(null);
     }
 
     public function updateMe(Request $request): Response

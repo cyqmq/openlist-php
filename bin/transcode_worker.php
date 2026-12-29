@@ -172,6 +172,90 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
             $cmd[] = '-b:a';
             $cmd[] = (string) ($profile['audio_bitrate'] ?? '160k');
         }
+        $format = strtolower((string) ($out['format'] ?? 'hls'));
+        if ($format === 'mp4') {
+            $cmd[] = '-movflags';
+            $cmd[] = '+faststart';
+            $cmd[] = '-f';
+            $cmd[] = 'mp4';
+            $cmd[] = $tmpDir . DIRECTORY_SEPARATOR . 'video.mp4';
+            $code = runProcess($cmd, 6 * 3600, $stdout, $stderr);
+            if ($code !== 0) {
+                throw new \RuntimeException('ffmpeg failed: ' . substr(trim((string) $stderr), -1500));
+            }
+            $video = $tmpDir . DIRECTORY_SEPARATOR . 'video.mp4';
+            if (!is_file($video) || filesize($video) === 0) {
+                throw new \RuntimeException('ffmpeg produced no mp4 output');
+            }
+            $data = (string) file_get_contents($video);
+            $url = $base . '/api/transcode/worker/file?job=' . rawurlencode($jobId) . '&profile=' . rawurlencode($profileName) . '&name=video.mp4';
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $data, CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT => 300, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $token, 'Content-Type: application/octet-stream']]);
+            $res = curl_exec($ch);
+            $st = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            curl_close($ch);
+            if ($st !== 204) {
+                throw new \RuntimeException('mp4 upload failed: HTTP ' . $st . ' ' . (string) $res);
+            }
+            $elapsed = microtime(true) - $started;
+            httpJson('POST', $base . '/api/transcode/worker/job/finish', [
+                'job_id' => $jobId, 'status' => 'finished', 'stats' => [
+                    'elapsed' => $elapsed, 'fps' => 0, 'speed' => $duration > 0 && $elapsed > 0 ? $duration / $elapsed : 0, 'bytes_out' => strlen($data),
+                ],
+            ], ['Authorization' => 'Bearer ' . $token]);
+            return;
+        }
+        if ($format === 'dash') {
+            $cmd[] = '-f';
+            $cmd[] = 'dash';
+            $cmd[] = '-seg_duration';
+            $cmd[] = (string) $segDur;
+            $cmd[] = '-use_template';
+            $cmd[] = '0';
+            $cmd[] = '-use_timeline';
+            $cmd[] = '1';
+            $cmd[] = '-init_seg_name';
+            $cmd[] = 'init-stream$RepresentationID$.m4s';
+            $cmd[] = '-media_seg_name';
+            $cmd[] = 'chunk-stream$RepresentationID$-$Number%05d$.m4s';
+            $cmd[] = $tmpDir . DIRECTORY_SEPARATOR . 'manifest.mpd';
+            $code = runProcess($cmd, 6 * 3600, $stdout, $stderr);
+            if ($code !== 0) {
+                throw new \RuntimeException('ffmpeg failed: ' . substr(trim((string) $stderr), -1500));
+            }
+            $files = glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [];
+            $uploadedCount = 0;
+            $bytesOut = 0;
+            foreach ($files as $f) {
+                $name = basename($f);
+                if ($name === 'manifest.mpd' || str_ends_with($name, '.m4s')) {
+                    $data = (string) file_get_contents($f);
+                    $bytesOut += strlen($data);
+                    $url = $base . '/api/transcode/worker/file?job=' . rawurlencode($jobId) . '&profile=' . rawurlencode($profileName) . '&name=' . rawurlencode($name);
+                    $ch = curl_init($url);
+                    curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $data, CURLOPT_RETURNTRANSFER => true,
+                        CURLOPT_TIMEOUT => 300, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $token, 'Content-Type: application/octet-stream']]);
+                    $res = curl_exec($ch);
+                    $st = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+                    curl_close($ch);
+                    if ($st !== 204) {
+                        throw new \RuntimeException('dash upload failed: HTTP ' . $st . ' ' . (string) $res);
+                    }
+                    $uploadedCount++;
+                }
+            }
+            if ($uploadedCount === 0) {
+                throw new \RuntimeException('ffmpeg produced no dash files');
+            }
+            $elapsed = microtime(true) - $started;
+            httpJson('POST', $base . '/api/transcode/worker/job/finish', [
+                'job_id' => $jobId, 'status' => 'finished', 'stats' => [
+                    'elapsed' => $elapsed, 'fps' => 0, 'speed' => $duration > 0 && $elapsed > 0 ? $duration / $elapsed : 0, 'bytes_out' => $bytesOut,
+                ],
+            ], ['Authorization' => 'Bearer ' . $token]);
+            return;
+        }
         $cmd[] = '-f';
         $cmd[] = 'hls';
         $cmd[] = '-hls_time';
@@ -181,29 +265,27 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
         $cmd[] = '-hls_segment_filename';
         $cmd[] = $tmpDir . DIRECTORY_SEPARATOR . 'seg-%d.ts';
         $cmd[] = $tmpDir . DIRECTORY_SEPARATOR . 'playlist.m3u8';
-        $code = runProcess($cmd, 6 * 3600, $stdout, $stderr);
-        if ($code !== 0) {
-            throw new \RuntimeException('ffmpeg failed: ' . substr(trim((string) $stderr), -1500));
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = @proc_open($cmd, $spec, $pipes);
+        if (!is_resource($proc)) {
+            throw new \RuntimeException('failed to start ffmpeg');
         }
-        $files = glob($tmpDir . DIRECTORY_SEPARATOR . 'seg-*.ts') ?: [];
+        fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
         $segs = [];
-        foreach ($files as $f) {
-            if (preg_match('/seg-(\d+)\.ts$/', $f, $m)) {
-                $segs[(int) $m[1]] = $f;
-            }
-        }
-        ksort($segs);
-        if ($segs === []) {
-            throw new \RuntimeException('ffmpeg produced no segments');
-        }
+        $uploaded = [];
+        $sizes = [];
         $bytesOut = 0;
-        $last = max(array_keys($segs));
-        foreach ($segs as $seq => $path) {
+        $deadline = microtime(true) + 6 * 3600;
+        $uploadSeg = function (int $seq, string $path, bool $final, bool $force = false) use (&$uploaded, &$bytesOut, $base, $jobId, $profileName, $token, $segDur): void {
+            if (isset($uploaded[$seq]) && !$force) {
+                return;
+            }
             $data = (string) file_get_contents($path);
             $bytesOut += strlen($data);
-            $isFinal = $seq === $last ? '1' : '0';
             $url = $base . '/api/transcode/worker/segment?job=' . rawurlencode($jobId) . '&profile=' . rawurlencode($profileName)
-                . '&seq=' . $seq . '&duration=' . $segDur . '&final=' . $isFinal;
+                . '&seq=' . $seq . '&duration=' . $segDur . '&final=' . ($final ? '1' : '0');
             $ch = curl_init($url);
             curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $data, CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_TIMEOUT => 120, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $token, 'Content-Type: application/octet-stream']]);
@@ -213,6 +295,64 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
             if ($st !== 204) {
                 throw new \RuntimeException('segment upload failed: HTTP ' . $st . ' ' . (string) $res);
             }
+            $uploaded[$seq] = true;
+        };
+        $running = true;
+        while (true) {
+            $stderr .= (string) stream_get_contents($pipes[2]);
+            (string) stream_get_contents($pipes[1]);
+            $status = proc_get_status($proc);
+            $running = $status['running'];
+            $files = glob($tmpDir . DIRECTORY_SEPARATOR . 'seg-*.ts') ?: [];
+            foreach ($files as $f) {
+                if (!preg_match('/seg-(\d+)\.ts$/', $f, $m)) {
+                    continue;
+                }
+                $seq = (int) $m[1];
+                $segs[$seq] = $f;
+                if (isset($uploaded[$seq])) {
+                    continue;
+                }
+                $size = @filesize($f) ?: 0;
+                $stable = isset($sizes[$seq]) && $sizes[$seq] === $size && $size > 0;
+                if (!$running || $stable) {
+                    $sizes[$seq] = $size;
+                    if ($stable || !$running) {
+                        $uploadSeg($seq, $f, false);
+                    }
+                } else {
+                    $sizes[$seq] = $size;
+                }
+            }
+            if (!$running) {
+                break;
+            }
+            if (microtime(true) > $deadline) {
+                proc_terminate($proc, 9);
+                $stderr .= "\n[timeout]";
+                break;
+            }
+            usleep(150000);
+        }
+        $stderr .= (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+        if ($code !== 0 && trim($stderr) !== '') {
+            throw new \RuntimeException('ffmpeg failed: ' . substr(trim($stderr), -1500));
+        }
+        ksort($segs);
+        if ($segs === []) {
+            throw new \RuntimeException('ffmpeg produced no segments');
+        }
+        $last = max(array_keys($segs));
+        foreach ($segs as $seq => $path) {
+            $isLast = (int) $seq === $last;
+            $uploadSeg((int) $seq, $path, $isLast, $isLast);
+        }
+        if ($code !== 0) {
+            // Non-zero exit without stderr: still fail if no segment could be produced.
+            throw new \RuntimeException('ffmpeg failed with exit code ' . $code);
         }
         $elapsed = microtime(true) - $started;
         httpJson('POST', $base . '/api/transcode/worker/job/finish', [

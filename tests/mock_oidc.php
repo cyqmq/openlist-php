@@ -40,18 +40,27 @@ if ($path === '/authorize') {
 if ($path === '/token' && $method === 'POST') {
     parse_str((string) file_get_contents('php://input'), $f);
     $code = (string) ($f['code'] ?? '');
-    if (($f['client_id'] ?? '') !== 'test-client' || ($f['client_secret'] ?? '') !== 'test-secret' || ($f['grant_type'] ?? '') !== 'authorization_code' || !in_array($code, ['good-code', 'new-code'], true)) {
+    if (($f['client_id'] ?? '') !== 'test-client' || ($f['client_secret'] ?? '') !== 'test-secret' || ($f['grant_type'] ?? '') !== 'authorization_code' || !in_array($code, ['good-code', 'new-code', 'badid-code'], true)) {
         oj(400, ['error' => 'invalid_grant', 'error_description' => 'bad code or client']);
     }
-    oj(200, ['access_token' => 'tok-' . $code, 'token_type' => 'Bearer', 'expires_in' => 3600]);
+    $sub = $code === 'good-code' ? 'sub-123' : ($code === 'new-code' ? 'sub-999' : 'sub-bad');
+    $name = $code === 'good-code' ? 'oidcuser' : ($code === 'new-code' ? 'newuser' : 'baduser');
+    $b64u = static fn (string $d): string => rtrim(strtr(base64_encode($d), '+/', '-_'), '=');
+    $head = $b64u((string) json_encode(['alg' => 'HS256', 'typ' => 'JWT']));
+    $payload = $b64u((string) json_encode(['iss' => $base, 'aud' => 'test-client', 'sub' => $sub, 'name' => $name, 'exp' => time() + 300, 'iat' => time()]));
+    $sig = $b64u(hash_hmac('sha256', $head . '.' . $payload, $code === 'badid-code' ? 'wrong-secret' : 'test-secret', true));
+    oj(200, ['access_token' => 'tok-' . $code, 'token_type' => 'Bearer', 'expires_in' => 3600, 'id_token' => $head . '.' . $payload . '.' . $sig]);
 }
 if ($path === '/userinfo') {
     $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
-    if (!preg_match('/^Bearer\s+tok-(good-code|new-code)$/', $auth, $m)) {
+    if (!preg_match('/^Bearer\s+tok-(good-code|new-code|badid-code)$/', $auth, $m)) {
         oj(401, ['error' => 'invalid_token']);
     }
     if ($m[1] === 'good-code') {
         oj(200, ['sub' => 'sub-123', 'preferred_username' => 'oidcuser', 'email' => 'oidcuser@example.com', 'name' => 'oidcuser']);
+    }
+    if ($m[1] === 'badid-code') {
+        oj(200, ['sub' => 'sub-bad', 'preferred_username' => 'baduser', 'email' => 'baduser@example.com', 'name' => 'baduser']);
     }
     oj(200, ['sub' => 'sub-999', 'preferred_username' => 'newuser', 'email' => 'newuser@example.com', 'name' => 'newuser']);
 }

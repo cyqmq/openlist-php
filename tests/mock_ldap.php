@@ -11,12 +11,36 @@ declare(strict_types=1);
  */
 
 $port = (int) ($argv[1] ?? 13890);
-$server = @stream_socket_server('tcp://127.0.0.1:' . $port, $errno, $errstr);
+$mode = strtolower((string) ($argv[2] ?? ''));
+$pemFile = '';
+$ctx = null;
+if ($mode === 'starttls' || $mode === 'ldaps') {
+    $cnf = 'C:\\Users\\Administrator\\AppData\\Local\\Temp\\opencode\\php\\extras\\ssl\\openssl.cnf';
+    $opts = ['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA];
+    if (is_file($cnf)) {
+        $opts['config'] = $cnf;
+    }
+    $key = openssl_pkey_new($opts);
+    if ($key === false) {
+        fwrite(STDERR, "failed to create TLS key\n");
+        exit(1);
+    }
+    $csr = openssl_csr_new(['commonName' => '127.0.0.1'], $key, is_file($cnf) ? ['config' => $cnf] : []);
+    $cert = openssl_csr_sign($csr, null, $key, 365, is_file($cnf) ? ['config' => $cnf] : []);
+    openssl_x509_export($cert, $certPem);
+    openssl_pkey_export($key, $keyPem, null, is_file($cnf) ? ['config' => $cnf] : []);
+    $pemFile = tempnam(sys_get_temp_dir(), 'olldap_');
+    file_put_contents($pemFile, $certPem . $keyPem);
+    $ctx = stream_context_create(['ssl' => ['local_cert' => $pemFile, 'allow_self_signed' => true, 'verify_peer' => false, 'verify_peer_name' => false]]);
+}
+$server = $mode === 'ldaps'
+    ? @stream_socket_server('ssl://127.0.0.1:' . $port, $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx)
+    : @stream_socket_server('tcp://127.0.0.1:' . $port, $errno, $errstr);
 if ($server === false) {
     fwrite(STDERR, "listen failed: $errstr\n");
     exit(1);
 }
-fwrite(STDOUT, "mock ldap listening on 127.0.0.1:$port\n");
+fwrite(STDOUT, "mock ldap listening on 127.0.0.1:$port" . ($mode !== '' ? " ($mode)" : '') . "\n");
 fflush(STDOUT);
 
 function ldap_len(int $n): string
@@ -144,6 +168,16 @@ while (true) {
     stream_set_timeout($conn, 10);
     while (($msg = ldap_read($conn)) !== null) {
         [$id, $opTag, $op] = $msg;
+        if ($opTag === 0x77) { // ExtendedRequest StartTLS
+            $ext = ldap_tlv(0x78, ldap_int(0, 0x0A) . ldap_tlv(0x04, '') . ldap_tlv(0x04, '') . ldap_tlv(0x8A, 'StartTLS') . ldap_tlv(0x8B, ''));
+            fwrite($conn, ldap_msg($id, $ext));
+            stream_context_set_option($conn, ['ssl' => ['local_cert' => $pemFile, 'allow_self_signed' => true, 'verify_peer' => false]]);
+            $ok = @stream_socket_enable_crypto($conn, true, STREAM_CRYPTO_METHOD_TLS_SERVER);
+            if ($ok !== true) {
+                break;
+            }
+            continue;
+        }
         if ($opTag === 0x60) { // BindRequest
             $tlvs = ldap_tlvs($op);
             $dn = $tlvs[1][1] ?? '';

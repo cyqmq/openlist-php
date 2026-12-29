@@ -29,7 +29,7 @@ final class TaskService
     ];
 
     /** Task types actually executed by the PHP worker. */
-    public const RUNNABLE_TYPES = ['upload', 'copy', 'move', 'decompress', 'offline_download'];
+    public const RUNNABLE_TYPES = ['upload', 'copy', 'move', 'decompress', 'offline_download', 'seed_generate', 'seed_save'];
 
     private App $app;
     /** @var array<int,array<string,mixed>|null> */
@@ -242,6 +242,8 @@ final class TaskService
             'move' => 'moving',
             'decompress' => 'decompressing',
             'offline_download' => 'downloading',
+            'seed_generate' => 'generating seed',
+            'seed_save' => 'saving seed',
             default => 'uploading',
         };
         $store->updateTask($id, ['status' => $statusText, 'state' => 'running', 'error' => '']);
@@ -284,6 +286,30 @@ final class TaskService
                     (new OfflineDownloadService($this->app))->download($this->app, $payload, static function (float $pct, int $received) use ($store, $id): void {
                         $store->updateTask($id, ['progress' => max(0.0, min(100.0, $pct)), 'total_bytes' => $received, 'status' => 'downloading']);
                     });
+                    break;
+                case 'seed_generate':
+                    $creatorId = (int) ($payload['user_id'] ?? $task['creator_id'] ?? 0);
+                    $user = $this->app->store->userById($creatorId);
+                    if ($user === null) {
+                        throw new \RuntimeException('seed creator not found');
+                    }
+                    $req = is_array($payload['request'] ?? null) ? $payload['request'] : $payload;
+                    unset($req['user_id'], $req['creator_id'], $req['async']);
+                    (new TorrentService($this->app))->generateSeed($req, $user);
+                    break;
+                case 'seed_save':
+                    $creatorId = (int) ($payload['user_id'] ?? $task['creator_id'] ?? 0);
+                    $user = $this->app->store->userById($creatorId);
+                    if ($user === null) {
+                        throw new \RuntimeException('seed creator not found');
+                    }
+                    $req = is_array($payload['request'] ?? null) ? $payload['request'] : $payload;
+                    unset($req['user_id'], $req['creator_id']);
+                    $rapidOnly = !empty($payload['rapid_only']);
+                    $res = (new TorrentService($this->app))->quickSave($req, $user, $rapidOnly);
+                    if (($res['status'] ?? 500) !== 200) {
+                        throw new \RuntimeException((string) ($res['error'] ?? 'failed to save seed files'));
+                    }
                     break;
                 default:
                     throw new \RuntimeException('task type not supported by the PHP port: ' . $type);

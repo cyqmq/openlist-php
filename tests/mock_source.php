@@ -14,6 +14,25 @@ if ($path === '/d/nested/data.bin') {
     echo "\x00\x01SEEDBIN";
     exit;
 }
+$tinyPng = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n0kAAAAASUVORK5CYII=');
+if ($path === '/cover.png') {
+    header('Content-Type: image/png');
+    echo $tinyPng;
+    exit;
+}
+if ($path === '/redirect-cover') {
+    header('Location: /cover.png', true, 302);
+    exit;
+}
+if ($path === '/redirect-out') {
+    header('Location: http://example.com/cover.png', true, 302);
+    exit;
+}
+if ($path === '/cover-bad') {
+    header('Content-Type: text/html');
+    echo '<html>not an image</html>';
+    exit;
+}
 http_response_code(404);
 header('Content-Type: text/plain');
 echo 'not found';

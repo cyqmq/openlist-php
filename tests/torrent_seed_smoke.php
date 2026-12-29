@@ -220,6 +220,47 @@ sck(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['mess
 $r = sa('POST', '/api/fs/torrent/rapid_upload', ['torrent_data' => (string) ($gc['torrent_data'] ?? ''), 'path' => '/ts/saved']);
 sck(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['message'] ?? ''), 'not supported'), 'torrent rapid_upload reports no supporting storage driver', $r['json'] ?? $r['body']);
 
+echo "== Async seed generation task ==\n";
+sa('POST', '/api/fs/mkdir', ['path' => '/ts/out']);
+$r = sa('POST', '/api/fs/seed/generate', ['paths' => ['/ts/seed/data.bin'], 'formats' => ['oss'], 'name' => 'asyncseed', 'output_path' => '/ts/async', 'async' => true]);
+$taskId = (string) ($r['json']['data']['task']['id'] ?? '');
+sck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['async'] ?? false) === true && $taskId !== '', 'async seed generate returns task id', $r['json'] ?? $r['body']);
+$doneState = '';
+for ($i = 0; $i < 80; $i++) {
+    $tr = sa('POST', '/api/task/seed_generate/info', ['tid' => $taskId]);
+    $doneState = (string) ($tr['json']['data']['state'] ?? '');
+    if (in_array($doneState, ['succeeded', 'failed', 'canceled'], true)) {
+        break;
+    }
+    usleep(150000);
+}
+sck($doneState === 'succeeded', 'seed_generate background worker finishes task', $tr['json'] ?? null);
+$r = sa('GET', '/api/fs/list?path=/ts/async&password=&refresh=true&page=1&per_page=0');
+sck(array_column($r['json']['data']['content'] ?? [], 'name') === ['asyncseed.oss'], 'seed_generate task wrote artifact to output path', $r['json'] ?? $r['body']);
+$r = sa('POST', '/api/fs/seed/generate', ['paths' => ['/ts/seed/data.bin'], 'formats' => ['oss'], 'async' => true]);
+sck(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['message'] ?? ''), 'requires an output_path'), 'async seed generate requires output_path', $r['json'] ?? $r['body']);
+
+echo "== Seed transit / update_channel ==\n";
+sa('POST', '/api/fs/mkdir', ['path' => '/ts/transit']);
+sa('POST', '/api/fs/mkdir', ['path' => '/ts/final']);
+$r = sa('POST', '/api/fs/seed/quick_save', ['seed_data' => $transferB64, 'path' => '/ts/final', 'transit_path' => '/ts/transit']);
+$qs2 = $r['json']['data'] ?? [];
+sck(($r['json']['code'] ?? 0) === 200 && count($qs2['results'] ?? []) === 2 && ($qs2['results'][0]['method'] ?? '') === 'transfer', 'quick_save via transit_path relays files to final folder', $qs2);
+$r = sa('GET', '/api/fs/list?path=/ts/final&password=&refresh=true&page=1&per_page=0');
+$finNames = array_column($r['json']['data']['content'] ?? [], 'name');
+sort($finNames);
+sck($finNames === ['hello.txt', 'nested'], 'transit relay created final files', $finNames);
+$r = sa('GET', '/api/fs/list?path=/ts/final/nested&password=&refresh=true&page=1&per_page=0');
+sck(array_column($r['json']['data']['content'] ?? [], 'name') === ['data.bin'], 'transit relay preserves nested paths', $r['json'] ?? $r['body']);
+sa('POST', '/api/fs/mkdir', ['path' => '/ts/channel']);
+$r = sa('POST', '/api/fs/seed/quick_save', ['seed_data' => $transferB64, 'path' => '/ts/channel', 'update_channel' => true]);
+$chData = $r['json']['data'] ?? [];
+$chSeed = $chData['seed'] ?? [];
+$chFile = $chSeed['files'][0] ?? [];
+sck(($r['json']['code'] ?? 0) === 200 && ($chSeed['channels'][0]['driver'] ?? '') === 'Local' && ($chSeed['channels'][0]['mount_path'] ?? '') === '/ts' && empty($chFile['missing_channels']) && ($chData['seed_data'] ?? '') !== '', 'update_channel records successful destination as seed channel', $chData);
+$r = sa('POST', '/api/fs/seed/parse', ['seed_data' => (string) ($chData['seed_data'] ?? '')]);
+sck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['seed']['channels'][0]['driver'] ?? '') === 'Local', 'updated seed_data parses back with channel metadata', $r['json']['data']['seed']['channels'] ?? ($r['json'] ?? $r['body']));
+
 sa('POST', '/api/admin/setting/save', [['key' => 'seed_site_url', 'value' => ''], ['key' => 'seed_default_trackers', 'value' => '']]);
 foreach (sa('GET', '/api/admin/storage/list?page=1&per_page=0')['json']['data']['content'] ?? [] as $s) {
     if (($s['mount_path'] ?? '') === '/ts') sa('POST', '/api/admin/storage/delete?id=' . $s['id']);

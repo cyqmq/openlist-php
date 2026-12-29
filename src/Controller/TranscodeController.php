@@ -88,7 +88,8 @@ final class TranscodeController
             return Response::error('unsupported transcode source', 400);
         }
         $owner = Users::isGuest($user) ? 'guest:' . $request->clientIp() : 'user:' . (int) $user['id'];
-        $res = $svc->submit($user, $path, $obj, $source, $owner);
+        $probe = $svc->probeSource($source);
+        $res = $svc->submit($user, $path, $obj, $source, $owner, $probe);
         if (!$res['ok']) {
             return Response::error((string) ($res['error'] ?? 'transcode failed'), (int) ($res['code'] ?? 500));
         }
@@ -96,7 +97,15 @@ final class TranscodeController
         if (($job['status'] ?? '') === 'pending') {
             $this->spawnLocalWorker($base);
         }
-        $master = $this->app->apiUrl($request) . '/tc/' . $job['id'] . '/' . $job['play_token'] . '/master.m3u8';
+        $profName = (string) ($job['profiles'][0]['name'] ?? 'default');
+        $format = strtolower((string) ($job['output']['format'] ?? 'hls'));
+        if ($format === 'mp4') {
+            $master = $this->app->apiUrl($request) . '/tc/' . $job['id'] . '/' . $job['play_token'] . '/video.mp4';
+        } elseif ($format === 'dash') {
+            $master = $this->app->apiUrl($request) . '/tc/' . $job['id'] . '/' . $job['play_token'] . '/' . rawurlencode($profName) . '/manifest.mpd';
+        } else {
+            $master = $this->app->apiUrl($request) . '/tc/' . $job['id'] . '/' . $job['play_token'] . '/master.m3u8';
+        }
         return Response::json([
             'transcode' => true,
             'job_id' => $job['id'],
@@ -170,6 +179,61 @@ final class TranscodeController
         return Response::raw($body, 'application/vnd.apple.mpegurl')->withHeader('Cache-Control', $cache);
     }
 
+    /** GET /tc/:job/:token/video.mp4 (MP4 output mode) */
+    public function tcVideo(Request $request, string $jobId, string $token): Response
+    {
+        $svc = $this->svc();
+        $job = $svc->forPlayback($jobId, $token);
+        if ($job === null) {
+            return Response::raw('job not found', 'text/plain', 404);
+        }
+        $profile = (string) ($job['profiles'][0]['name'] ?? 'default');
+        $path = $svc->jobFilePath($job, $profile, 'video.mp4');
+        if ($path === null) {
+            return Response::raw('video not ready', 'text/plain', 404);
+        }
+        $resp = Response::raw((string) file_get_contents($path), 'video/mp4');
+        return $resp->withHeader('Cache-Control', 'public, max-age=3600');
+    }
+
+    /** GET /tc/:job/:token/:profile/manifest.mpd (DASH output mode) */
+    public function tcDashManifest(Request $request, string $jobId, string $token, string $profile): Response
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]{1,32}$/', $profile)) {
+            return Response::raw('bad profile', 'text/plain', 400);
+        }
+        $svc = $this->svc();
+        $job = $svc->forPlayback($jobId, $token);
+        if ($job === null) {
+            return Response::raw('job not found', 'text/plain', 404);
+        }
+        $path = $svc->jobFilePath($job, $profile, 'manifest.mpd');
+        if ($path === null) {
+            return Response::raw('manifest not available', 'text/plain', 404);
+        }
+        $resp = Response::raw((string) file_get_contents($path), 'application/dash+xml');
+        return $resp->withHeader('Cache-Control', 'public, max-age=3600');
+    }
+
+    /** GET /tc/:job/:token/:profile/:file.m4s (DASH output files) */
+    public function tcDashFile(Request $request, string $jobId, string $token, string $profile, string $file): Response
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]{1,32}$/', $profile) || !preg_match('/^[A-Za-z0-9_-]+\.m4s$/', $file)) {
+            return Response::raw('bad path', 'text/plain', 400);
+        }
+        $svc = $this->svc();
+        $job = $svc->forPlayback($jobId, $token);
+        if ($job === null) {
+            return Response::raw('job not found', 'text/plain', 404);
+        }
+        $path = $svc->jobFilePath($job, $profile, $file);
+        if ($path === null) {
+            return Response::raw('file not available', 'text/plain', 404);
+        }
+        $resp = Response::raw((string) file_get_contents($path), 'video/iso.segment');
+        return $resp->withHeader('Cache-Control', 'public, max-age=86400, immutable');
+    }
+
     /** GET /tc/:job/:token/:profile/seg-N.ts */
     public function tcSegment(Request $request, string $jobId, string $token, string $profile, string $segment): Response
     {
@@ -185,6 +249,22 @@ final class TranscodeController
             return Response::raw('job not found', 'text/plain', 404);
         }
         $path = $svc->segmentPath($job, $profile, (int) $m[1]);
+        $profileFinal = !empty($job['final'][$profile]) || in_array((string) ($job['status'] ?? ''), ['finished', 'failed'], true);
+        if ($path === null && !$profileFinal && in_array((string) ($job['status'] ?? ''), ['running', 'ready'], true)) {
+            // Upstream blocks up to 60s waiting for the worker to produce the segment.
+            $deadline = microtime(true) + 30;
+            while ($path === null && microtime(true) < $deadline) {
+                usleep(200000);
+                $fresh = $svc->job($jobId);
+                if ($fresh === null || !hash_equals((string) ($fresh['play_token'] ?? ''), $token)) {
+                    break;
+                }
+                $path = $svc->segmentPath($fresh, $profile, (int) $m[1]);
+                if ($path === null && (!empty($fresh['final'][$profile]) || !in_array((string) ($fresh['status'] ?? ''), ['running', 'ready'], true))) {
+                    break;
+                }
+            }
+        }
         if ($path === null) {
             return Response::raw('segment not available', 'text/plain', 404);
         }
@@ -242,6 +322,21 @@ final class TranscodeController
         $res = $this->svc()->putSegment($jobId, $token, $profile, $seq, $duration, $request->rawBody(), $final);
         if (!$res['ok']) {
             return Response::error((string) ($res['error'] ?? 'segment upload failed'), (int) $res['code']);
+        }
+        return Response::raw('', 'text/plain', 204);
+    }
+
+    /** PUT /api/transcode/worker/file?job=&profile=&name= (MP4 / DASH artifacts) */
+    public function workerFile(Request $request): Response
+    {
+        $jobId = $request->str('job');
+        $profile = $request->str('profile');
+        $name = $request->str('name');
+        $auth = trim($request->header('authorization'));
+        $token = stripos($auth, 'Bearer ') === 0 ? trim(substr($auth, 7)) : '';
+        $res = $this->svc()->putJobFile($jobId, $token, $profile, $name, $request->rawBody());
+        if (!$res['ok']) {
+            return Response::error((string) ($res['error'] ?? 'file upload failed'), (int) $res['code']);
         }
         return Response::raw('', 'text/plain', 204);
     }

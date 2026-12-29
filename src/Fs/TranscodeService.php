@@ -249,20 +249,25 @@ final class TranscodeService
     }
 
     /** @return array{ok:bool,error?:string,code?:int,job?:array<string,mixed>} */
-    public function submit(array $user, string $path, Obj $obj, string $sourceUrl, string $owner): array
+    public function submit(array $user, string $path, Obj $obj, string $sourceUrl, string $owner, array $probe = []): array
     {
+        $this->maintenance();
         $profile = $this->buildProfile();
         $output = $this->buildOutputSpec();
         $timeoutMin = max(1, $this->app->settings->getInt('transcode_job_timeout_min', 120));
         $id = 'job_' . self::uuid();
+        $probe = array_merge([
+            'duration' => 0.0, 'size' => $obj->size, 'video_codec' => '', 'video_bitrate' => 0,
+            'width' => 0, 'height' => 0, 'audio_codec' => '', 'audio_bitrate' => 0,
+        ], $probe);
+        if ((int) ($probe['size'] ?? 0) <= 0) {
+            $probe['size'] = $obj->size;
+        }
         $job = [
             'id' => $id,
             'path' => $path,
             'source_url' => $sourceUrl,
-            'probe' => [
-                'duration' => 0.0, 'size' => $obj->size, 'video_codec' => '', 'video_bitrate' => 0,
-                'width' => 0, 'height' => 0, 'audio_codec' => '', 'audio_bitrate' => 0,
-            ],
+            'probe' => $probe,
             'profiles' => [$profile],
             'output' => $output,
             'callback_token' => 'tk_' . self::uuid(),
@@ -328,6 +333,129 @@ final class TranscodeService
     }
 
     /** @return array<int,array<string,mixed>> */
+    /**
+     * Cancel idle active jobs and purge finished jobs/cache older than 2 hours.
+     * Mirrors Manager.maintenance/sweepIdleJobs in a request-triggered form.
+     */
+    public function maintenance(): void
+    {
+        $idle = $this->app->settings->getInt('transcode_idle_timeout_sec', 90);
+        $now = time();
+        $purged = [];
+        $this->mutate(function (array &$state) use ($idle, $now, &$purged): void {
+            foreach ($state['jobs'] as $id => &$j) {
+                $status = (string) ($j['status'] ?? '');
+                if (self::isActive($j)) {
+                    $last = strtotime((string) ($j['last_access_at'] ?? '')) ?: $now;
+                    if ($idle > 0 && $now - $last > $idle) {
+                        $j['status'] = 'cancelled';
+                        $j['finished_at'] = self::nowIso();
+                        $wid = (string) ($j['worker_id'] ?? '');
+                        if ($wid !== '') {
+                            $state['pending_cancels'][$wid][] = (string) $id;
+                        }
+                    }
+                } elseif (!empty($j['finished_at'])) {
+                    $fin = strtotime((string) $j['finished_at']) ?: $now;
+                    if ($now - $fin > 7200) {
+                        $purged[] = (string) $id;
+                    }
+                }
+            }
+            unset($j);
+            foreach ($purged as $id) {
+                unset($state['jobs'][$id]);
+            }
+        });
+        foreach ($purged as $id) {
+            $this->removeCacheDir($id);
+        }
+    }
+
+    private function removeCacheDir(string $jobId): void
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]+$/', $jobId)) {
+            return;
+        }
+        $dir = $this->baseDir . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . $jobId;
+        if (!is_dir($dir)) {
+            return;
+        }
+        $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST);
+        foreach ($it as $f) {
+            $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname());
+        }
+        @rmdir($dir);
+    }
+
+    /** Probe a source with ffprobe; returns [] on failure (same fallback as upstream). */
+    public function probeSource(string $source): array
+    {
+        if (!self::validSourceInput($source)) {
+            return [];
+        }
+        $ffprobe = $this->app->settings->get('transcode_ffprobe_path', 'ffprobe') ?: 'ffprobe';
+        $cmd = [$ffprobe, '-v', 'error', '-protocol_whitelist', str_starts_with(strtolower(trim($source)), 'http') ? 'http,https,tcp,tls' : 'file',
+            '-show_entries', 'format=duration,size,bit_rate:stream=codec_type,codec_name,bit_rate,width,height', '-of', 'json', $source];
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = @proc_open($cmd, $spec, $pipes);
+        if (!is_resource($proc)) {
+            return [];
+        }
+        fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+        $out = '';
+        $deadline = microtime(true) + 30;
+        do {
+            $out .= (string) stream_get_contents($pipes[1]);
+            $status = proc_get_status($proc);
+            if (!$status['running']) {
+                break;
+            }
+            if (microtime(true) > $deadline) {
+                @proc_terminate($proc, 9);
+                break;
+            }
+            usleep(100000);
+        } while (true);
+        $out .= (string) stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+        if ($code !== 0) {
+            return [];
+        }
+        $json = json_decode(trim($out), true);
+        if (!is_array($json)) {
+            return [];
+        }
+        $probe = [];
+        $fmt = is_array($json['format'] ?? null) ? $json['format'] : [];
+        if (isset($fmt['duration']) && is_numeric($fmt['duration'])) {
+            $probe['duration'] = (float) $fmt['duration'];
+        }
+        if (isset($fmt['size']) && is_numeric($fmt['size'])) {
+            $probe['size'] = (int) $fmt['size'];
+        }
+        foreach ((array) ($json['streams'] ?? []) as $st) {
+            if (!is_array($st)) {
+                continue;
+            }
+            $type = (string) ($st['codec_type'] ?? '');
+            if ($type === 'video' && empty($probe['video_codec'])) {
+                $probe['video_codec'] = (string) ($st['codec_name'] ?? '');
+                $probe['video_bitrate'] = (int) ($st['bit_rate'] ?? 0);
+                $probe['width'] = (int) ($st['width'] ?? 0);
+                $probe['height'] = (int) ($st['height'] ?? 0);
+            } elseif ($type === 'audio' && empty($probe['audio_codec'])) {
+                $probe['audio_codec'] = (string) ($st['codec_name'] ?? '');
+                $probe['audio_bitrate'] = (int) ($st['bit_rate'] ?? 0);
+            }
+        }
+        return $probe;
+    }
+
     public function listJobs(): array
     {
         return $this->read(function (array $s): array {
@@ -410,6 +538,7 @@ final class TranscodeService
     /** @return array<int,array<string,mixed>> */
     public function claim(string $workerId, int $slots, int $wait): array
     {
+        $this->maintenance();
         $deadline = microtime(true) + max(0, min(30, $wait));
         do {
             $taken = $this->mutate(function (array &$state) use ($workerId, $slots): array {
@@ -532,6 +661,69 @@ final class TranscodeService
             $state['jobs'][$jobId]['last_access_at'] = self::nowIso();
             return ['ok' => true, 'code' => 204];
         });
+    }
+
+    /**
+     * Store arbitrary worker output files (video.mp4 for MP4 output, manifest.mpd and
+     * init/chunk .m4s files for DASH output).
+     *
+     * @return array{ok:bool,code:int,error?:string}
+     */
+    public function putJobFile(string $jobId, string $token, string $profile, string $name, string $body): array
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]{1,32}$/', $profile)) {
+            return ['ok' => false, 'code' => 400, 'error' => 'invalid profile'];
+        }
+        if (!preg_match('/^[A-Za-z0-9_.-]{1,80}$/', $name) || str_contains($name, '..')) {
+            return ['ok' => false, 'code' => 400, 'error' => 'invalid file name'];
+        }
+        if (strlen($body) > self::MAX_SEGMENT_BYTES) {
+            return ['ok' => false, 'code' => 413, 'error' => 'file too large'];
+        }
+        return $this->mutate(function (array &$state) use ($jobId, $token, $profile, $name, $body): array {
+            $job = $state['jobs'][$jobId] ?? null;
+            if (!is_array($job)) {
+                return ['ok' => false, 'code' => 404, 'error' => 'job not found'];
+            }
+            if (!hash_equals((string) $job['callback_token'], $token)) {
+                return ['ok' => false, 'code' => 401, 'error' => 'unauthorized'];
+            }
+            $hasProfile = false;
+            foreach ((array) $job['profiles'] as $p) {
+                if (($p['name'] ?? '') === $profile) {
+                    $hasProfile = true;
+                    break;
+                }
+            }
+            if (!$hasProfile) {
+                return ['ok' => false, 'code' => 400, 'error' => 'profile not declared for this job'];
+            }
+            $dir = $this->baseDir . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . $jobId . DIRECTORY_SEPARATOR . $profile;
+            if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
+                return ['ok' => false, 'code' => 500, 'error' => 'failed to create output directory'];
+            }
+            $path = $dir . DIRECTORY_SEPARATOR . $name;
+            $tmp = $path . '.tmp';
+            if (@file_put_contents($tmp, $body) === false || !@rename($tmp, $path)) {
+                @unlink($tmp);
+                return ['ok' => false, 'code' => 500, 'error' => 'failed to write output file'];
+            }
+            $state['jobs'][$jobId]['files'][$profile][$name] = strlen($body);
+            if (($name === 'video.mp4' || $name === 'manifest.mpd') && in_array($state['jobs'][$jobId]['status'], ['pending', 'running'], true)) {
+                $state['jobs'][$jobId]['status'] = 'ready';
+            }
+            $state['jobs'][$jobId]['last_access_at'] = self::nowIso();
+            return ['ok' => true, 'code' => 204];
+        });
+    }
+
+    public function jobFilePath(array $job, string $profile, string $name): ?string
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]{1,32}$/', $profile) || !preg_match('/^[A-Za-z0-9_.-]{1,80}$/', $name) || str_contains($name, '..')) {
+            return null;
+        }
+        $path = $this->baseDir . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . $job['id'] . DIRECTORY_SEPARATOR . $profile . DIRECTORY_SEPARATOR . $name;
+        return is_file($path) ? $path : null;
     }
 
     /** @param array<string,mixed> $req */

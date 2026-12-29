@@ -417,10 +417,22 @@ final class AdminController
 
     public function userSshkeyList(Request $request): Response
     {
-        if (!is_numeric($request->param('uid'))) {
+        $uid = $request->int('uid', 0);
+        if ($uid <= 0) {
             return Response::error('user id format invalid', 400);
         }
-        return Response::json(['content' => [], 'total' => 0]);
+        $extra = new \OpenList\Fs\MediaExtraService($this->app);
+        return Response::json($extra->sshKeys($uid, $request->int('page', 1), $request->int('per_page', 0)));
+    }
+
+    public function userSshkeyDelete(Request $request): Response
+    {
+        $id = $request->int('id', 0);
+        if ($id <= 0) {
+            return Response::error('id format invalid', 400);
+        }
+        (new \OpenList\Fs\MediaExtraService($this->app))->deleteSshKey($id, null);
+        return Response::json(null);
     }
 
     public function userDelCache(Request $request): Response
