@@ -1,0 +1,632 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Driver;
+
+use OpenList\Fs\Obj;
+use OpenList\Support\Http;
+use OpenList\Support\Path;
+use OpenList\Support\Util;
+
+/**
+ * Port of drivers/123: 123Pan cloud drive (web/cookie API).
+ *
+ * Features: username/password sign-in with 401 token re-login, signed web API
+ * requests, paginated listing, download info probe/redirect resolution,
+ * mkdir/rename/move/trash, MD5 rapid upload + upload_request, presigned S3
+ * chunk upload (16MB parts) and S3 static-credential PUT upload, quota details.
+ *
+ * Notes:
+ *  - HTTP 302 / JSON redirect probing for links is implemented without redirects.
+ *  - Static-credential S3 uploads use a single SigV4 PutObject (max 5GB) instead
+ *    of the AWS SDK s3manager multipart uploader.
+ */
+final class Pan123Driver extends AbstractDriver
+{
+    private const MAIN_API = 'https://yun.123pan.com/b/api';
+    private const LOGIN_API = 'https://login.123pan.com/api';
+    private const CHUNK_SIZE = 16777216; // 16MB
+
+    private string $rootId = '0';
+    private string $accessToken = '';
+    private int $uploadThread = 3;
+    private string $platform = 'web';
+
+    /** @var array<string,array<string,mixed>> */
+    private array $fileByPath = [];
+    /** @var array<string,array<int,array<string,mixed>>> */
+    private array $listCache = [];
+    private float $lastFileListAt = 0.0;
+
+    public static function info(): array
+    {
+        return self::metaInfo('123Pan');
+    }
+
+    public function init(array $storage): void
+    {
+        parent::init($storage);
+        self::requireCurl();
+        $root = trim((string) ($this->addition['root_folder_id'] ?? '0'));
+        $this->rootId = $root !== '' ? $root : '0';
+        $thread = (int) ($this->addition['UploadThread'] ?? 3);
+        $this->uploadThread = ($thread < 1 || $thread > 32) ? 3 : $thread;
+        $platform = trim((string) ($this->addition['platform'] ?? 'web'));
+        $this->platform = $platform !== '' ? $platform : 'web';
+        $this->accessToken = trim((string) ($this->addition['AccessToken'] ?? ''));
+        // Port of Init: fetch user info (platform=web override), triggering login on 401.
+        $this->request(self::MAIN_API . '/user/info', 'GET', null, ['platform' => 'web']);
+    }
+
+    /** @return array<string,mixed> */
+    private function login(): array
+    {
+        $username = (string) ($this->addition['username'] ?? '');
+        $password = (string) ($this->addition['password'] ?? '');
+        if (preg_match('/^[^@\s]+@[^@\s]+\.[^@\s]+$/', $username)) {
+            $body = ['mail' => $username, 'password' => $password, 'type' => 2];
+        } else {
+            $body = ['passport' => $username, 'password' => $password, 'remember' => true];
+        }
+        $res = Http::request('POST', self::LOGIN_API . '/user/sign_in', $body, [
+            'origin' => 'https://yun.123pan.com',
+            'referer' => 'https://yun.123pan.com/',
+            'user-agent' => 'Dart/2.19(dart:io)-openlist',
+            'platform' => 'web',
+            'app-version' => '3',
+        ], ['timeout' => 30]);
+        $json = $res['json'];
+        if (!is_array($json)) {
+            throw new \RuntimeException('login failed: invalid response');
+        }
+        if ((int) ($json['code'] ?? 0) !== 200) {
+            throw new \RuntimeException((string) ($json['message'] ?? 'login failed'));
+        }
+        $this->accessToken = (string) ($json['data']['token'] ?? '');
+        if ($this->accessToken === '') {
+            throw new \RuntimeException('login failed: empty token');
+        }
+        return $json;
+    }
+
+    /**
+     * @param array<string,mixed>|null $body
+     * @param array<string,string> $extraHeaders
+     * @return array<string,mixed>
+     */
+    private function request(string $url, string $method, ?array $body = null, array $extraHeaders = []): array
+    {
+        $isRetry = false;
+        while (true) {
+            $target = Pan123Support::signedApiUrl($url);
+            $headers = array_merge([
+                'origin' => 'https://yun.123pan.com',
+                'referer' => 'https://yun.123pan.com/',
+                'authorization' => 'Bearer ' . $this->accessToken,
+                'user-agent' => 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) openlist-client',
+                'platform' => $this->platform,
+                'app-version' => '3',
+            ], $extraHeaders);
+            $res = Http::request($method, $target, $body, $headers, ['timeout' => 60]);
+            $raw = $res['body'];
+            $json = $res['json'];
+            if (!is_array($json)) {
+                // Fallback to tolerant extraction of code/message.
+                $json = [];
+            }
+            $code = (int) ($json['code'] ?? 0);
+            if ($code !== 0) {
+                if (!$isRetry && $code === 401) {
+                    $this->login();
+                    $isRetry = true;
+                    continue;
+                }
+                throw new \RuntimeException((string) ($json['message'] ?? ('request failed, code: ' . $code)));
+            }
+            if (!is_array($res['json'])) {
+                if ($res['status'] >= 400 || trim($raw) === '') {
+                    throw new \RuntimeException('request failed, status: ' . $res['status']);
+                }
+                $decoded = json_decode($raw, true);
+                if (!is_array($decoded)) {
+                    throw new \RuntimeException('invalid response: ' . mb_substr($raw, 0, 300));
+                }
+                return $decoded;
+            }
+            return $json;
+        }
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    private function getFiles(string $parentId): array
+    {
+        if ($parentId === '') {
+            $parentId = '0';
+        }
+        if (isset($this->listCache[$parentId])) {
+            return $this->listCache[$parentId];
+        }
+        $page = 1;
+        $out = [];
+        while (true) {
+            $now = microtime(true);
+            $wait = 0.7 - ($now - $this->lastFileListAt);
+            if ($wait > 0) {
+                usleep((int) ($wait * 1000000));
+            }
+            $this->lastFileListAt = microtime(true);
+            $query = [
+                'driveId' => '0',
+                'limit' => '100',
+                'next' => '0',
+                'orderBy' => 'file_id',
+                'orderDirection' => 'desc',
+                'parentFileId' => $parentId,
+                'trashed' => 'false',
+                'SearchData' => '',
+                'Page' => (string) $page,
+                'OnlyLookAbnormalFile' => '0',
+                'event' => 'homeListFile',
+                'operateType' => '4',
+                'inDirectSpace' => 'false',
+            ];
+            $url = self::MAIN_API . '/file/list/new?' . Pan123Support::buildQuery($query);
+            $resp = $this->request($url, 'GET');
+            $rows = $resp['data']['InfoList'] ?? [];
+            if (!is_array($rows)) {
+                $rows = [];
+            }
+            foreach ($rows as $row) {
+                if (is_array($row)) {
+                    $out[] = $row;
+                }
+            }
+            $page++;
+            $next = (string) ($resp['data']['Next'] ?? '');
+            if ($rows === [] || $next === '-1') {
+                break;
+            }
+            if ($page > 100000) {
+                break;
+            }
+        }
+        $this->listCache[$parentId] = $out;
+        return $out;
+    }
+
+    /** @return array<string,mixed> */
+    private function resolveRaw(string $path): array
+    {
+        $path = Path::fixAndClean('/' . ltrim($path, '/'));
+        if ($path === '/') {
+            return ['__root' => true, 'id' => $this->rootId, 'name' => '', 'isDir' => true];
+        }
+        if (isset($this->fileByPath[$path])) {
+            return $this->fileByPath[$path];
+        }
+        $segments = explode('/', trim($path, '/'));
+        $parentId = $this->rootId;
+        $cur = '';
+        $found = null;
+        foreach ($segments as $seg) {
+            $cur .= '/' . $seg;
+            if (isset($this->fileByPath[$cur])) {
+                $found = $this->fileByPath[$cur];
+                $parentId = (string) ($found['FileId'] ?? '');
+                continue;
+            }
+            $matched = null;
+            foreach ($this->getFiles($parentId) as $row) {
+                if ((string) ($row['FileName'] ?? '') === $seg) {
+                    $matched = $row;
+                    break;
+                }
+            }
+            if ($matched === null) {
+                throw new \RuntimeException('object not found');
+            }
+            $matched['__path'] = $cur;
+            $this->fileByPath[$cur] = $matched;
+            $found = $matched;
+            $parentId = (string) ($matched['FileId'] ?? '');
+        }
+        return $found ?? ['__root' => true, 'id' => $this->rootId, 'name' => '', 'isDir' => true];
+    }
+
+    private function resolveId(string $path): string
+    {
+        $raw = $this->resolveRaw($path);
+        return (string) ($raw['FileId'] ?? $raw['id'] ?? '');
+    }
+
+    private function clearCache(): void
+    {
+        $this->fileByPath = [];
+        $this->listCache = [];
+    }
+
+    // ------------------------------------------------------------------
+    // Read
+    // ------------------------------------------------------------------
+
+    public function list(string $dir): array
+    {
+        $dir = Path::fixAndClean('/' . ltrim($dir, '/'));
+        if ($dir === '/') {
+            $id = $this->rootId;
+        } else {
+            $raw = $this->resolveRaw($dir);
+            $id = (string) ($raw['FileId'] ?? $raw['id'] ?? '');
+        }
+        $out = [];
+        foreach ($this->getFiles($id) as $row) {
+            $name = (string) ($row['FileName'] ?? '');
+            if ($name === '') {
+                continue;
+            }
+            $childPath = Path::join($dir, $name);
+            $row['__path'] = $childPath;
+            $this->fileByPath[$childPath] = $row;
+            $out[] = Pan123Support::fileToObj($row, $childPath);
+        }
+        return $out;
+    }
+
+    public function get(string $path): Obj
+    {
+        $path = Path::fixAndClean('/' . ltrim($path, '/'));
+        if ($path === '/') {
+            $obj = Obj::dir('root', (int) ($this->storage['modified_ts'] ?? 0));
+            $obj->id = $this->rootId;
+            $obj->provider = '123Pan';
+            return $obj;
+        }
+        $raw = $this->resolveRaw($path);
+        return Pan123Support::fileToObj($raw, $path);
+    }
+
+    public function link(string $path, Obj $file, array $args = []): array
+    {
+        $raw = $this->resolveRaw($path);
+        if (!empty($raw['__root'])) {
+            throw new \RuntimeException("can't convert obj");
+        }
+        $body = [
+            'driveId' => 0,
+            'etag' => (string) ($raw['Etag'] ?? ''),
+            'fileId' => $raw['FileId'] ?? 0,
+            'fileName' => (string) ($raw['FileName'] ?? $file->name),
+            's3keyFlag' => (string) ($raw['S3KeyFlag'] ?? ''),
+            'size' => $raw['Size'] ?? $file->size,
+            'type' => $raw['Type'] ?? 0,
+        ];
+        $resp = $this->request(self::MAIN_API . '/file/download_info', 'POST', $body);
+        $downloadUrl = (string) ($resp['data']['DownloadUrl'] ?? $resp['data']['DownloadURL'] ?? '');
+        if ($downloadUrl === '') {
+            throw new \RuntimeException('empty download url');
+        }
+        return Pan123Support::resolveDownloadLink($downloadUrl, (int) ($raw['Size'] ?? $file->size));
+    }
+
+    // ------------------------------------------------------------------
+    // Write
+    // ------------------------------------------------------------------
+
+    public function makeDir(string $parentDir, string $name): void
+    {
+        $parentId = $this->resolveId($parentDir);
+        $this->request(self::MAIN_API . '/file/upload_request', 'POST', [
+            'driveId' => 0,
+            'etag' => '',
+            'fileName' => $name,
+            'parentFileId' => $parentId,
+            'size' => 0,
+            'type' => 1,
+        ]);
+        $this->clearCache();
+    }
+
+    private function renameById(mixed $fileId, string $newName): void
+    {
+        $this->request(self::MAIN_API . '/file/rename', 'POST', [
+            'driveId' => 0,
+            'fileId' => (string) $fileId,
+            'fileName' => $newName,
+        ]);
+    }
+
+    public function rename(string $path, string $newName): void
+    {
+        $raw = $this->resolveRaw($path);
+        if (!empty($raw['__root'])) {
+            throw new \RuntimeException("can't convert obj");
+        }
+        $this->renameById($raw['FileId'] ?? 0, $newName);
+        $this->clearCache();
+    }
+
+    public function move(string $srcPath, string $dstDir, string $newName): void
+    {
+        $srcPath = Path::fixAndClean('/' . ltrim($srcPath, '/'));
+        $raw = $this->resolveRaw($srcPath);
+        if (!empty($raw['__root'])) {
+            throw new \RuntimeException("can't convert obj");
+        }
+        $dstId = $this->resolveId($dstDir);
+        $this->request(self::MAIN_API . '/file/mod_pid', 'POST', [
+            'fileIdList' => [['FileId' => (string) ($raw['FileId'] ?? '')]],
+            'parentFileId' => $dstId,
+        ]);
+        $base = Path::base($srcPath);
+        if ($newName !== '' && $newName !== $base) {
+            $this->renameById($raw['FileId'] ?? 0, $newName);
+        }
+        $this->clearCache();
+    }
+
+    public function copy(string $srcPath, string $dstDir, string $newName): void
+    {
+        throw new \RuntimeException('not support');
+    }
+
+    public function remove(string $path, bool $isDir): void
+    {
+        $raw = $this->resolveRaw($path);
+        if (!empty($raw['__root'])) {
+            throw new \RuntimeException("can't convert obj");
+        }
+        $file = [
+            'FileName' => (string) ($raw['FileName'] ?? ''),
+            'Size' => (int) ($raw['Size'] ?? 0),
+            'UpdateAt' => $raw['UpdateAt'] ?? '0001-01-01T00:00:00Z',
+            'FileId' => $raw['FileId'] ?? 0,
+            'Type' => (int) ($raw['Type'] ?? 0),
+            'Etag' => (string) ($raw['Etag'] ?? ''),
+            'S3KeyFlag' => (string) ($raw['S3KeyFlag'] ?? ''),
+            'DownloadUrl' => (string) ($raw['DownloadUrl'] ?? ''),
+        ];
+        $this->request(self::MAIN_API . '/file/trash', 'POST', [
+            'driveId' => 0,
+            'operation' => true,
+            'fileTrashInfoList' => [$file],
+        ]);
+        $this->clearCache();
+    }
+
+    public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
+    {
+        $dstId = $this->resolveId($dstDir);
+        $size = (int) filesize($sourceFile);
+        $etag = strtolower((string) md5_file($sourceFile));
+        $resp = $this->request(self::MAIN_API . '/file/upload_request', 'POST', [
+            'driveId' => 0,
+            'duplicate' => 2,
+            'etag' => $etag,
+            'fileName' => $name,
+            'parentFileId' => $dstId,
+            'size' => $size,
+            'type' => 0,
+        ]);
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $reuse = !empty($data['Reuse']);
+        $key = (string) ($data['Key'] ?? '');
+        if ($reuse || $key === '') {
+            $this->clearCache();
+            return;
+        }
+        $ak = (string) ($data['AccessKeyId'] ?? '');
+        $sk = (string) ($data['SecretAccessKey'] ?? '');
+        $token = (string) ($data['SessionToken'] ?? '');
+        if ($ak !== '' && $sk !== '' && $token !== '') {
+            $this->uploadS3Static($data, $sourceFile, $size);
+            $this->request(self::MAIN_API . '/file/upload_complete', 'POST', [
+                'fileId' => $data['FileId'] ?? 0,
+            ]);
+        } else {
+            $this->uploadPresigned($data, $sourceFile, $size);
+        }
+        $this->clearCache();
+    }
+
+    /** @param array<string,mixed> $upReq */
+    private function uploadPresigned(array $upReq, string $sourceFile, int $size): void
+    {
+        $chunkSize = self::CHUNK_SIZE;
+        $chunkCount = 1;
+        if ($size > $chunkSize) {
+            $chunkCount = (int) ceil($size / $chunkSize);
+        }
+        $lastChunkSize = $size % $chunkSize;
+        if ($lastChunkSize === 0) {
+            $lastChunkSize = $chunkSize;
+        }
+        $batchSize = 1;
+        $multi = $chunkCount > 1;
+        if ($multi) {
+            $batchSize = 10;
+        }
+        $fh = @fopen($sourceFile, 'rb');
+        if ($fh === false) {
+            throw new \RuntimeException('failed to open upload file');
+        }
+        try {
+            for ($i = 1; $i <= $chunkCount; $i += $batchSize) {
+                $start = $i;
+                $end = min($i + $batchSize, $chunkCount + 1);
+                $urls = $multi
+                    ? $this->getS3Urls('/file/s3_repare_upload_parts_batch', $upReq, $start, $end)
+                    : $this->getS3Urls('/file/s3_upload_object/auth', $upReq, $start, $end);
+                for ($cur = $start; $cur < $end; $cur++) {
+                    if ($cur > $chunkCount) {
+                        break;
+                    }
+                    $offset = ($cur - 1) * $chunkSize;
+                    $curSize = $cur === $chunkCount ? $lastChunkSize : $chunkSize;
+                    if ($offset + $curSize > $size) {
+                        $curSize = max(0, $size - $offset);
+                    }
+                    $data = '';
+                    if ($curSize > 0) {
+                        fseek($fh, $offset);
+                        $data = (string) fread($fh, $curSize);
+                    }
+                    $attempt = 0;
+                    while (true) {
+                        $attempt++;
+                        $uploadUrl = (string) ($urls[(string) $cur] ?? '');
+                        if ($uploadUrl === '') {
+                            throw new \RuntimeException('upload url is empty');
+                        }
+                        $res = Http::request('PUT', $uploadUrl, $data, [
+                            'Content-Length' => (string) strlen($data),
+                        ], ['timeout' => 600]);
+                        if ($res['status'] === 200) {
+                            break;
+                        }
+                        if ($res['status'] === 403 && $attempt < 3) {
+                            $urls = $multi
+                                ? $this->getS3Urls('/file/s3_repare_upload_parts_batch', $upReq, $cur, $end)
+                                : $this->getS3Urls('/file/s3_upload_object/auth', $upReq, $cur, $end);
+                            continue;
+                        }
+                        throw new \RuntimeException('upload s3 chunk ' . $cur . ' failed, status code: ' . $res['status'] . ', body: ' . mb_substr($res['body'], 0, 300));
+                    }
+                }
+            }
+        } finally {
+            fclose($fh);
+        }
+        $this->completeS3($upReq, $size, $multi);
+    }
+
+    /**
+     * @param array<string,mixed> $upReq
+     * @return array<string,string>
+     */
+    private function getS3Urls(string $endpoint, array $upReq, int $start, int $end): array
+    {
+        $body = [
+            'bucket' => (string) ($upReq['Bucket'] ?? ''),
+            'key' => (string) ($upReq['Key'] ?? ''),
+            'partNumberEnd' => $end,
+            'partNumberStart' => $start,
+            'uploadId' => (string) ($upReq['UploadId'] ?? ''),
+            'StorageNode' => (string) ($upReq['StorageNode'] ?? ''),
+        ];
+        $resp = $this->request(self::MAIN_API . $endpoint, 'POST', $body);
+        $urls = $resp['data']['presignedUrls'] ?? [];
+        if (!is_array($urls)) {
+            return [];
+        }
+        $out = [];
+        foreach ($urls as $k => $v) {
+            $out[(string) $k] = (string) $v;
+        }
+        return $out;
+    }
+
+    /** @param array<string,mixed> $upReq */
+    private function completeS3(array $upReq, int $fileSize, bool $isMultipart): void
+    {
+        $this->request(self::MAIN_API . '/file/upload_complete/v2', 'POST', [
+            'StorageNode' => (string) ($upReq['StorageNode'] ?? ''),
+            'bucket' => (string) ($upReq['Bucket'] ?? ''),
+            'fileId' => $upReq['FileId'] ?? 0,
+            'fileSize' => $fileSize,
+            'isMultipart' => $isMultipart,
+            'key' => (string) ($upReq['Key'] ?? ''),
+            'uploadId' => (string) ($upReq['UploadId'] ?? ''),
+        ]);
+    }
+
+    /** @param array<string,mixed> $upReq */
+    private function uploadS3Static(array $upReq, string $sourceFile, int $size): void
+    {
+        if ($size > 5368709120) {
+            throw new \RuntimeException('file too large for single S3 PUT upload (>5GB)');
+        }
+        $endpoint = rtrim((string) ($upReq['EndPoint'] ?? ''), '/');
+        if ($endpoint === '') {
+            throw new \RuntimeException('empty S3 endpoint');
+        }
+        if (!str_contains($endpoint, '://')) {
+            $endpoint = 'https://' . $endpoint;
+        }
+        $parts = parse_url($endpoint);
+        $host = ($parts['host'] ?? '') . (isset($parts['port']) ? ':' . $parts['port'] : '');
+        $bucket = (string) ($upReq['Bucket'] ?? '');
+        $key = ltrim((string) ($upReq['Key'] ?? ''), '/');
+        $canonicalUri = '/' . rawurlencode($bucket) . '/' . implode('/', array_map('rawurlencode', explode('/', $key)));
+        $url = $endpoint . $canonicalUri;
+
+        $region = '123pan';
+        $service = 's3';
+        $ak = (string) ($upReq['AccessKeyId'] ?? '');
+        $sk = (string) ($upReq['SecretAccessKey'] ?? '');
+        $token = (string) ($upReq['SessionToken'] ?? '');
+        $now = time();
+        $amzDate = gmdate('Ymd\THis\Z', $now);
+        $dateStamp = gmdate('Ymd', $now);
+        $payloadHash = (string) hash_file('sha256', $sourceFile);
+
+        $headersToSign = [
+            'host' => $host,
+            'x-amz-content-sha256' => $payloadHash,
+            'x-amz-date' => $amzDate,
+            'x-amz-security-token' => $token,
+        ];
+        ksort($headersToSign, SORT_STRING);
+        $canonicalHeaders = '';
+        $signedHeadersList = [];
+        foreach ($headersToSign as $k => $v) {
+            $canonicalHeaders .= $k . ':' . trim($v) . "\n";
+            $signedHeadersList[] = $k;
+        }
+        $signedHeaders = implode(';', $signedHeadersList);
+        $canonicalRequest = "PUT\n" . $canonicalUri . "\n\n" . $canonicalHeaders . "\n" . $signedHeaders . "\n" . $payloadHash;
+        $scope = $dateStamp . '/' . $region . '/' . $service . '/aws4_request';
+        $stringToSign = "AWS4-HMAC-SHA256\n" . $amzDate . "\n" . $scope . "\n" . hash('sha256', $canonicalRequest);
+        $kDate = hash_hmac('sha256', $dateStamp, 'AWS4' . $sk, true);
+        $kRegion = hash_hmac('sha256', $region, $kDate, true);
+        $kService = hash_hmac('sha256', $service, $kRegion, true);
+        $kSigning = hash_hmac('sha256', 'aws4_request', $kService, true);
+        $signature = hash_hmac('sha256', $stringToSign, $kSigning);
+        $authorization = 'AWS4-HMAC-SHA256 Credential=' . $ak . '/' . $scope
+            . ', SignedHeaders=' . $signedHeaders . ', Signature=' . $signature;
+
+        $headers = [
+            'Host' => $host,
+            'Authorization' => $authorization,
+            'x-amz-content-sha256' => $payloadHash,
+            'x-amz-date' => $amzDate,
+            'x-amz-security-token' => $token,
+            'Content-Length' => (string) $size,
+        ];
+        $res = Http::request('PUT', $url, null, $headers, [
+            'upload_file' => $sourceFile,
+            'in_filesize' => $size,
+            'timeout' => 0,
+        ]);
+        if ($res['status'] < 200 || $res['status'] >= 300) {
+            throw new \RuntimeException('s3 upload failed, status: ' . $res['status'] . ', body: ' . mb_substr($res['body'], 0, 300));
+        }
+    }
+
+    public function details(): ?array
+    {
+        try {
+            $resp = $this->request(self::MAIN_API . '/user/info', 'GET');
+        } catch (\Throwable) {
+            return null;
+        }
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $total = (int) ($data['SpacePermanent'] ?? 0) + (int) ($data['SpaceTemp'] ?? 0);
+        $used = (int) ($data['SpaceUsed'] ?? 0);
+        return [
+            'total_space' => $total,
+            'used_space' => $used,
+            'free_space' => max(0, $total - $used),
+        ];
+    }
+}

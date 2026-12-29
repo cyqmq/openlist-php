@@ -188,11 +188,69 @@ final class DownController
         if ($kind === 'local' && isset($link['path']) && is_file((string) $link['path'])) {
             return $this->serveLocalFile((string) $link['path'], $filename, $request);
         }
+        if ($kind === 'stream' && isset($link['stream']) && is_callable($link['stream'])) {
+            return $this->serveStreamLink($request, $link, $filename);
+        }
         $url = (string) ($link['url'] ?? '');
         if ($url === '') {
             return Response::htmlError('empty link', 500);
         }
         return $this->serveRemoteUrl($request, $url, (array) ($link['headers'] ?? []), $filename);
+    }
+
+    /**
+     * Serve a driver-provided generated stream (e.g. Virtual/Chunk/Crypt drivers).
+     * Link fields: kind=stream, size=int, stream=callable(int $start, int $length, callable $emit): void.
+     *
+     * @param array<string,mixed> $link
+     */
+    private function serveStreamLink(Request $request, array $link, string $filename): Response
+    {
+        $size = max(0, (int) ($link['size'] ?? 0));
+        $start = 0;
+        $end = $size - 1;
+        $status = 200;
+        $rangeHeader = trim($request->header('range'));
+        if ($rangeHeader !== '' && preg_match('/^bytes=(\d*)-(\d*)$/', $rangeHeader, $m) && ($m[1] !== '' || $m[2] !== '')) {
+            if ($m[1] === '') {
+                $start = max(0, $size - (int) $m[2]);
+            } else {
+                $start = (int) $m[1];
+                $end = $m[2] === '' ? $size - 1 : min((int) $m[2], $size - 1);
+            }
+            if ($start > $end || $start >= $size || $start < 0) {
+                return Response::htmlError('range not satisfiable', 416)->withHeader('Content-Range', 'bytes */' . $size);
+            }
+            $status = 206;
+        }
+        $length = $size === 0 ? 0 : ($end - $start + 1);
+        $resp = new Response();
+        $resp->status = $status;
+        $resp->headers['Content-Type'] = (string) ($link['contentType'] ?? StaticController::mimeType($filename));
+        $resp->headers['Accept-Ranges'] = 'bytes';
+        $resp->headers['Content-Length'] = (string) $length;
+        if ($status === 206) {
+            $resp->headers['Content-Range'] = 'bytes ' . $start . '-' . $end . '/' . $size;
+        }
+        if ($request->method === 'HEAD' || $length === 0) {
+            return $resp;
+        }
+        $callback = $link['stream'];
+        $rate = (int) $this->app->settings->get('stream_max_client_download_speed', '-1');
+        $resp->stream = static function () use ($callback, $start, $length, $rate): void {
+            $callback($start, $length, static function (string $chunk) use ($rate): void {
+                if ($chunk === '') {
+                    return;
+                }
+                echo $chunk;
+                \OpenList\Support\RateLimiter::throttle(strlen($chunk), $rate);
+                if (ob_get_level() > 0) {
+                    @ob_flush();
+                }
+                @flush();
+            });
+        };
+        return $resp;
     }
 
     private function serveLocalFile(string $file, string $filename, Request $request): Response

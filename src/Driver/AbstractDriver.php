@@ -80,6 +80,77 @@ abstract class AbstractDriver implements DriverInterface
         return null;
     }
 
+    protected function addStr(string $key, string $default = ''): string
+    {
+        $v = $this->addition[$key] ?? null;
+        if ($v === null) {
+            return $default;
+        }
+        return (string) $v;
+    }
+
+    protected function addBool(string $key, bool $default = false): bool
+    {
+        if (!array_key_exists($key, $this->addition)) {
+            return $default;
+        }
+        $v = $this->addition[$key];
+        if (is_bool($v)) {
+            return $v;
+        }
+        if ($v === null || $v === '') {
+            return $default;
+        }
+        return in_array(strtolower((string) $v), ['1', 'true', 'yes', 'on'], true);
+    }
+
+    protected function addInt(string $key, int $default = 0): int
+    {
+        $v = $this->addition[$key] ?? null;
+        if ($v === null || $v === '') {
+            return $default;
+        }
+        return (int) $v;
+    }
+
+    /** @return array<mixed> */
+    protected function addArr(string $key): array
+    {
+        $v = $this->addition[$key] ?? null;
+        if (is_array($v)) {
+            return $v;
+        }
+        if (is_string($v) && $v !== '') {
+            $d = json_decode($v, true);
+            if (is_array($d)) {
+                return $d;
+            }
+        }
+        return [];
+    }
+
+    protected function rootPath(string $key = 'root_folder_path'): string
+    {
+        $p = (string) ($this->addition[$key] ?? '/');
+        if ($p === '') {
+            return '/';
+        }
+        return \OpenList\Support\Path::fixAndClean('/' . ltrim(str_replace('\\', '/', $p), '/'));
+    }
+
+    protected static function requireCurl(): void
+    {
+        if (!function_exists('curl_init')) {
+            throw new \RuntimeException('curl PHP extension is required');
+        }
+    }
+
+    /** Build metadata from the extracted Go reference map. */
+    protected static function metaInfo(string $name): array
+    {
+        return DriverMeta::info($name);
+    }
+
     /** Build the driver metadata common to all drivers. */
     protected static function makeInfo(string $name, array $config, array $additional): array
     {
