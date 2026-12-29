@@ -158,6 +158,27 @@ CREATE TABLE IF NOT EXISTS "{$p}sharing_dbs" (
     PRIMARY KEY ("id")
 );
 SQL);
+        // Additive table for the PHP port's background task queue. The Go
+        // OpenList keeps tasks in memory (with x_task_items persistence) and
+        // ignores unknown tables, so this does not affect data compatibility.
+        $this->pdo->exec(<<<SQL
+CREATE TABLE IF NOT EXISTS "{$p}php_tasks" (
+    "id" varchar(32) PRIMARY KEY,
+    "type" text,
+    "name" text,
+    "creator_id" integer,
+    "state" text,
+    "status" text,
+    "progress" real DEFAULT 0,
+    "total_bytes" integer DEFAULT 0,
+    "error" text,
+    "payload" text,
+    "created_at" integer,
+    "start_time" integer,
+    "end_time" integer
+);
+CREATE INDEX IF NOT EXISTS "idx_{$p}php_tasks_type_state" ON "{$p}php_tasks"("type", "state");
+SQL);
     }
 
     // ---------------------------------------------------------------------
@@ -672,5 +693,154 @@ SQL);
     {
         $stmt = $this->pdo->prepare('UPDATE ' . $this->table('sharing_dbs') . ' SET "id" = ? WHERE "id" = ?');
         $stmt->execute([$newId, $oldId]);
+    }
+
+    // ---------------------------------------------------------------------
+    // Background tasks (PHP port extension: x_php_tasks)
+    // ---------------------------------------------------------------------
+
+    private static function normalizeTask(array $r): array
+    {
+        return [
+            'id' => (string) ($r['id'] ?? ''),
+            'type' => (string) ($r['type'] ?? ''),
+            'name' => (string) ($r['name'] ?? ''),
+            'creator_id' => (int) ($r['creator_id'] ?? 0),
+            'state' => (string) ($r['state'] ?? 'pending'),
+            'status' => (string) ($r['status'] ?? ''),
+            'progress' => (float) ($r['progress'] ?? 0),
+            'total_bytes' => (int) ($r['total_bytes'] ?? 0),
+            'error' => (string) ($r['error'] ?? ''),
+            'payload' => (string) ($r['payload'] ?? '{}'),
+            'created_at' => (int) ($r['created_at'] ?? 0),
+            'start_time' => $r['start_time'] !== null ? (int) $r['start_time'] : null,
+            'end_time' => $r['end_time'] !== null ? (int) $r['end_time'] : null,
+        ];
+    }
+
+    public function createTask(array $t): void
+    {
+        $stmt = $this->pdo->prepare('INSERT INTO ' . $this->table('php_tasks') . ' ("id","type","name","creator_id","state","status","progress","total_bytes","error","payload","created_at","start_time","end_time") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)');
+        $stmt->execute([
+            (string) $t['id'],
+            (string) $t['type'],
+            (string) $t['name'],
+            (int) ($t['creator_id'] ?? 0),
+            (string) ($t['state'] ?? 'pending'),
+            (string) ($t['status'] ?? ''),
+            (float) ($t['progress'] ?? 0),
+            (int) ($t['total_bytes'] ?? 0),
+            (string) ($t['error'] ?? ''),
+            is_string($t['payload'] ?? null) ? $t['payload'] : json_encode($t['payload'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            (int) ($t['created_at'] ?? time()),
+            $t['start_time'] ?? null,
+            $t['end_time'] ?? null,
+        ]);
+    }
+
+    public function taskById(string $id): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM ' . $this->table('php_tasks') . ' WHERE "id" = ? LIMIT 1');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch();
+        return $row ? self::normalizeTask($row) : null;
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    public function tasksByType(string $type, ?int $creatorId, ?array $states = null): array
+    {
+        $sql = 'SELECT * FROM ' . $this->table('php_tasks') . ' WHERE "type" = ?';
+        $params = [$type];
+        if ($creatorId !== null) {
+            $sql .= ' AND "creator_id" = ?';
+            $params[] = $creatorId;
+        }
+        if ($states !== null && $states !== []) {
+            $sql .= ' AND "state" IN (' . implode(',', array_fill(0, count($states), '?')) . ')';
+            foreach ($states as $s) {
+                $params[] = (string) $s;
+            }
+        }
+        $sql .= ' ORDER BY "created_at" ASC, rowid ASC';
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        return array_map([self::class, 'normalizeTask'], $stmt->fetchAll());
+    }
+
+    /** @param array<string,mixed> $fields */
+    public function updateTask(string $id, array $fields): void
+    {
+        if ($fields === []) {
+            return;
+        }
+        $allowed = ['state', 'status', 'progress', 'total_bytes', 'error', 'payload', 'start_time', 'end_time'];
+        $sets = [];
+        $params = [];
+        foreach ($fields as $k => $v) {
+            if (in_array($k, $allowed, true)) {
+                $sets[] = '"' . $k . '" = ?';
+                $params[] = $v;
+            }
+        }
+        if ($sets === []) {
+            return;
+        }
+        $params[] = $id;
+        $stmt = $this->pdo->prepare('UPDATE ' . $this->table('php_tasks') . ' SET ' . implode(', ', $sets) . ' WHERE "id" = ?');
+        $stmt->execute($params);
+    }
+
+    public function deleteTask(string $id): void
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM ' . $this->table('php_tasks') . ' WHERE "id" = ?');
+        $stmt->execute([$id]);
+    }
+
+    /** @param array<int,string> $states */
+    public function deleteTasksByCondition(string $type, ?int $creatorId, array $states): int
+    {
+        $sql = 'DELETE FROM ' . $this->table('php_tasks') . ' WHERE "type" = ? AND "state" IN (' . implode(',', array_fill(0, count($states), '?')) . ')';
+        $params = array_merge([$type], array_values($states));
+        if ($creatorId !== null) {
+            $sql .= ' AND "creator_id" = ?';
+            $params[] = $creatorId;
+        }
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->rowCount();
+    }
+
+    /**
+     * Atomically claim the oldest pending task (sets it to running).
+     *
+     * @return array<string,mixed>|null
+     */
+    public function claimNextPendingTask(): ?array
+    {
+        $pdo = $this->pdo;
+        $table = $this->table('php_tasks');
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $row = $pdo->query('SELECT * FROM ' . $table . " WHERE \"state\" = 'pending' ORDER BY \"created_at\" ASC, rowid ASC LIMIT 1")->fetch();
+            if (!$row) {
+                $pdo->exec('COMMIT');
+                return null;
+            }
+            $now = time();
+            $upd = $pdo->prepare('UPDATE ' . $table . " SET \"state\" = 'running', \"start_time\" = ?, \"end_time\" = NULL, \"error\" = '' WHERE \"id\" = ? AND \"state\" = 'pending'");
+            $upd->execute([$now, $row['id']]);
+            $pdo->exec('COMMIT');
+            $row['state'] = 'running';
+            $row['start_time'] = $now;
+            $row['end_time'] = null;
+            $row['error'] = '';
+            return self::normalizeTask($row);
+        } catch (\Throwable $e) {
+            try {
+                $pdo->exec('ROLLBACK');
+            } catch (\Throwable) {
+            }
+            throw $e;
+        }
     }
 }

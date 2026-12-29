@@ -81,6 +81,28 @@ function wapi(string $method, string $path, mixed $json = null, array $headers =
     }
     return wreq($method, $base . $path, $json, $headers, $rawBody);
 }
+function wtasks(string $type, int $atLeastDone, float $timeout = 25.0): array
+{
+    $deadline = microtime(true) + $timeout;
+    do {
+        $undone = wapi('GET', '/api/task/' . $type . '/undone');
+        $done = wapi('GET', '/api/task/' . $type . '/done');
+        $u = $undone['json']['data'] ?? null;
+        $d = $done['json']['data'] ?? null;
+        if (is_array($u) && is_array($d) && $u === [] && count($d) >= $atLeastDone) {
+            return $d;
+        }
+        usleep(150000);
+    } while (microtime(true) < $deadline);
+    $undone = wapi('GET', '/api/task/' . $type . '/undone');
+    $done = wapi('GET', '/api/task/' . $type . '/done');
+    echo '  (wtasks timeout: undone=' . json_encode($undone['json']['data'] ?? null) . ' done=' . json_encode($done['json']['data'] ?? null) . ")\n";
+    return $done['json']['data'] ?? [];
+}
+function wdoneCount(string $type): int
+{
+    return count(wapi('GET', '/api/task/' . $type . '/done')['json']['data'] ?? []);
+}
 
 // --- login ---
 $r = wreq('POST', $base . '/api/auth/login/hash', ['username' => 'admin', 'password' => hash('sha256', $adminPassword . '-https://github.com/alist-org/alist')]);
@@ -184,16 +206,22 @@ wcheck($names === ['hello.txt', 'nested', 'renamed.txt'], 'renamed file visible 
 // --- copy directory to a new location (COPY depth infinity) ---
 $r = wapi('POST', '/api/fs/mkdir', ['path' => '/dav/backup']);
 wcheck(($r['json']['code'] ?? 0) === 200, 'mkdir /dav/backup', $r['json'] ?? $r['body']);
+$copyBefore = wdoneCount('copy');
 $r = wapi('POST', '/api/fs/copy', ['src_dir' => '/dav', 'dst_dir' => '/dav/backup', 'names' => ['docs'], 'overwrite' => false]);
-wcheck(($r['json']['code'] ?? 0) === 200, 'copy directory on WebDav (COPY)', $r['json'] ?? $r['body']);
+wcheck(($r['json']['code'] ?? 0) === 200 && count($r['json']['data']['tasks'] ?? []) === 1, 'copy directory on WebDav creates a copy task', $r['json'] ?? $r['body']);
+$copyDone = wtasks('copy', $copyBefore + 1);
+wcheck(($copyDone[count($copyDone) - 1]['state'] ?? '') === 'succeeded', 'WebDav copy task succeeded', $copyDone);
 $r = wapi('POST', '/api/fs/list', ['path' => '/dav/backup/docs', 'password' => '', 'refresh' => false, 'page' => 1, 'per_page' => 0]);
 $names = array_column($r['json']['data']['content'] ?? [], 'name');
 sort($names);
 wcheck($names === ['hello.txt', 'nested', 'renamed.txt'], 'copied WebDav directory has same children', $r['json'] ?? $r['body']);
 
 // --- move directory ---
+$moveBefore = wdoneCount('move');
 $r = wapi('POST', '/api/fs/move', ['src_dir' => '/dav/backup', 'dst_dir' => '/dav', 'names' => ['docs'], 'overwrite' => true]);
-wcheck(($r['json']['code'] ?? 0) === 200, 'move directory on WebDav (MOVE)', $r['json'] ?? $r['body']);
+wcheck(($r['json']['code'] ?? 0) === 200 && count($r['json']['data']['tasks'] ?? []) === 1, 'move directory on WebDav creates a move task', $r['json'] ?? $r['body']);
+$moveDone = wtasks('move', $moveBefore + 1);
+wcheck(($moveDone[count($moveDone) - 1]['state'] ?? '') === 'succeeded', 'WebDav move task succeeded', $moveDone);
 $r = wapi('POST', '/api/fs/list', ['path' => '/dav/backup', 'password' => '', 'refresh' => false, 'page' => 1, 'per_page' => 0]);
 wcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['total'] ?? -1) === 0, 'source directory removed after MOVE', $r['json'] ?? $r['body']);
 $r = wapi('POST', '/api/fs/list', ['path' => '/dav/docs', 'password' => '', 'refresh' => false, 'page' => 1, 'per_page' => 0]);
@@ -211,7 +239,8 @@ if ($localOk) {
     // Write a uniquely named WebDav file, then copy it to the Local storage and check it on disk.
     wreq('PUT', $base . '/api/fs/put', null, ['Authorization' => $token, 'File-Path' => rawurlencode('/dav/docs/cross.txt'), 'Overwrite' => 'true'], 'cross driver payload');
     $r = wapi('POST', '/api/fs/copy', ['src_dir' => '/dav/docs', 'dst_dir' => '/local', 'names' => ['cross.txt'], 'overwrite' => true]);
-    wcheck(($r['json']['code'] ?? 0) === 200 && @file_get_contents($fixture . '/cross.txt') === 'cross driver payload', 'cross-driver copy WebDav -> Local materialises via temp file', $r['json'] ?? $r['body']);
+    $copyDone2 = wtasks('copy', $copyBefore + 2);
+    wcheck(($r['json']['code'] ?? 0) === 200 && ($copyDone2[count($copyDone2) - 1]['state'] ?? '') === 'succeeded' && @file_get_contents($fixture . '/cross.txt') === 'cross driver payload', 'cross-driver copy WebDav -> Local materialises via temp file', ['resp' => $r['json'] ?? $r['body'], 'done' => $copyDone2]);
     @unlink($fixture . '/cross.txt');
 } else {
     echo "  SKIP  cross-driver copy (no /local storage on target server)\n";

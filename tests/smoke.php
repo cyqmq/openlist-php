@@ -94,6 +94,29 @@ function staticHash(string $password): string
     return hash('sha256', $password . '-https://github.com/alist-org/alist');
 }
 
+/**
+ * Poll /api/task/{type}/undone|done until no undone tasks remain and at least
+ * $expected done tasks exist. Returns the done list (oldest first).
+ */
+function waitTasks(string $type, int $expected = 1, float $timeout = 20.0): array
+{
+    $deadline = microtime(true) + $timeout;
+    do {
+        $undone = api('GET', '/api/task/' . $type . '/undone');
+        $done = api('GET', '/api/task/' . $type . '/done');
+        $u = $undone['json']['data'] ?? null;
+        $d = $done['json']['data'] ?? null;
+        if (is_array($u) && is_array($d) && $u === [] && count($d) >= $expected) {
+            return $d;
+        }
+        usleep(150000);
+    } while (microtime(true) < $deadline);
+    $undone = api('GET', '/api/task/' . $type . '/undone');
+    $done = api('GET', '/api/task/' . $type . '/done');
+    echo '  (waitTasks timeout: undone=' . json_encode($undone['json']['data'] ?? null) . ' done=' . json_encode($done['json']['data'] ?? null) . ")\n";
+    return $done['json']['data'] ?? [];
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -293,22 +316,101 @@ $r = api('POST', '/api/fs/rename', ['path' => '/local/rename-to-existing', 'name
 check(($r['json']['code'] ?? 0) === 500, 'fs/rename missing source -> 500', $r['json'] ?? $r['body']);
 
 $r = api('POST', '/api/fs/copy', ['src_dir' => '/local', 'dst_dir' => '/local/newdir', 'names' => ['renamed.txt', 'subdir'], 'overwrite' => false, 'skip_existing' => false, 'merge' => false]);
-check(($r['json']['code'] ?? 0) === 200 && file_get_contents($fixture . '/newdir/renamed.txt') === 'uploaded content 123' && is_file($fixture . '/newdir/subdir/child.txt'), 'fs/copy copies file and directory', $r['json'] ?? $r['body']);
+$copyTasks = $r['json']['data']['tasks'] ?? [];
+check(($r['json']['code'] ?? 0) === 200 && count($copyTasks) === 2 && str_contains((string) ($r['json']['data']['message'] ?? ''), 'Successfully created 2 copy task(s)'), 'fs/copy creates background copy tasks', $r['json'] ?? $r['body']);
+$copyDone = waitTasks('copy', 2);
+$lastTwo = array_slice($copyDone, -2);
+check(count($lastTwo) === 2 && array_column($lastTwo, 'state') === ['succeeded', 'succeeded'] && file_get_contents($fixture . '/newdir/renamed.txt') === 'uploaded content 123' && is_file($fixture . '/newdir/subdir/child.txt'), 'copy task worker completes and copies file + directory', $copyDone);
+$tidCopy = (string) ($copyTasks[0]['id'] ?? '');
+$r = api('POST', '/api/task/copy/info?tid=' . rawurlencode($tidCopy));
+$info = $r['json']['data'] ?? [];
+check(($r['json']['code'] ?? 0) === 200 && ($info['id'] ?? '') === $tidCopy && ($info['state'] ?? '') === 'succeeded' && ($info['creator'] ?? '') === 'admin' && ($info['creator_role'] ?? -1) === 2 && $info['start_time'] !== null && $info['end_time'] !== null && ($info['progress'] ?? 0) == 100, 'GET/POST /api/task/copy/info returns TaskInfo', $r['json'] ?? $r['body']);
+$r = api('GET', '/api/task/nope/undone');
+check(($r['json']['code'] ?? 0) === 404, 'unknown task type -> 404', $r['json'] ?? $r['body']);
 
 $r = api('POST', '/api/fs/copy', ['src_dir' => '/local', 'dst_dir' => '/local/newdir', 'names' => ['renamed.txt'], 'overwrite' => false, 'skip_existing' => false, 'merge' => false]);
 check(($r['json']['code'] ?? 0) === 403 && str_contains((string) ($r['json']['message'] ?? ''), 'exists'), 'fs/copy without overwrite refuses existing destination', $r['json'] ?? $r['body']);
 
 $r = api('POST', '/api/fs/copy', ['src_dir' => '/local', 'dst_dir' => '/local/newdir', 'names' => ['renamed.txt'], 'overwrite' => false, 'skip_existing' => true]);
-check(($r['json']['code'] ?? 0) === 200, 'fs/copy skip_existing skips silently', $r['json'] ?? $r['body']);
+check(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['tasks'] ?? null) === null, 'fs/copy skip_existing skips silently (no task created)', $r['json'] ?? $r['body']);
 
 $r = api('POST', '/api/fs/move', ['src_dir' => '/local', 'dst_dir' => '/local/newdir', 'names' => ['renamed.txt'], 'overwrite' => true]);
-check(($r['json']['code'] ?? 0) === 200 && !file_exists($fixture . '/renamed.txt') && file_get_contents($fixture . '/newdir/renamed.txt') === 'uploaded content 123', 'fs/move moves file with overwrite', $r['json'] ?? $r['body']);
+$moveTasks = $r['json']['data']['tasks'] ?? [];
+check(($r['json']['code'] ?? 0) === 200 && count($moveTasks) === 1 && str_contains((string) ($r['json']['data']['message'] ?? ''), 'Successfully created 1 move task(s)'), 'fs/move creates background move task', $r['json'] ?? $r['body']);
+$moveDone = waitTasks('move', 1);
+$lastMove = $moveDone[count($moveDone) - 1] ?? [];
+check(($lastMove['state'] ?? '') === 'succeeded' && !file_exists($fixture . '/renamed.txt') && file_get_contents($fixture . '/newdir/renamed.txt') === 'uploaded content 123', 'move task worker completes and moves file with overwrite', $moveDone);
+
+// Task delete + clear_done
+$r = api('POST', '/api/task/copy/delete?tid=' . rawurlencode($tidCopy));
+check(($r['json']['code'] ?? 0) === 200, 'POST /api/task/copy/delete removes a done task', $r['json'] ?? $r['body']);
+$r = api('GET', '/api/task/copy/done');
+$remainingIds = array_column($r['json']['data'] ?? [], 'id');
+check(!in_array($tidCopy, $remainingIds, true), 'deleted task is gone from done list', $remainingIds);
+$r = api('POST', '/api/task/copy/clear_succeeded');
+check(($r['json']['code'] ?? 0) === 200, 'POST /api/task/copy/clear_succeeded', $r['json'] ?? $r['body']);
+$r = api('GET', '/api/task/copy/done');
+check(($r['json']['data'] ?? null) === [], 'done list empty after clear_succeeded', $r['json'] ?? $r['body']);
+$r = api('POST', '/api/task/move/cancel_some', null, [], json_encode([$moveDone[0]['id'] ?? 'missing', 'nonexistent-id']));
+check(($r['json']['code'] ?? 0) === 200 && is_array($r['json']['data'] ?? null), 'POST cancel_some handles batch and reports per-id errors', $r['json'] ?? $r['body']);
+
+// As-Task upload goes through the task worker
+$r = req('PUT', $base . '/api/fs/put', null, [
+    'Authorization' => $token, 'File-Path' => rawurlencode('/local/task_upload.txt'), 'Overwrite' => 'true', 'As-Task' => 'true',
+], 'uploaded through task worker');
+$taskUpload = $r['json']['data']['task'] ?? [];
+check(($r['json']['code'] ?? 0) === 200 && ($taskUpload['id'] ?? '') !== '' && in_array($taskUpload['state'] ?? '', ['pending', 'running', 'succeeded'], true), 'PUT with As-Task=true returns a task object', $r['json'] ?? $r['body']);
+$uploadDone = waitTasks('upload', 1);
+$lastUpload = $uploadDone[count($uploadDone) - 1] ?? [];
+check(($lastUpload['state'] ?? '') === 'succeeded' && @file_get_contents($fixture . '/task_upload.txt') === 'uploaded through task worker', 'upload task worker writes file', $uploadDone);
+$r = api('POST', '/api/fs/remove', ['dir' => '/local', 'names' => ['task_upload.txt']]);
+check(($r['json']['code'] ?? 0) === 200, 'cleanup task upload file', $r['json'] ?? $r['body']);
 
 $r = api('POST', '/api/fs/move', ['src_dir' => '/local', 'dst_dir' => '/local/newdir', 'names' => ['../escape'], 'overwrite' => true]);
 check(($r['json']['code'] ?? 0) === 403, 'fs/move rejects relative paths in names', $r['json'] ?? $r['body']);
 
 $r = api('POST', '/api/fs/remove', ['dir' => '/local', 'names' => ['newdir']]);
 check(($r['json']['code'] ?? 0) === 200 && !file_exists($fixture . '/newdir'), 'fs/remove removes directory recursively', $r['json'] ?? $r['body']);
+
+echo "== Batch rename, regex rename, recursive move, remove empty dir ==\n";
+$batchDir = $fixture . '/batch';
+@mkdir($batchDir, 0777, true);
+file_put_contents($batchDir . '/a.txt', 'a');
+file_put_contents($batchDir . '/b.txt', 'b');
+file_put_contents($batchDir . '/img1.png', '1');
+file_put_contents($batchDir . '/img2.png', '2');
+file_put_contents($batchDir . '/note.md', 'n');
+$r = api('POST', '/api/fs/batch_rename', ['src_dir' => '/local/batch', 'rename_objects' => [['src_name' => 'a.txt', 'new_name' => 'a2.txt'], ['src_name' => 'b.txt', 'new_name' => 'b2.txt']]]);
+check(($r['json']['code'] ?? 0) === 200 && is_file($batchDir . '/a2.txt') && is_file($batchDir . '/b2.txt') && !file_exists($batchDir . '/a.txt'), 'fs/batch_rename renames multiple entries', $r['json'] ?? $r['body']);
+$r = api('POST', '/api/fs/batch_rename', ['src_dir' => '/local/batch', 'rename_objects' => [['src_name' => '../x', 'new_name' => 'y']]]);
+check(($r['json']['code'] ?? 0) === 403, 'fs/batch_rename rejects relative names', $r['json'] ?? $r['body']);
+$r = api('POST', '/api/fs/regex_rename', ['src_dir' => '/local/batch', 'src_name_regex' => '^img(\\d+)\\.png$', 'new_name_regex' => 'pic$1.jpg']);
+check(($r['json']['code'] ?? 0) === 200 && is_file($batchDir . '/pic1.jpg') && is_file($batchDir . '/pic2.jpg') && !file_exists($batchDir . '/img1.png') && is_file($batchDir . '/note.md'), 'fs/regex_rename renames matching files with capture groups', $r['json'] ?? $r['body']);
+$r = api('POST', '/api/fs/regex_rename', ['src_dir' => '/local/batch', 'src_name_regex' => '([invalid', 'new_name_regex' => 'x']);
+check(($r['json']['code'] ?? 0) === 500, 'fs/regex_rename invalid pattern -> 500', $r['json'] ?? $r['body']);
+
+@mkdir($fixture . '/rm_src/sub', 0777, true);
+@mkdir($fixture . '/rm_dst', 0777, true);
+file_put_contents($fixture . '/rm_src/f1.txt', 'new1');
+file_put_contents($fixture . '/rm_src/sub/f2.txt', 'new2');
+file_put_contents($fixture . '/rm_dst/f1.txt', 'old');
+$r = api('POST', '/api/fs/recursive_move', ['src_dir' => '/local/rm_src', 'dst_dir' => '/local/rm_dst', 'conflict_policy' => 'cancel']);
+check(($r['json']['code'] ?? 0) === 403 && str_contains((string) ($r['json']['message'] ?? ''), 'file [f1.txt] exists') && file_exists($fixture . '/rm_src/f1.txt') && file_exists($fixture . '/rm_src/sub/f2.txt'), 'fs/recursive_move cancel policy aborts on conflict', $r['json'] ?? $r['body']);
+$r = api('POST', '/api/fs/recursive_move', ['src_dir' => '/local/rm_src', 'dst_dir' => '/local/rm_dst', 'conflict_policy' => 'skip']);
+check(($r['json']['code'] ?? 0) === 200 && ($r['json']['message'] ?? '') === 'Successfully moved 1 file' && file_get_contents($fixture . '/rm_dst/f1.txt') === 'old' && file_get_contents($fixture . '/rm_dst/f2.txt') === 'new2' && file_exists($fixture . '/rm_src/f1.txt') && !file_exists($fixture . '/rm_src/sub/f2.txt'), 'fs/recursive_move skip policy skips existing flattened name and moves the rest', $r['json'] ?? $r['body']);
+file_put_contents($fixture . '/rm_src/f1.txt', 'newer');
+$r = api('POST', '/api/fs/recursive_move', ['src_dir' => '/local/rm_src', 'dst_dir' => '/local/rm_dst', 'conflict_policy' => 'overwrite']);
+check(($r['json']['code'] ?? 0) === 200 && file_get_contents($fixture . '/rm_dst/f1.txt') === 'newer' && !file_exists($fixture . '/rm_src/f1.txt'), 'fs/recursive_move overwrite policy replaces existing file', $r['json'] ?? $r['body']);
+
+@mkdir($fixture . '/empties/e1/e2', 0777, true);
+@mkdir($fixture . '/empties/e3', 0777, true);
+@mkdir($fixture . '/empties/keep', 0777, true);
+file_put_contents($fixture . '/empties/keep/f.txt', 'keep');
+$r = api('POST', '/api/fs/remove_empty_directory', ['src_dir' => '/local/empties']);
+check(($r['json']['code'] ?? 0) === 200 && !file_exists($fixture . '/empties/e1') && !file_exists($fixture . '/empties/e2') && !file_exists($fixture . '/empties/e3') && is_file($fixture . '/empties/keep/f.txt'), 'fs/remove_empty_directory removes nested empty dirs, keeps non-empty ones', $r['json'] ?? $r['body']);
+// Removing a storage mount point must never delete the underlying storage root.
+$r = api('POST', '/api/fs/remove', ['dir' => '/', 'names' => ['local']]);
+check(($r['json']['code'] ?? 0) === 500 && is_dir($fixture) && is_file($fixture . '/hello.txt'), 'fs/remove refuses to delete a storage mount point', $r['json'] ?? $r['body']);
 
 echo "== dirs, search, link ==\n";
 $r = api('POST', '/api/fs/dirs', ['path' => '/local', 'password' => '', 'force_root' => false]);

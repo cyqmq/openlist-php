@@ -16,7 +16,9 @@
 | --- | --- |
 | 认证 | `POST /api/auth/login`、`POST /api/auth/login/hash`、`GET /api/auth/logout`、`GET /api/me`、`POST /api/me/update`；兼容 OpenList 的密码哈希（static hash + salt）、HS256 JWT、管理员 `token` 直通；登录失败限流（5 次 / 5 分钟）；登出吊销（`data/revoked_tokens.json`） |
 | 文件读取 | `fs/list`、`fs/get`、`fs/dirs`、`fs/search`（实时遍历，非索引）、`fs/link`（管理员）、`fs/other`（未实现占位） |
-| 文件写入 | `fs/mkdir`、`fs/rename`、`fs/move`、`fs/copy`、`fs/remove`、`fs/put`（原始 PUT 上传）、`fs/form`（`multipart/form-data`，含对 `PUT` 的流式解析，官方前端即用此方式上传） |
+| 文件写入 | `fs/mkdir`、`fs/rename`、`fs/move`、`fs/copy`、`fs/remove`、`fs/batch_rename`、`fs/regex_rename`、`fs/recursive_move`、`fs/remove_empty_directory`、`fs/put`（原始 PUT 上传）、`fs/form`（`multipart/form-data`，含对 `PUT` 的流式解析，官方前端即用此方式上传） |
+| 后台任务 | 新增 `x_php_tasks` 表 + `bin/worker.php` CLI worker（创建任务时自动拉起）；`/api/task/{upload,copy,move,offline_download,...}/*` 全部兼容接口（`undone`、`done`、`info`、`cancel`、`delete`、`retry`、`cancel_some`、`delete_some`、`retry_some`、`clear_done`、`clear_succeeded`、`retry_failed`）；`fs/move`、`fs/copy` 现在返回任务并异步执行，上传支持 `As-Task: true` |
+| WebDAV 服务端 | `/dav`：HTTP Basic（OpenList 用户名密码）或 Bearer token/JWT 认证；`OPTIONS`、`PROPFIND`（Depth 0/1/infinity）、`GET`/`HEAD`（Range/206）、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`、`LOCK`/`UNLOCK`、`PROPPATCH`；沿用用户 `base_path`、WebDAV 权限位（bit8 读 / bit9 写）、meta 密码/隐藏/读写权限 |
 | 下载 | `/d/{path}`、`/p/{path}`（签名校验、Range / 206、HEAD、本地流式输出、远程远程代理并转发 Range）、`/sd/{shareId}/{path}`（分享下载，支持密码、次数限制） |
 | 分享 | `share/list|get|create|update|delete|enable|disable`，以及 `fs/list|get` 的 `/@s/{sid}/...` 公开访问路径、目录分享、密码分享、过期与最大访问次数 |
 | 元信息与权限 | `admin/meta/*`：路径密码、隐藏规则（正则）、readme/header、按用户/用户组读写限制、`write` / `w_sub` 内容写入绕过 |
@@ -184,15 +186,24 @@ php tests/unit.php
 $env:OPENLIST_DATA="$env:TEMP\olphp-smoke"; $env:OPENLIST_ADMIN_PASSWORD="admin123"
 php -S 127.0.0.1:5245 -t public public/index.php
 
-# 3) 端到端冒烟测试（98 项断言：认证、存储、列表、类型、分页、签名、Range/HEAD、
-#    原始上传、multipart PUT、重命名、复制/移动/删除、搜索、别名、分享、元信息权限等）
+# 3) 端到端冒烟测试（119 项断言：认证、存储、列表、类型、分页、签名、Range/HEAD、
+#    原始上传、multipart PUT、重命名、复制/移动/删除、后台任务/worker、
+#    batch/regex rename、recursive move、remove empty dir、搜索、别名、分享、元信息权限等）
 php tests/smoke.php http://127.0.0.1:5245 admin123
 
-# 4) WebDav 驱动端到端测试（对 mock WebDAV 服务，29 项断言）
+# 3.5) WebDAV 服务端 /dav 端到端测试（50 项断言，复用 /local 存储与上一步的 fixture）
+php tests/webdav_server_test.php http://127.0.0.1:5245 admin123
+
+# 4) WebDav 存储驱动端到端测试（对 mock WebDAV 服务，31 项断言；
+#    复制/移动会走后台任务，脚本会等待 worker 完成）
 $env:MOCK_WEBDAV_ROOT="$env:TEMP\davroot"
 php -S 127.0.0.1:5248 tests/mock_webdav.php
 php tests/webdav_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5248/dav davuser davpass "$env:TEMP\openlist-php-fixture"
 ```
+
+> 后台任务说明：Web 进程创建任务后会用当前的 `PHP_BINARY`（以及已加载的 `-c php.ini`）拉起 `bin/worker.php --data=<数据目录>`。若运行环境禁用了 `popen`/`exec`，请用 cron / systemd timer / 计划任务定期执行 `php bin/worker.php --data=<数据目录>`。worker 之间通过 `data/worker.lock` 串行化。
+
+WebDAV 服务端说明：挂载地址为 `http://<host>:5244/dav`，用 OpenList 账号密码做 Basic 认证。权限位 `bit 8` 允许读取、`bit 9` 允许写入/改名/删除；**默认管理员权限 `0x71FF` 不包含 bit 9**（与原版一致），需要管理员在「用户」编辑里勾选「WebDAV 管理」后才能在 `/dav` 中写入；admin token 或管理员 JWT 走 `Authorization: Bearer <token>` 时同样按权限位校验。生产环境建议通过 HTTPS 暴露 `/dav`。
 
 `tests/smoke.php` 会自动创建/清理测试存储和测试文件；若重复运行建议保持同一个实例即可（脚本会自行清理 `/local`、`/alias`、`/aliasone` 存储和 fixture 目录）。`tests/webdav_smoke.php` 需要 mock WebDAV 的根目录为空（或重启 mock 前清空 `MOCK_WEBDAV_ROOT`）。
 
@@ -211,12 +222,13 @@ openlist-php/
 ├─ src/
 │  ├─ App.php            # 容器 + 路由分发 + CORS（对应 server/router.go）
 │  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）
-│  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static
+│  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav
 │  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、DriverRegistry
-│  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制）、Policy、SharingService
+│  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制）、Policy、SharingService、TaskService
 │  ├─ Http/              # Request、Response、ApiException、MultipartParser
 │  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util
-├─ tests/                # unit.php、smoke.php、mock_webdav.php、webdav_smoke.php
+├─ bin/worker.php        # 后台任务 worker（由 TaskService 自动拉起，或手动/cron 运行）
+├─ tests/                # unit.php、smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php
 ├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
 ├─ start.bat / start.sh
 └─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
@@ -249,13 +261,13 @@ openlist-php/
 PHP 版只移植了「核心文件服务 + 管理后台」这一层，以下功能**未实现**：
 
 - **驱动**：仅 Local、Alias（简化）、WebDav；其余 100+ 云存储/协议驱动（阿里云盘、115、百度网盘、S3、OneDrive、Google Drive、SFTP、FTP、SMB、Crypt、URLTree、OpenList 等）未移植。Docker 驱动列表里只会出现这三个；
-- **任务系统**：没有异步任务队列。`fs/move`、`fs/copy`、上传均同步执行并返回 `"Move/Copy operations completed immediately"`；`As-Task` 头被忽略；`/api/task/*` 未实现；
+- **任务系统**：后台任务队列仅覆盖 `upload`、`copy`、`move`（`x_php_tasks` 表 + `bin/worker.php`，创建任务时通过 `popen`/`exec` 自动拉起；若 PHP 禁用了这些函数，可用 cron 定时执行 `php bin/worker.php`）。`fs/move`、`fs/copy` 返回 `{message, tasks}` 并异步执行；上传加 `As-Task: true` 会入队。`offline_download`、`decompress`、`seed_*` 任务组只提供空的列表/操作接口；取消是协作式的（排队中的任务立即取消，运行中的大目录复制/移动无法中途打断），进度只有 0→100 两档，失败后可 `retry`；
 - **搜索**：`fs/search` 为实时递归遍历（最多 3000 个节点、深度 10），不是全文索引；`search_index` 相关接口/索引构建未实现；
 - **压缩包**：archive meta/list/decompress、`/ad`、`/ap`、`/ae` 未实现；
-- **协议服务端**：WebDAV 服务端 `/dav`、S3 服务端 `/s3`、FTP/SFTP、Emby(`/@emby`)、Subsonic(`/@rest`)、MCP 均未实现（WebDav 只作为“存储驱动”）；
+- **协议服务端**：WebDAV 服务端 `/dav` 已实现常用方法（但 `LOCK` 只返回/记录锁令牌、不做严格锁冲突拦截，`PROPPATCH` 不持久化属性，未实现每用户 `webdav_policy` 的 302/proxy URL 分流）；S3 服务端 `/s3`、FTP/SFTP、Emby(`/@emby`)、Subsonic(`/@rest`)、MCP 均未实现；
 - **多媒体**：媒体库、海报刮削、转码、播放进度、种子/torrent/seed、离线下载均未实现；
 - **分片上传**：`/api/fs/multipart/*`、`get_direct_upload_info` 未实现（官方前端在文件较小时走 `fs/form`；大文件默认可能尝试分片上传，取决于前端设置）；
-- **认证增强**：2FA（若用户 `otp_secret` 非空，登录会返回 402 提示 PHP 版不支持，可由管理员 `cancel_2fa` 清除）、WebAuthn、SSO、LDAP、SSH 公钥、媒体 AppKey（后三者部分接口返回空列表）；
+- **认证增强**：2FA（若用户 `otp_secret` 非空，登录会返回 402 提示 PHP 版不支持，可由管理员 `cancel_2fa` 清除）、WebAuthn、SSO、LDAP 均未实现；SSH 公钥、媒体 AppKey 只返回空列表；WebDAV 服务端使用账号密码（Basic）或 admin token/JWT（Bearer），不校验 2FA/LDAP；
 - **插件系统**：`/api/public/plugins` 返回空数组，`/api/admin/plugin/*` 未实现；
 - **缓存与负载均衡**：无目录缓存、链接缓存、缩略图；`.balance` 挂载仅按最长前缀取第一个，不做轮询均衡；
 - **数据库**：仅 SQLite（通过 PDO SQLite）；`config.json` 的 MySQL/PostgreSQL 配置不支持；

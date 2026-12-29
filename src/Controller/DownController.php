@@ -172,7 +172,7 @@ final class DownController
     }
 
     /** @param array<string,mixed> $link */
-    private function serveLink(Request $request, array $link, string $filename, bool $proxyRange = false): Response
+    public function serveLink(Request $request, array $link, string $filename, bool $proxyRange = false): Response
     {
         $kind = (string) ($link['kind'] ?? '');
         if ($kind === 'local' && isset($link['path']) && is_file((string) $link['path'])) {

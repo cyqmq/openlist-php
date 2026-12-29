@@ -349,6 +349,9 @@ final class Fs
     public function rawRemove(string $path): void
     {
         $path = Path::fixAndClean($path);
+        if ($path === '/' || $this->isMountRoot($path)) {
+            throw new \RuntimeException('cannot remove a storage mount point');
+        }
         $this->enter();
         try {
             [$driver, $actual] = $this->resolve($path);
@@ -363,6 +366,9 @@ final class Fs
     {
         self::assertValidName($newName);
         $path = Path::fixAndClean($path);
+        if ($path === '/' || $this->isMountRoot($path)) {
+            throw new \RuntimeException('cannot rename a storage mount point');
+        }
         [$driver, $actual] = $this->resolve($path);
         $driver->rename($actual, $newName);
     }
@@ -385,6 +391,9 @@ final class Fs
         self::assertValidName($name);
         $this->enter();
         try {
+            if ($srcPath === '/' || $this->isMountRoot($srcPath)) {
+                throw new \RuntimeException('cannot move a storage mount point');
+            }
             [$srcDriver, $srcActual, $srcStorage] = $this->resolve($srcPath);
             [$dstDriver, $dstActualDir, $dstStorage] = $this->resolve($dstDirPath);
             $srcObj = $srcDriver->get($srcActual);
@@ -411,6 +420,9 @@ final class Fs
         self::assertValidName($name);
         $this->enter();
         try {
+            if ($srcPath === '/' || $this->isMountRoot($srcPath)) {
+                throw new \RuntimeException('cannot copy a storage mount point');
+            }
             [$srcDriver, $srcActual] = $this->resolve($srcPath);
             [$dstDriver, $dstActualDir] = $this->resolve($dstDirPath);
             $srcObj = $srcDriver->get($srcActual);

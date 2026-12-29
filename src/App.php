@@ -13,7 +13,10 @@ use OpenList\Controller\FsController;
 use OpenList\Controller\PublicController;
 use OpenList\Controller\ShareController;
 use OpenList\Controller\StaticController;
+use OpenList\Controller\TaskController;
+use OpenList\Controller\WebDavController;
 use OpenList\Fs\Fs;
+use OpenList\Fs\TaskService;
 use OpenList\Fs\Types;
 use OpenList\Http\ApiException;
 use OpenList\Http\Request;
@@ -39,6 +42,16 @@ final class App
     /** @var array<string,mixed>|null nearest meta for the current fs path */
     public ?array $meta = null;
     public string $basePath = '';
+    private ?TaskService $taskService = null;
+
+    /** Lazily created background task service. */
+    public function tasks(): TaskService
+    {
+        if ($this->taskService === null) {
+            $this->taskService = new TaskService($this);
+        }
+        return $this->taskService;
+    }
 
     /** @var array<string,array{0:array<int,string>,1:string,2:string,3?:bool}> */
     private array $routes;
@@ -149,6 +162,10 @@ final class App
             '/api/fs/move' => [['POST'], 'auth', $fs . '::move'],
             '/api/fs/copy' => [['POST'], 'auth', $fs . '::copy'],
             '/api/fs/remove' => [['POST'], 'auth', $fs . '::remove'],
+            '/api/fs/batch_rename' => [['POST'], 'auth', $fs . '::batchRename'],
+            '/api/fs/regex_rename' => [['POST'], 'auth', $fs . '::regexRename'],
+            '/api/fs/recursive_move' => [['POST'], 'auth', $fs . '::recursiveMove'],
+            '/api/fs/remove_empty_directory' => [['POST'], 'auth', $fs . '::removeEmptyDirectory'],
             '/api/fs/put' => [['PUT'], 'auth', $fs . '::put'],
             '/api/fs/form' => [['PUT', 'POST'], 'auth', $fs . '::form'],
             '/api/fs/link' => [['POST'], 'admin', $fs . '::link'],
@@ -217,7 +234,7 @@ final class App
     private function dispatch(string $method, string $path, Request $request): Response
     {
         try {
-            if ($method === 'OPTIONS') {
+            if ($method === 'OPTIONS' && !($path === '/dav' || str_starts_with($path, '/dav/'))) {
                 return new Response();
             }
             if ($path === '/ping') {
@@ -238,6 +255,9 @@ final class App
             if (preg_match('#^/sd/([^/]+)(?:/(.*))?$#', $path, $m)) {
                 return (new DownController($this))->sharedDownload($request, $m[1], $m[2] ?? '');
             }
+            if ($path === '/dav' || str_starts_with($path, '/dav/')) {
+                return (new WebDavController($this))->handle($request);
+            }
             if (str_starts_with($path, '/api/')) {
                 return $this->dispatchApi($method, $path, $request);
             }
@@ -255,6 +275,9 @@ final class App
 
     private function dispatchApi(string $method, string $path, Request $request): Response
     {
+        if (preg_match('#^/api/task/([A-Za-z0-9_]+)/([A-Za-z0-9_]+)$#', $path, $m)) {
+            return $this->dispatchTaskApi($method, $path, $m[1], $m[2], $request);
+        }
         $route = $this->routes[$path] ?? null;
         if ($route === null) {
             return Response::error('not found: ' . $path, 404);
@@ -283,6 +306,39 @@ final class App
         [$class, $methodName] = explode('::', $handler, 2);
         $controller = new $class($this);
         return $controller->$methodName($request);
+    }
+
+    /** Dynamic /api/task/{type}/{action} routes (mirrors SetupTaskRoute). */
+    private function dispatchTaskApi(string $method, string $path, string $type, string $action, Request $request): Response
+    {
+        if (!in_array($type, TaskService::TYPES, true)) {
+            return Response::error('not found: ' . $path, 404);
+        }
+        $getActions = ['undone', 'done'];
+        $postActions = ['info', 'cancel', 'delete', 'retry', 'cancel_some', 'delete_some', 'retry_some', 'clear_done', 'clear_succeeded', 'retry_failed'];
+        if (in_array($action, $getActions, true)) {
+            if ($method !== 'GET') {
+                return Response::raw('Method Not Allowed', 'text/plain', 405);
+            }
+        } elseif (in_array($action, $postActions, true)) {
+            if ($method !== 'POST') {
+                return Response::raw('Method Not Allowed', 'text/plain', 405);
+            }
+        } else {
+            return Response::error('not found: ' . $path, 404);
+        }
+        $this->user = null;
+        $this->meta = null;
+        try {
+            $user = $this->auth->authenticate($request, false);
+        } catch (ApiException $e) {
+            return Response::error($e->getMessage(), $e->apiCode);
+        }
+        if (Users::isGuest($user)) {
+            return Response::error('You are a guest', 403);
+        }
+        $this->user = $user;
+        return (new TaskController($this))->handle($request, $type, $action);
     }
 
     private function withCors(Request $request, Response $response): Response

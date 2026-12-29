@@ -471,6 +471,7 @@ final class FsController
         $overwrite = $request->bool('overwrite');
         $skipExisting = $request->bool('skip_existing');
         $merge = !$isMove && $request->bool('merge');
+        $createdTasks = [];
         foreach ($names as $name) {
             if (self::isInvalidName($name)) {
                 $this->fail('using relative path is not allowed', 403);
@@ -500,15 +501,29 @@ final class FsController
                     continue;
                 }
             }
+            $totalBytes = 0;
             try {
-                if ($isMove) {
-                    $this->app->fs->rawMoveTo($srcPath, $dstDir, $base);
-                } else {
-                    $this->app->fs->rawCopyTo($srcPath, $dstDir, $base);
+                $srcObj = $this->app->fs->rawGet($srcPath);
+                if (!$srcObj->isDir) {
+                    $totalBytes = $srcObj->size;
                 }
-            } catch (\Throwable $e) {
-                $this->fail($e->getMessage(), 500);
+            } catch (\Throwable) {
             }
+            $task = $this->app->tasks()->create(
+                $isMove ? 'move' : 'copy',
+                ($isMove ? 'move' : 'copy') . ' [' . $srcPath . '] to [' . $dstDir . ']',
+                (int) $user['id'],
+                ['src' => $srcPath, 'dst_dir' => $dstDir, 'name' => $base],
+                $totalBytes
+            );
+            $createdTasks[] = $this->app->tasks()->toInfo($task);
+        }
+        if ($createdTasks !== []) {
+            $verb = $isMove ? 'move' : 'copy';
+            return Response::json([
+                'message' => 'Successfully created ' . count($createdTasks) . ' ' . $verb . ' task(s)',
+                'tasks' => $createdTasks,
+            ]);
         }
         return Response::json([
             'message' => $isMove ? 'Move operations completed immediately' : 'Copy operations completed immediately',
@@ -601,6 +616,12 @@ final class FsController
         stream_copy_to_stream($in, $out);
         fclose($in);
         fclose($out);
+        if (strtolower($request->header('as-task')) === 'true') {
+            $task = $this->app->tasks()->create('upload', 'upload [' . $name . '] to [' . $dir . ']', (int) $user['id'], [
+                'dir' => $dir, 'name' => $name, 'tmp_file' => $tmp, 'mtime' => $mtime,
+            ], (int) filesize($tmp));
+            return Response::json(['task' => $this->app->tasks()->toInfo($task)]);
+        }
         try {
             $this->app->fs->rawPut($dir, $name, $tmp, $mtime);
         } catch (\Throwable $e) {
@@ -635,6 +656,19 @@ final class FsController
             $this->fail('http: no such file', 500);
         }
         $mtime = $this->lastModified($request);
+        if (strtolower($request->header('as-task')) === 'true') {
+            $persist = tempnam($this->app->config->tempDir, 'olphp_task_');
+            if ($persist === false || !@copy($uploaded['tmpFile'], $persist)) {
+                $this->fail('failed to persist upload temp file', 500);
+            }
+            if (empty($uploaded['uploaded'])) {
+                @unlink($uploaded['tmpFile']);
+            }
+            $task = $this->app->tasks()->create('upload', 'upload [' . $name . '] to [' . $dir . ']', (int) $user['id'], [
+                'dir' => $dir, 'name' => $name, 'tmp_file' => $persist, 'mtime' => $mtime,
+            ], (int) $uploaded['size']);
+            return Response::json(['task' => $this->app->tasks()->toInfo($task)]);
+        }
         try {
             $this->app->fs->rawPut($dir, $name, $uploaded['tmpFile'], $mtime);
         } catch (\Throwable $e) {
@@ -679,6 +713,210 @@ final class FsController
             'part_size' => 0,
             'content_length' => (int) ($link['contentLength'] ?? 0),
         ]);
+    }
+
+    /** POST /api/fs/batch_rename */
+    public function batchRename(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (!Users::canRename($user)) {
+            $this->fail('permission denied', 403);
+        }
+        $reqPath = $this->joinUserPath($user, $request->str('src_dir'));
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        if (!Policy::canWrite($user, $meta, $reqPath)) {
+            $this->fail('permission denied', 403);
+        }
+        $objects = $request->param('rename_objects', []);
+        if (!is_array($objects)) {
+            $this->fail('invalid rename_objects', 400);
+        }
+        foreach ($objects as $obj) {
+            if (!is_array($obj)) {
+                continue;
+            }
+            $srcName = (string) ($obj['src_name'] ?? '');
+            $newName = (string) ($obj['new_name'] ?? '');
+            if ($srcName === '' || $newName === '') {
+                continue;
+            }
+            if (self::isInvalidName($srcName) || self::isInvalidName($newName)) {
+                $this->fail('using relative path is not allowed', 403);
+            }
+            try {
+                $this->app->fs->rawRename(Path::join($reqPath, $srcName), $newName);
+            } catch (\Throwable $e) {
+                $this->fail($e->getMessage(), 500);
+            }
+        }
+        return Response::json(null);
+    }
+
+    /** POST /api/fs/regex_rename */
+    public function regexRename(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (!Users::canRename($user)) {
+            $this->fail('permission denied', 403);
+        }
+        $reqPath = $this->joinUserPath($user, $request->str('src_dir'));
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        if (!Policy::canWrite($user, $meta, $reqPath)) {
+            $this->fail('permission denied', 403);
+        }
+        $pattern = '~' . str_replace('~', '\~', $request->str('src_name_regex')) . '~u';
+        if (@preg_match($pattern, '') === false) {
+            $this->fail('error parsing regexp: invalid pattern', 500);
+        }
+        $replacement = $request->str('new_name_regex');
+        try {
+            $objs = $this->app->fs->rawList($reqPath);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        foreach ($objs as $obj) {
+            if (preg_match($pattern, $obj->name) !== 1) {
+                continue;
+            }
+            $newName = preg_replace($pattern, $replacement, $obj->name);
+            if ($newName === null) {
+                $this->fail('error parsing regexp: invalid replacement', 500);
+            }
+            if ($newName === $obj->name) {
+                continue;
+            }
+            if (self::isInvalidName($newName)) {
+                $this->fail('using relative path is not allowed', 403);
+            }
+            try {
+                $this->app->fs->rawRename(Path::join($reqPath, $obj->name), $newName);
+            } catch (\Throwable $e) {
+                $this->fail($e->getMessage(), 500);
+            }
+        }
+        return Response::json(null);
+    }
+
+    /** POST /api/fs/recursive_move: flattens a directory tree into dst_dir with a conflict policy. */
+    public function recursiveMove(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (!Users::canMove($user)) {
+            $this->fail('permission denied', 403);
+        }
+        $srcDir = $this->joinUserPath($user, $request->str('src_dir'));
+        if (!Policy::canWrite($user, $this->app->fs->nearestMeta($srcDir), $srcDir)) {
+            $this->fail('permission denied', 403);
+        }
+        $dstDir = $this->joinUserPath($user, $request->str('dst_dir'));
+        if (!Policy::canWrite($user, $this->app->fs->nearestMeta($dstDir), $dstDir)) {
+            $this->fail('permission denied', 403);
+        }
+        $policy = strtolower($request->str('conflict_policy'));
+        try {
+            $rootFiles = $this->app->fs->rawList($srcDir);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        $existing = [];
+        if ($policy !== 'overwrite') {
+            try {
+                foreach ($this->app->fs->rawList($dstDir) as $dstFile) {
+                    $existing[$dstFile->name] = true;
+                }
+            } catch (\Throwable $e) {
+                $this->fail($e->getMessage(), 500);
+            }
+        }
+        $queue = [];
+        foreach ($rootFiles as $f) {
+            $queue[] = [$f, $srcDir];
+        }
+        $filePaths = [];
+        while ($queue !== []) {
+            [$file, $parentPath] = array_shift($queue);
+            $fullPath = Path::join($parentPath, $file->name);
+            if ($file->isDir) {
+                try {
+                    $subFiles = $this->app->fs->rawList($fullPath);
+                } catch (\Throwable $e) {
+                    $this->fail($e->getMessage(), 500);
+                }
+                foreach ($subFiles as $sub) {
+                    $queue[] = [$sub, $fullPath];
+                }
+                continue;
+            }
+            if ($parentPath === $dstDir) {
+                continue; // same directory, don't move
+            }
+            $name = $file->name;
+            if (isset($existing[$name])) {
+                if ($policy === 'cancel') {
+                    $this->fail('file [' . $name . '] exists', 403);
+                }
+                if ($policy === 'skip') {
+                    continue;
+                }
+            } elseif ($policy !== 'overwrite') {
+                $existing[$name] = true;
+            }
+            $filePaths[] = $fullPath;
+        }
+        $count = 0;
+        foreach ($filePaths as $p) {
+            try {
+                $this->app->fs->rawMoveTo($p, $dstDir, Path::base($p));
+            } catch (\Throwable $e) {
+                $this->fail($e->getMessage(), 500);
+            }
+            $count++;
+        }
+        return Response::json(null, 'Successfully moved ' . $count . ' ' . ($count === 1 ? 'file' : 'files'));
+    }
+
+    /** POST /api/fs/remove_empty_directory */
+    public function removeEmptyDirectory(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (!Users::canRemove($user)) {
+            $this->fail('permission denied', 403);
+        }
+        $srcDir = $this->joinUserPath($user, $request->str('src_dir'));
+        if (!Policy::canWrite($user, $this->app->fs->nearestMeta($srcDir), $srcDir)) {
+            $this->fail('permission denied', 403);
+        }
+        $clean = function (string $dir) use (&$clean): void {
+            try {
+                $objs = $this->app->fs->rawList($dir);
+            } catch (\Throwable) {
+                return;
+            }
+            foreach ($objs as $obj) {
+                if (!$obj->isDir) {
+                    continue;
+                }
+                $child = Path::join($dir, $obj->name);
+                $clean($child);
+                if ($this->app->fs->isMountRoot($child)) {
+                    continue;
+                }
+                try {
+                    [$parentDriver] = $this->app->fs->resolve($dir);
+                    [$childDriver] = $this->app->fs->resolve($child);
+                    if ($parentDriver !== $childDriver) {
+                        continue;
+                    }
+                    $remaining = $this->app->fs->rawList($child);
+                    if ($remaining === []) {
+                        $this->app->fs->rawRemove($child);
+                    }
+                } catch (\Throwable) {
+                }
+            }
+        };
+        $clean($srcDir);
+        return Response::json(null);
     }
 
     public function other(Request $request): Response

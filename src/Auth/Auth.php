@@ -69,6 +69,9 @@ final class Auth
     public function authenticate(Request $request, bool $allowDisabledGuest): array
     {
         $token = $request->bearerToken();
+        if (stripos($token, 'Bearer ') === 0) {
+            $token = trim(substr($token, 7));
+        }
         $adminToken = $this->settings->get('token');
         if ($adminToken !== '' && hash_equals($adminToken, $token)) {
             $admin = $this->findAdmin();
@@ -220,6 +223,28 @@ final class Auth
             $this->attempts = $attempts;
             $this->writeJsonFile($this->attemptFile, $attempts);
         }
+    }
+
+    /** Public helpers reused by the WebDAV server auth. */
+    public function isLocked(string $ip): bool
+    {
+        $attempts = $this->loadAttempts();
+        return isset($attempts[$ip]) && (int) $attempts[$ip]['until'] > time() && (int) $attempts[$ip]['count'] >= self::MAX_AUTH_RETRIES;
+    }
+
+    public function recordFailure(string $ip): void
+    {
+        $attempts = $this->loadAttempts();
+        $count = 0;
+        if (isset($attempts[$ip]) && (int) $attempts[$ip]['until'] > time()) {
+            $count = (int) $attempts[$ip]['count'];
+        }
+        $this->saveAttempts($ip, $count + 1, time() + self::LOCK_SECONDS);
+    }
+
+    public function clearFailures(string $ip): void
+    {
+        $this->clearAttempts($ip);
     }
 
     /** @return array<string,int> */
