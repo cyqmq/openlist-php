@@ -400,6 +400,20 @@ final class MediaController
         return Response::json($this->service()->exportData());
     }
 
+    /** POST /api/admin/media/import */
+    public function importData(Request $request): Response
+    {
+        $data = json_decode($request->rawBody(), true);
+        if (!is_array($data)) {
+            return Response::error('invalid import payload', 400);
+        }
+        try {
+            return Response::json($this->service()->importData($data));
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 500);
+        }
+    }
+
     /** POST /api/admin/media/strm/generate */
     public function generateStrm(Request $request): Response
     {

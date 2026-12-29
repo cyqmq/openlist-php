@@ -381,6 +381,56 @@ final class MediaService
         $this->pdo->prepare('DELETE FROM "' . $this->p . 'media_user_data" WHERE "item_id" = ?')->execute([$id]);
     }
 
+    /** Replace scan paths/items from an exported JSON payload (preserves IDs). */
+    public function importData(array $data): array
+    {
+        $paths = is_array($data['scan_paths'] ?? null) ? $data['scan_paths'] : [];
+        $items = is_array($data['items'] ?? null) ? $data['items'] : [];
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->exec('DELETE FROM "' . $this->p . 'media_items"');
+            $this->pdo->exec('DELETE FROM "' . $this->p . 'media_scan_paths"');
+            $ps = $this->pdo->prepare('INSERT OR REPLACE INTO "' . $this->p . 'media_scan_paths" ("id","media_type","name","path","path_merge","merge_depth","type_tag","content_tags","enable_scrape","last_scan_at","created_at","updated_at") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)');
+            foreach ($paths as $p) {
+                if (!is_array($p)) {
+                    continue;
+                }
+                $ps->execute([
+                    (int) ($p['id'] ?? 0), (string) ($p['media_type'] ?? 'video'), (string) ($p['name'] ?? ''),
+                    Path::fixAndClean((string) ($p['path'] ?? '/')), !empty($p['path_merge']) ? 1 : 0,
+                    (int) ($p['merge_depth'] ?? 0), (string) ($p['type_tag'] ?? ''), (string) ($p['content_tags'] ?? ''),
+                    array_key_exists('enable_scrape', $p) && !$p['enable_scrape'] ? 0 : 1,
+                    !empty($p['last_scan_at']) ? (int) strtotime((string) $p['last_scan_at']) : null,
+                    !empty($p['created_at']) ? (int) strtotime((string) $p['created_at']) : time(),
+                    !empty($p['updated_at']) ? (int) strtotime((string) $p['updated_at']) : time(),
+                ]);
+            }
+            $is = $this->pdo->prepare('INSERT OR REPLACE INTO "' . $this->p . 'media_items" ("id","media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","description","year","rating","poster","artist","album","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+            foreach ($items as $it) {
+                if (!is_array($it) || empty($it['full_path'])) {
+                    continue;
+                }
+                $is->execute([
+                    (int) ($it['id'] ?? 0), (string) ($it['media_type'] ?? 'video'), (int) ($it['scan_path_id'] ?? 0),
+                    (string) ($it['file_name'] ?? basename((string) $it['full_path'])), (int) ($it['file_size'] ?? 0),
+                    (string) ($it['mime_type'] ?? ''), !empty($it['hidden']) ? 1 : 0,
+                    (string) ($it['title'] ?? ''), (string) ($it['description'] ?? ''), (int) ($it['year'] ?? 0),
+                    (float) ($it['rating'] ?? 0), (string) ($it['poster'] ?? ''), (string) ($it['artist'] ?? ''),
+                    (string) ($it['album'] ?? ''), (string) $it['full_path'],
+                    (string) ($it['folder_path'] ?? Path::dir((string) $it['full_path'])),
+                    !empty($it['modified']) ? (int) strtotime((string) $it['modified']) : time(),
+                    !empty($it['created_at']) ? (int) strtotime((string) $it['created_at']) : time(),
+                    !empty($it['updated_at']) ? (int) strtotime((string) $it['updated_at']) : time(),
+                ]);
+            }
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            $this->pdo->rollBack();
+            throw $e;
+        }
+        return ['scan_paths' => count($paths), 'items' => count($items)];
+    }
+
     /** Remove media items whose backing file no longer exists. */
     public function deleteInvalid(): int
     {

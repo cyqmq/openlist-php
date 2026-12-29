@@ -231,7 +231,13 @@ $r = mapi('POST', '/api/admin/media/clear_scrape', ['media_type' => 'music']);
 $r2 = mapi('GET', '/api/fs/media/item/' . $songId2);
 mcheck(($r['json']['code'] ?? 0) === 200 && ($r2['json']['data']['title'] ?? '') === 'song' && ($r2['json']['data']['artist'] ?? 'x') === '' && ($r2['json']['data']['album'] ?? 'x') === '', 'clear_scrape resets music ID3 metadata', $r2['json'] ?? $r2['body']);
 $r = mapi('GET', '/api/admin/media/export');
-mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['version'] ?? 0) === 1 && count($r['json']['data']['scan_paths'] ?? []) === 2 && count($r['json']['data']['items'] ?? []) === 3, 'admin media export returns scan paths and items', $r['json'] ?? $r['body']);
+$exportData = $r['json']['data'] ?? [];
+mcheck(($r['json']['code'] ?? 0) === 200 && ($exportData['version'] ?? 0) === 1 && count($exportData['scan_paths'] ?? []) === 2 && count($exportData['items'] ?? []) === 3, 'admin media export returns scan paths and items', $r['json'] ?? $r['body']);
+mapi('POST', '/api/admin/media/scan_paths/clear');
+$r = mapi('POST', '/api/admin/media/import', $exportData);
+$r2 = mapi('GET', '/api/admin/media/scan_paths');
+$r3 = mapi('GET', '/api/fs/media/list?media_type=video');
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['scan_paths'] ?? 0) === 2 && ($r['json']['data']['items'] ?? 0) === 3 && count($r2['json']['data'] ?? []) === 2 && ($r3['json']['data']['total'] ?? 0) === 2, 'admin media import restores scan paths and items (IDs preserved)', $r['json'] ?? $r['body']);
 
 $r = mapi('POST', '/api/admin/media/items/update', ['id' => $videoId, 'hidden' => true, 'scraped_name' => 'Hidden Movie']);
 mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['hidden'] ?? false) === true && ($r['json']['data']['scraped_name'] ?? '') === 'Hidden Movie', 'admin item update sets hidden/title', $r['json'] ?? $r['body']);
