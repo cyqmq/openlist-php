@@ -10,10 +10,12 @@ use OpenList\Controller\AdminController;
 use OpenList\Controller\ArchiveController;
 use OpenList\Controller\AuthController;
 use OpenList\Controller\DownController;
+use OpenList\Controller\EmbyController;
 use OpenList\Controller\FsController;
 use OpenList\Controller\MediaController;
 use OpenList\Controller\PublicController;
 use OpenList\Controller\S3ServerController;
+use OpenList\Controller\SubsonicController;
 use OpenList\Controller\ShareController;
 use OpenList\Controller\StaticController;
 use OpenList\Controller\TaskController;
@@ -302,6 +304,12 @@ final class App
             }
             if ($path === '/s3' || str_starts_with($path, '/s3/')) {
                 return (new S3ServerController($this))->handle($request);
+            }
+            if (preg_match('#^/@(emby|mediabrowser)(/.*)?$#i', $path, $m)) {
+                return (new EmbyController($this))->handle($request, $m[1], $m[2] ?? '/');
+            }
+            if (preg_match('#^/@rest(/.*)?$#i', $path, $m)) {
+                return (new SubsonicController($this))->handle($request, $m[1] ?? '/');
             }
             if (str_starts_with($path, '/api/')) {
                 return $this->dispatchApi($method, $path, $request);
