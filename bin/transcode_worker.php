@@ -3,6 +3,8 @@
 
 declare(strict_types=1);
 
+use OpenList\Fs\TranscodeChunkScheduler;
+
 /**
  * Built-in FFmpeg transcode worker for the remote worker protocol.
  *
@@ -11,8 +13,10 @@ declare(strict_types=1);
  *
  * It registers with /api/transcode/worker/register, polls claim/heartbeat,
  * runs ffmpeg to produce HLS segments, uploads each segment with the job's
- * callback token and finishes the job. The web app can also spawn it
- * automatically in transcode_run_mode=local|hybrid.
+ * callback token and finishes the job. For HLS jobs with a known duration
+ * longer than one chunk, multiple chunk ffmpeg processes are scheduled
+ * concurrently (on-demand seek hints, prefetch, LRU eviction and idle kill).
+ * The web app can also spawn it automatically in transcode_run_mode=local|hybrid.
  */
 
 $opts = ['url' => 'http://127.0.0.1:5244', 'secret' => '', 'once' => false, 'data' => '', 'name' => 'openlist-php-local'];
@@ -30,8 +34,9 @@ if ($opts['data'] !== '') {
 }
 $ffmpeg = getenv('OPENLIST_FFMPEG') ?: 'ffmpeg';
 $ffprobe = getenv('OPENLIST_FFPROBE') ?: 'ffprobe';
+$envData = getenv('OPENLIST_DATA');
+$dataDir = $opts['data'] !== '' ? $opts['data'] : ($envData !== false && $envData !== '' ? $envData : dirname(__DIR__) . DIRECTORY_SEPARATOR . 'data');
 $lockFh = null;
-$dataDir = $opts['data'] !== '' ? $opts['data'] : dirname(__DIR__) . DIRECTORY_SEPARATOR . 'data';
 @mkdir($dataDir . DIRECTORY_SEPARATOR . 'transcode', 0777, true);
 $lockFile = $dataDir . DIRECTORY_SEPARATOR . 'transcode' . DIRECTORY_SEPARATOR . 'local_worker.lock';
 $lockFh = @fopen($lockFile, 'c+');
@@ -39,22 +44,34 @@ if ($lockFh === false || !flock($lockFh, LOCK_EX | LOCK_NB)) {
     fwrite(STDERR, "[transcode-worker] another local worker is already running\n");
     exit(0);
 }
-if ($opts['secret'] === '' && is_file(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'autoload.php')) {
-    require __DIR__ . '/../src/autoload.php';
+$app = null;
+if (is_file(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'autoload.php')) {
+    require_once __DIR__ . '/../src/autoload.php';
     try {
         $app = \OpenList\App::boot(dirname(__DIR__));
-        $opts['secret'] = $app->settings->get('transcode_worker_secret', '');
+        $dataDir = $app->config->dataDir;
+        if ($opts['secret'] === '') {
+            $opts['secret'] = $app->settings->get('transcode_worker_secret', '');
+        }
         $ffmpeg = $app->settings->get('transcode_ffmpeg_path', 'ffmpeg') ?: 'ffmpeg';
         $ffprobe = $app->settings->get('transcode_ffprobe_path', 'ffprobe') ?: 'ffprobe';
     } catch (\Throwable $e) {
-        fwrite(STDERR, '[transcode-worker] bootstrap failed: ' . $e->getMessage() . "\n");
-        exit(1);
+        if ($opts['secret'] === '') {
+            fwrite(STDERR, '[transcode-worker] bootstrap failed: ' . $e->getMessage() . "\n");
+            exit(1);
+        }
     }
 }
 if ($opts['secret'] === '') {
     fwrite(STDERR, "[transcode-worker] missing --secret or transcode_worker_secret\n");
     exit(1);
 }
+$chunkSettings = [
+    'chunk_duration' => $app !== null ? $app->settings->getInt('transcode_chunk_duration_sec', 60) : 60,
+    'max_concurrency' => $app !== null ? $app->settings->getInt('transcode_max_chunk_concurrency', 2) : 2,
+    'idle_sec' => $app !== null ? $app->settings->getInt('transcode_chunk_idle_sec', 60) : 60,
+    'prefetch' => $app !== null ? $app->settings->getBool('transcode_chunk_prefetch', true) : true,
+];
 
 /** @return array{status:int,body:string,json:mixed} */
 function httpJson(string $method, string $url, mixed $json = null, array $headers = []): array
@@ -137,7 +154,481 @@ function encoderFor(string $codec): string
     };
 }
 
-function processJob(array $job, string $base, string $secret, string $ffmpeg, string $ffprobe): void
+/** Kill a process and its child tree (needed on Windows when a .cmd wrapper is used). */
+function terminateProcessTree($proc): void
+{
+    if (!is_resource($proc)) {
+        return;
+    }
+    $status = @proc_get_status($proc);
+    $pid = (int) ($status['pid'] ?? 0);
+    if (DIRECTORY_SEPARATOR === '\\' && $pid > 0) {
+        @exec('taskkill /F /T /PID ' . $pid . ' 2>NUL');
+    }
+    @proc_terminate($proc, 9);
+}
+
+/** Close (and optionally kill) a chunk process and its pipes. */
+function closeChunkProc(array &$chunk, bool $kill): void
+{
+    $proc = $chunk['proc'] ?? null;
+    if (is_resource($proc)) {
+        if ($kill) {
+            terminateProcessTree($proc);
+        }
+        foreach (($chunk['pipes'] ?? []) as $p) {
+            if (is_resource($p)) {
+                @fclose($p);
+            }
+        }
+        @proc_close($proc);
+    }
+    $chunk['proc'] = null;
+    $chunk['pipes'] = [];
+}
+
+/** Build the ffmpeg command for one chunk (input seek + global segment numbering). */
+function buildChunkCommand(string $ffmpeg, array $profile, string $source, int $segDur, array $chunk, string $tmpDir): array
+{
+    $startTime = (float) ($chunk['start_time'] ?? 0.0);
+    $duration = (float) ($chunk['duration'] ?? 0.0);
+    $startSeq = (int) ($chunk['start_seq'] ?? 0);
+    $segDur = max(1, $segDur);
+    $vcodec = encoderFor((string) ($profile['video_codec'] ?? 'h264'));
+    $acodec = strtolower((string) ($profile['audio_codec'] ?? 'aac'));
+
+    $cmd = [$ffmpeg, '-y', '-hide_banner', '-loglevel', 'error'];
+    if ($startTime > 0.001) {
+        $cmd[] = '-ss';
+        $cmd[] = sprintf('%.3f', $startTime);
+    }
+    $cmd[] = '-i';
+    $cmd[] = $source;
+    if ($duration > 0.001) {
+        $cmd[] = '-t';
+        $cmd[] = sprintf('%.3f', $duration);
+    }
+    $cmd[] = '-c:v';
+    $cmd[] = $vcodec;
+    $cmd[] = '-preset';
+    $cmd[] = 'veryfast';
+    $cmd[] = '-b:v';
+    $cmd[] = (string) ($profile['video_bitrate'] ?? '4000k');
+    $scale = trim((string) ($profile['scale'] ?? ''));
+    if ($scale !== '') {
+        $cmd[] = '-vf';
+        $cmd[] = 'scale=' . $scale;
+    }
+    if ($acodec === 'copy') {
+        $cmd[] = '-c:a';
+        $cmd[] = 'copy';
+    } else {
+        $amap = ['aac' => 'aac', 'mp3' => 'libmp3lame', 'opus' => 'libopus'];
+        $cmd[] = '-c:a';
+        $cmd[] = $amap[$acodec] ?? 'aac';
+        $cmd[] = '-b:a';
+        $cmd[] = (string) ($profile['audio_bitrate'] ?? '160k');
+    }
+    $gop = max(1, $segDur * 25);
+    $cmd[] = '-g';
+    $cmd[] = (string) $gop;
+    $cmd[] = '-keyint_min';
+    $cmd[] = (string) $gop;
+    $cmd[] = '-sc_threshold';
+    $cmd[] = '0';
+    $cmd[] = '-force_key_frames';
+    $cmd[] = 'expr:gte(t,n_forced*' . $segDur . ')';
+    if ($startTime > 0.001) {
+        $cmd[] = '-output_ts_offset';
+        $cmd[] = sprintf('%.3f', $startTime);
+    }
+    $cmd[] = '-f';
+    $cmd[] = 'hls';
+    $cmd[] = '-hls_time';
+    $cmd[] = (string) $segDur;
+    $cmd[] = '-hls_playlist_type';
+    $cmd[] = 'vod';
+    $cmd[] = '-hls_flags';
+    $cmd[] = 'independent_segments+temp_file';
+    $cmd[] = '-hls_segment_filename';
+    $cmd[] = $tmpDir . DIRECTORY_SEPARATOR . 'seg-%d.ts';
+    $cmd[] = '-start_number';
+    $cmd[] = (string) $startSeq;
+    $cmd[] = $tmpDir . DIRECTORY_SEPARATOR . '_chunk_' . (int) ($chunk['index'] ?? 0) . '.m3u8';
+    return $cmd;
+}
+
+/**
+ * Run a chunked HLS job: start chunk 0 immediately, respect max concurrency
+ * (LRU eviction for seek requests), poll seek hints, prefetch sequentially,
+ * idle-kill quiet chunks, upload segments as they stabilize, and only mark the
+ * last global segment final after every chunk has completed.
+ *
+ * @param array<int,array<string,mixed>> $chunks
+ * @param array<string,mixed> $chunkSettings
+ * @param array<int,bool> $uploaded
+ * @return array{segments:int,bytes_out:int}
+ */
+function runHlsChunkSchedule(
+    string $base,
+    string $ffmpeg,
+    string $jobId,
+    string $token,
+    array $profile,
+    string $profileName,
+    string $source,
+    string $tmpDir,
+    int $segDur,
+    array $chunks,
+    array $chunkSettings,
+    string $dataDir,
+    callable $uploadSeg,
+    array &$uploaded,
+    int &$bytesOut
+): array {
+    $maxConc = (int) ($chunkSettings['max_concurrency'] ?? 2);
+    if ($maxConc < 1) {
+        $maxConc = 2;
+    }
+    $idleSec = (int) ($chunkSettings['idle_sec'] ?? 60);
+    if ($idleSec <= 0) {
+        $idleSec = 60;
+    }
+    $prefetch = (bool) ($chunkSettings['prefetch'] ?? true);
+    $maxAttempts = 3;
+
+    foreach ($chunks as &$c) {
+        $c += [
+            'state' => 'idle',
+            'proc' => null,
+            'pipes' => [],
+            'attempts' => 0,
+            'started_at' => 0.0,
+            'last_access' => 0.0,
+            'last_output_at' => 0.0,
+            'error' => '',
+            'stderr' => '',
+            'playlist' => $tmpDir . DIRECTORY_SEPARATOR . '_chunk_' . (int) $c['index'] . '.m3u8',
+        ];
+    }
+    unset($c);
+
+    $totalSegs = 0;
+    foreach ($chunks as $c) {
+        $totalSegs = max($totalSegs, (int) $c['end_seq']);
+    }
+    $hintFile = $dataDir !== ''
+        ? $dataDir . DIRECTORY_SEPARATOR . 'transcode' . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR
+            . $jobId . DIRECTORY_SEPARATOR . $profileName . DIRECTORY_SEPARATOR . 'request.json'
+        : '';
+    $lastHintAt = -1.0;
+    $lastHintSeq = -1;
+    $sizes = [];
+
+    $startChunk = function (int $idx) use (&$chunks, $ffmpeg, $profile, $source, $segDur, $tmpDir, $maxConc, $maxAttempts): void {
+        if (!isset($chunks[$idx])) {
+            return;
+        }
+        $c = &$chunks[$idx];
+        $state = (string) ($c['state'] ?? 'idle');
+        if ($state === 'running' || $state === 'done') {
+            unset($c);
+            return;
+        }
+        if ($state === 'failed' && (int) ($c['attempts'] ?? 0) >= $maxAttempts) {
+            unset($c);
+            return;
+        }
+        $running = 0;
+        foreach ($chunks as $ck) {
+            if (($ck['state'] ?? '') === 'running') {
+                $running++;
+            }
+        }
+        if ($running >= $maxConc) {
+            $victim = TranscodeChunkScheduler::chooseEviction($chunks, $idx);
+            if ($victim === null) {
+                unset($c);
+                return;
+            }
+            $v = &$chunks[$victim];
+            closeChunkProc($v, true);
+            $v['state'] = 'killed';
+            @unlink((string) ($v['playlist'] ?? ''));
+            unset($v);
+        }
+        $cmd = buildChunkCommand($ffmpeg, $profile, $source, $segDur, $c, $tmpDir);
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = @proc_open($cmd, $spec, $pipes);
+        $c['attempts'] = (int) ($c['attempts'] ?? 0) + 1;
+        $now = microtime(true);
+        if (!is_resource($proc)) {
+            $c['state'] = 'failed';
+            $c['error'] = 'failed to start ffmpeg';
+            $c['proc'] = null;
+            $c['pipes'] = [];
+            unset($c);
+            return;
+        }
+        @fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+        $c['state'] = 'running';
+        $c['proc'] = $proc;
+        $c['pipes'] = $pipes;
+        $c['started_at'] = $now;
+        $c['last_access'] = $now;
+        $c['last_output_at'] = $now;
+        $c['error'] = '';
+        $c['stderr'] = '';
+        unset($c);
+    };
+
+    try {
+        // First chunk starts immediately so the beginning of the playlist is ready.
+        $startChunk(0);
+        $deadline = microtime(true) + 6 * 3600;
+        while (true) {
+            $now = microtime(true);
+
+            // 1. Poll seek hint written by the server when a player requests a missing segment.
+            if ($hintFile !== '') {
+                $raw = @file_get_contents($hintFile);
+                $hint = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+                if (is_array($hint) && isset($hint['seq'])) {
+                    $seqHint = (int) $hint['seq'];
+                    $atRaw = $hint['at'] ?? 0;
+                    $at = is_numeric($atRaw) ? (float) $atRaw : (float) (strtotime((string) $atRaw) ?: 0);
+                    $fresh = $at > $lastHintAt + 1e-9
+                        || ($seqHint !== $lastHintSeq && $at >= $lastHintAt - 1e-9);
+                    if ($seqHint >= 0 && $fresh) {
+                        $lastHintAt = max($lastHintAt, $at);
+                        $lastHintSeq = $seqHint;
+                        $idx = TranscodeChunkScheduler::findChunkBySeq($chunks, $seqHint);
+                        if ($idx < 0 && isset($hint['chunk_index'])) {
+                            $ci = (int) $hint['chunk_index'];
+                            if (isset($chunks[$ci])) {
+                                $idx = $ci;
+                            }
+                        }
+                        if ($idx >= 0 && isset($chunks[$idx])) {
+                            $chunks[$idx]['last_access'] = $now;
+                            $st = (string) ($chunks[$idx]['state'] ?? 'idle');
+                            if ($st !== 'running' && $st !== 'done') {
+                                $startChunk($idx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Poll all running chunk processes for exit.
+            foreach ($chunks as $idx => &$c) {
+                if (($c['state'] ?? '') !== 'running') {
+                    continue;
+                }
+                $proc = $c['proc'] ?? null;
+                if (!is_resource($proc)) {
+                    $c['state'] = 'failed';
+                    $c['error'] = 'process handle lost';
+                    $c['proc'] = null;
+                    $c['pipes'] = [];
+                    continue;
+                }
+                $pipes = $c['pipes'] ?? [];
+                if (isset($pipes[1]) && is_resource($pipes[1])) {
+                    @stream_get_contents($pipes[1]);
+                }
+                if (isset($pipes[2]) && is_resource($pipes[2])) {
+                    $c['stderr'] = (string) ($c['stderr'] ?? '') . (string) stream_get_contents($pipes[2]);
+                }
+                $status = @proc_get_status($proc);
+                if (!is_array($status)) {
+                    $status = ['running' => false, 'exitcode' => -1];
+                }
+                if (!($status['running'] ?? false)) {
+                    if (isset($pipes[2]) && is_resource($pipes[2])) {
+                        $c['stderr'] = (string) ($c['stderr'] ?? '') . (string) stream_get_contents($pipes[2]);
+                    }
+                    foreach ([1, 2] as $k) {
+                        if (isset($pipes[$k]) && is_resource($pipes[$k])) {
+                            @fclose($pipes[$k]);
+                        }
+                    }
+                    $exitCode = (int) ($status['exitcode'] ?? -1);
+                    $closeCode = @proc_close($proc);
+                    $code = $exitCode >= 0 ? $exitCode : $closeCode;
+                    $c['proc'] = null;
+                    $c['pipes'] = [];
+                    if ($code === 0) {
+                        $c['state'] = 'done';
+                        $c['last_access'] = $now;
+                    } else {
+                        $c['state'] = 'failed';
+                        $c['error'] = substr(trim((string) ($c['stderr'] ?? '')), -512);
+                    }
+                    @unlink((string) ($c['playlist'] ?? ''));
+                }
+            }
+            unset($c);
+
+            // 3. Upload newly produced stable segments from all active/finished chunks.
+            foreach ($chunks as $idx => &$c) {
+                $st = (string) ($c['state'] ?? 'idle');
+                if ($st === 'idle') {
+                    continue;
+                }
+                $runningChunk = $st === 'running';
+                $changed = false;
+                for ($seq = (int) $c['start_seq']; $seq < (int) $c['end_seq']; $seq++) {
+                    if (isset($uploaded[$seq])) {
+                        continue;
+                    }
+                    $f = $tmpDir . DIRECTORY_SEPARATOR . 'seg-' . $seq . '.ts';
+                    if (!is_file($f)) {
+                        continue;
+                    }
+                    $size = @filesize($f) ?: 0;
+                    if ($size <= 0) {
+                        continue;
+                    }
+                    $prev = $sizes[$seq] ?? -1;
+                    $sizes[$seq] = $size;
+                    if (!$runningChunk || $prev === $size) {
+                        $uploadSeg($seq, $f, false);
+                        $changed = true;
+                    }
+                }
+                if ($changed) {
+                    $c['last_access'] = $now;
+                    $c['last_output_at'] = $now;
+                }
+            }
+            unset($c);
+
+            // 4. Kill chunks that have neither been accessed nor produced output for idleSec.
+            if ($idleSec > 0) {
+                foreach ($chunks as $idx => &$c) {
+                    if (($c['state'] ?? '') === 'running' && ($now - (float) ($c['last_access'] ?? $now)) > $idleSec) {
+                        closeChunkProc($c, true);
+                        $c['state'] = 'killed';
+                        @unlink((string) ($c['playlist'] ?? ''));
+                    }
+                }
+                unset($c);
+            }
+
+            // 5. Terminal failure / bounded retry of failed chunks.
+            $anyFailedExhausted = false;
+            $failedError = '';
+            foreach ($chunks as $c) {
+                if (($c['state'] ?? '') === 'failed') {
+                    if ((int) ($c['attempts'] ?? 0) >= $maxAttempts) {
+                        $anyFailedExhausted = true;
+                        $failedError = (string) ($c['error'] ?? '');
+                        break;
+                    }
+                }
+            }
+            if ($anyFailedExhausted) {
+                throw new \RuntimeException('chunk ffmpeg failed: ' . ($failedError !== '' ? $failedError : 'unknown error'));
+            }
+            $running = 0;
+            foreach ($chunks as $c) {
+                if (($c['state'] ?? '') === 'running') {
+                    $running++;
+                }
+            }
+            if ($running < $maxConc) {
+                foreach ($chunks as $idx => $c) {
+                    if ($running >= $maxConc) {
+                        break;
+                    }
+                    if (($c['state'] ?? '') === 'failed' && (int) ($c['attempts'] ?? 0) < $maxAttempts) {
+                        $startChunk($idx);
+                        $running++;
+                    }
+                }
+            }
+
+            // 6. Completion check.
+            if (TranscodeChunkScheduler::allDone($chunks)) {
+                break;
+            }
+
+            // 7. Prefetch: near-end next chunk, or fill spare slots with lowest pending chunk.
+            $running = 0;
+            foreach ($chunks as $c) {
+                if (($c['state'] ?? '') === 'running') {
+                    $running++;
+                }
+            }
+            if ($prefetch && $running < $maxConc) {
+                $target = null;
+                foreach ($chunks as $idx => $c) {
+                    $next = $idx + 1;
+                    if (!isset($chunks[$next])) {
+                        continue;
+                    }
+                    $ns = (string) ($chunks[$next]['state'] ?? 'idle');
+                    if ($ns !== 'idle' && $ns !== 'killed') {
+                        continue;
+                    }
+                    $st = (string) ($c['state'] ?? 'idle');
+                    if ($st !== 'running' && $st !== 'done') {
+                        continue;
+                    }
+                    $ready = TranscodeChunkScheduler::countReadyInRange($uploaded, (int) $c['start_seq'], (int) $c['end_seq']);
+                    $total = (int) $c['end_seq'] - (int) $c['start_seq'];
+                    if ($st === 'done' || TranscodeChunkScheduler::nearEnd($ready, $total)) {
+                        $target = $next;
+                        break;
+                    }
+                }
+                if ($target === null) {
+                    $target = TranscodeChunkScheduler::lowestPendingChunk($chunks);
+                }
+                if ($target !== null) {
+                    $startChunk($target);
+                }
+            }
+
+            if (microtime(true) > $deadline) {
+                throw new \RuntimeException('chunk transcode timed out');
+            }
+            usleep(150000);
+        }
+
+        // 8. Final sweep: upload any remaining segments, then mark only the last global segment final.
+        for ($seq = 0; $seq < $totalSegs; $seq++) {
+            $f = $tmpDir . DIRECTORY_SEPARATOR . 'seg-' . $seq . '.ts';
+            if (isset($uploaded[$seq])) {
+                continue;
+            }
+            if (!is_file($f) || (@filesize($f) ?: 0) <= 0) {
+                throw new \RuntimeException('chunk transcoding did not produce segment ' . $seq);
+            }
+            $uploadSeg($seq, $f, false);
+        }
+        $lastSeq = $totalSegs - 1;
+        $lastFile = $tmpDir . DIRECTORY_SEPARATOR . 'seg-' . $lastSeq . '.ts';
+        if ($lastSeq < 0 || !is_file($lastFile) || (@filesize($lastFile) ?: 0) <= 0) {
+            throw new \RuntimeException('chunk transcoding did not produce final segment');
+        }
+        $uploadSeg($lastSeq, $lastFile, true, true);
+        return ['segments' => $totalSegs, 'bytes_out' => $bytesOut];
+    } finally {
+        foreach ($chunks as $idx => &$c) {
+            if (is_resource($c['proc'] ?? null)) {
+                closeChunkProc($c, true);
+            }
+            @unlink((string) ($c['playlist'] ?? ''));
+        }
+        unset($c);
+    }
+}
+
+function processJob(array $job, string $base, string $secret, string $ffmpeg, string $ffprobe, string $dataDir = '', array $chunkSettings = []): void
 {
     $jobId = (string) $job['id'];
     $token = (string) $job['callback_token'];
@@ -151,10 +642,69 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
     $started = microtime(true);
     $stderr = '';
     $code = 1;
+    $uploaded = [];
+    $bytesOut = 0;
+    $uploadSeg = function (int $seq, string $path, bool $final, bool $force = false) use (&$uploaded, &$bytesOut, $base, $jobId, $profileName, $token, $segDur): void {
+        if (isset($uploaded[$seq]) && !$force) {
+            return;
+        }
+        $data = (string) file_get_contents($path);
+        $bytesOut += strlen($data);
+        $url = $base . '/api/transcode/worker/segment?job=' . rawurlencode($jobId) . '&profile=' . rawurlencode($profileName)
+            . '&seq=' . $seq . '&duration=' . $segDur . '&final=' . ($final ? '1' : '0');
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $data, CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 120, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $token, 'Content-Type: application/octet-stream']]);
+        $res = curl_exec($ch);
+        $st = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if ($st !== 204) {
+            throw new \RuntimeException('segment upload failed: HTTP ' . $st . ' ' . (string) $res);
+        }
+        $uploaded[$seq] = true;
+    };
     try {
         $duration = (is_file($source) || preg_match('#^https?://#i', $source)) ? probeDuration($ffprobe, $source) : 0.0;
         $vcodec = encoderFor((string) ($profile['video_codec'] ?? 'h264'));
         $acodec = strtolower((string) ($profile['audio_codec'] ?? 'aac'));
+        $format = strtolower((string) ($out['format'] ?? 'hls'));
+
+        // HLS with a known duration spanning multiple chunks: use chunk scheduler.
+        if ($format === 'hls' && $duration > 0) {
+            $chunkDur = (int) ($chunkSettings['chunk_duration'] ?? 60);
+            $chunks = TranscodeChunkScheduler::buildChunks($duration, $segDur, $chunkDur);
+            if (count($chunks) > 1) {
+                $stats = runHlsChunkSchedule(
+                    $base,
+                    $ffmpeg,
+                    $jobId,
+                    $token,
+                    $profile,
+                    $profileName,
+                    $source,
+                    $tmpDir,
+                    $segDur,
+                    $chunks,
+                    $chunkSettings,
+                    $dataDir,
+                    $uploadSeg,
+                    $uploaded,
+                    $bytesOut
+                );
+                $elapsed = microtime(true) - $started;
+                httpJson('POST', $base . '/api/transcode/worker/job/finish', [
+                    'job_id' => $jobId, 'status' => 'finished', 'stats' => [
+                        'elapsed' => $elapsed,
+                        'fps' => $elapsed > 0 ? (int) $stats['segments'] / $elapsed : 0,
+                        'speed' => $duration > 0 && $elapsed > 0 ? $duration / $elapsed : 0,
+                        'bytes_out' => (int) $stats['bytes_out'],
+                        'chunks' => count($chunks),
+                    ],
+                ], ['Authorization' => 'Bearer ' . $token]);
+                return;
+            }
+        }
+
         $cmd = [$ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-i', $source,
             '-c:v', $vcodec, '-preset', 'veryfast', '-b:v', (string) ($profile['video_bitrate'] ?? '4000k')];
         $scale = trim((string) ($profile['scale'] ?? ''));
@@ -172,7 +722,6 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
             $cmd[] = '-b:a';
             $cmd[] = (string) ($profile['audio_bitrate'] ?? '160k');
         }
-        $format = strtolower((string) ($out['format'] ?? 'hls'));
         if ($format === 'mp4') {
             $cmd[] = '-movflags';
             $cmd[] = '+faststart';
@@ -226,7 +775,6 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
             }
             $files = glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [];
             $uploadedCount = 0;
-            $bytesOut = 0;
             foreach ($files as $f) {
                 $name = basename($f);
                 if ($name === 'manifest.mpd' || str_ends_with($name, '.m4s')) {
@@ -274,29 +822,8 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
         stream_set_blocking($pipes[1], false);
         stream_set_blocking($pipes[2], false);
         $segs = [];
-        $uploaded = [];
         $sizes = [];
-        $bytesOut = 0;
         $deadline = microtime(true) + 6 * 3600;
-        $uploadSeg = function (int $seq, string $path, bool $final, bool $force = false) use (&$uploaded, &$bytesOut, $base, $jobId, $profileName, $token, $segDur): void {
-            if (isset($uploaded[$seq]) && !$force) {
-                return;
-            }
-            $data = (string) file_get_contents($path);
-            $bytesOut += strlen($data);
-            $url = $base . '/api/transcode/worker/segment?job=' . rawurlencode($jobId) . '&profile=' . rawurlencode($profileName)
-                . '&seq=' . $seq . '&duration=' . $segDur . '&final=' . ($final ? '1' : '0');
-            $ch = curl_init($url);
-            curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $data, CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_TIMEOUT => 120, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $token, 'Content-Type: application/octet-stream']]);
-            $res = curl_exec($ch);
-            $st = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-            curl_close($ch);
-            if ($st !== 204) {
-                throw new \RuntimeException('segment upload failed: HTTP ' . $st . ' ' . (string) $res);
-            }
-            $uploaded[$seq] = true;
-        };
         $running = true;
         while (true) {
             $stderr .= (string) stream_get_contents($pipes[2]);
@@ -364,7 +891,7 @@ function processJob(array $job, string $base, string $secret, string $ffmpeg, st
     } catch (\Throwable $e) {
         httpJson('POST', $base . '/api/transcode/worker/job/finish', [
             'job_id' => $jobId, 'status' => 'failed', 'error' => $e->getMessage(),
-            'stats' => ['elapsed' => microtime(true) - $started, 'fps' => 0, 'speed' => 0, 'bytes_out' => 0],
+            'stats' => ['elapsed' => microtime(true) - $started, 'fps' => 0, 'speed' => 0, 'bytes_out' => $bytesOut],
         ], ['Authorization' => 'Bearer ' . $token]);
         fwrite(STDERR, "[transcode-worker] job $jobId failed: " . $e->getMessage() . "\n");
     } finally {
@@ -400,7 +927,7 @@ while (true) {
     if ($jobs !== []) {
         $idleUntil = time() + 30;
         foreach ($jobs as $job) {
-            processJob((array) $job, $opts['url'], $opts['secret'], $ffmpeg, $ffprobe);
+            processJob((array) $job, $opts['url'], $opts['secret'], $ffmpeg, $ffprobe, $dataDir, $chunkSettings);
             if ($opts['once']) {
                 break 2;
             }

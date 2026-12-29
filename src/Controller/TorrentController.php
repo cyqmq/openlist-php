@@ -114,7 +114,44 @@ final class TorrentController
         if ($tor['cas'] === null || count($tor['files']) !== 1) {
             return $this->error('this seed cannot be used for rapid upload: only a single file whose size matches its hashes is supported');
         }
-        return $this->error('rapid upload is not supported by any installed storage driver');
+        $svc = $this->svc();
+        try {
+            $decoded = $svc->decodeSeedBytes($raw, 'torrent');
+            $seed = $decoded['seed'];
+        } catch (\Throwable $e) {
+            return $this->error('failed to parse torrent: ' . $e->getMessage());
+        }
+        if (count($seed['files'] ?? []) !== 1) {
+            return $this->error('this seed cannot be used for rapid upload: only a single file whose size matches its hashes is supported');
+        }
+        $f = $seed['files'][0];
+        $supported = false;
+        try {
+            [$driver] = $this->app->fs->resolve($this->joinPath($path));
+            if (method_exists($driver, 'rapidHashAlgos') && method_exists($driver, 'rapidUploadByHashes')) {
+                $hashes = is_array($f['hashes'] ?? null) ? $f['hashes'] : [];
+                foreach ($driver->rapidHashAlgos() as $algo) {
+                    if ((string) ($hashes[strtolower((string) $algo)] ?? '') !== '') {
+                        $supported = true;
+                        break;
+                    }
+                }
+            }
+        } catch (\Throwable) {
+        }
+        if (!$supported) {
+            return $this->error('rapid upload is not supported by any installed storage driver');
+        }
+        $res = $svc->quickSave([
+            'seed_data' => base64_encode($raw),
+            'format' => 'torrent',
+            'path' => $path,
+            'overwrite' => $request->bool('overwrite', true),
+        ], $this->app->user, true);
+        if (($res['status'] ?? 500) !== 200) {
+            return $this->error('rapid upload failed: ' . (string) ($res['error'] ?? 'unknown error'), (int) ($res['status'] ?? 400), $res['data'] ?? null);
+        }
+        return Response::json($res['data']);
     }
 
     /** POST /api/fs/torrent/generate */
@@ -506,18 +543,26 @@ final class TorrentController
             $files[] = ['path' => $f['path'], 'method' => $method, 'requires_download' => $method === 'download_required'];
         }
         $driverName = '';
+        $rapidAlgos = [];
+        $usesPieces = false;
         try {
             $dst = $this->joinPath((string) ($body['path'] ?? '/'));
-            [, , $storage] = $this->app->fs->resolve($dst);
+            [$driver, , $storage] = $this->app->fs->resolve($dst);
             $driverName = (string) ($storage['driver'] ?? '');
+            if (method_exists($driver, 'rapidHashAlgos')) {
+                $rapidAlgos = array_values($driver->rapidHashAlgos());
+            }
+            if (method_exists($driver, 'rapidHashNeedsPieces')) {
+                $usesPieces = (bool) $driver->rapidHashNeedsPieces();
+            }
         } catch (\Throwable) {
         }
         return Response::json([
             'driver' => $driverName, 'global_policy' => $globalPolicy, 'resolved_policy' => $policy,
             'files' => $files,
             'driver_supports' => [
-                'cas_rapid' => false, 'put_url' => false, 'offline_download' => true,
-                'rapid_hash_algos' => [], 'rapid_uses_pieces' => false,
+                'cas_rapid' => $rapidAlgos !== [], 'put_url' => false, 'offline_download' => true,
+                'rapid_hash_algos' => $rapidAlgos, 'rapid_uses_pieces' => $usesPieces,
             ],
         ]);
     }

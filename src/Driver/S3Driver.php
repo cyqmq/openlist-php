@@ -727,7 +727,7 @@ final class S3Driver extends AbstractDriver
      * @param array{scheme:string,host:string,port:?int,hostHeader:string,path:string,url:string} $target
      * @param array<string,string> $query
      */
-    private function presignUrl(array $target, array $query, int $expiresSeconds): string
+    private function presignUrl(array $target, array $query, int $expiresSeconds, string $method = 'GET'): string
     {
         $now = time();
         $amzDate = gmdate('Ymd\THis\Z', $now);
@@ -743,11 +743,68 @@ final class S3Driver extends AbstractDriver
         }
         $canonicalQuery = self::canonicalQuery($query);
         $canonicalHeaders = 'host:' . $target['hostHeader'] . "\n";
-        $canonicalRequest = "GET\n" . $target['path'] . "\n" . $canonicalQuery . "\n"
+        $canonicalRequest = strtoupper($method) . "\n" . $target['path'] . "\n" . $canonicalQuery . "\n"
             . $canonicalHeaders . "\n" . 'host' . "\n" . 'UNSIGNED-PAYLOAD';
         $stringToSign = "AWS4-HMAC-SHA256\n" . $amzDate . "\n" . $scope . "\n" . hash('sha256', $canonicalRequest);
         $signature = hash_hmac('sha256', $stringToSign, $this->signingKey($date));
         return $target['url'] . '?' . $canonicalQuery . '&X-Amz-Signature=' . $signature;
+    }
+
+    // ------------------------------------------------------------------
+    // Direct upload (port of GetDirectUploadTools/GetDirectUploadInfo)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function directUploadTools(): array
+    {
+        if (!$this->enableDirectUpload) {
+            return [];
+        }
+        return ['HttpDirect'];
+    }
+
+    /**
+     * @return array{upload_url:string,chunk_size:int,headers:array<string,string>,method:string}
+     */
+    public function directUploadInfo(string $dstDir, string $fileName, int $fileSize, string $tool = '', string $contentType = ''): mixed
+    {
+        if (!$this->enableDirectUpload) {
+            throw new \RuntimeException('not implement');
+        }
+        $remote = $this->remotePath(Path::join($dstDir, $fileName));
+        $key = $this->getKey($remote, false);
+        $contentType = trim($contentType);
+        if ($contentType === '') {
+            $contentType = 'application/octet-stream';
+        }
+        $target = $this->buildTarget($key);
+        if ($this->directUploadHost !== '') {
+            $ch = $this->directUploadHost;
+            if (preg_match('#^https?://#i', $ch)) {
+                $p = parse_url($ch);
+                if (is_array($p) && !empty($p['host'])) {
+                    $target['scheme'] = strtolower((string) ($p['scheme'] ?? 'https'));
+                    $target['host'] = (string) $p['host'];
+                    $target['port'] = isset($p['port']) ? (int) $p['port'] : null;
+                }
+            } else {
+                $p = parse_url('http://' . $ch);
+                if (is_array($p) && !empty($p['host'])) {
+                    $target['host'] = (string) $p['host'];
+                    $target['port'] = isset($p['port']) ? (int) $p['port'] : null;
+                }
+            }
+            $port = self::stripDefaultPort($target['scheme'], $target['port']);
+            $target['hostHeader'] = $target['host'] . ($port !== null ? ':' . $port : '');
+            $target['url'] = $target['scheme'] . '://' . $target['hostHeader'] . $target['path'];
+        }
+        $url = $this->presignUrl($target, [], $this->signUrlExpire * 3600, 'PUT');
+        return [
+            'upload_url' => $url,
+            'chunk_size' => 0,
+            'headers' => ['Content-Type' => $contentType],
+            'method' => 'PUT',
+        ];
     }
 
     // ------------------------------------------------------------------

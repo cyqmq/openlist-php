@@ -618,6 +618,64 @@ final class QuarkOpenDriver extends AbstractDriver
         }
     }
 
+    public function rapidHashAlgos(): array
+    {
+        return ['md5', 'sha1'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /** Port of drivers/quark_open/seed_rapid.go (upPre with hash+proof). */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        $md5 = strtolower(trim((string) ($req['whole']['md5'] ?? '')));
+        $sha1 = strtolower(trim((string) ($req['whole']['sha1'] ?? '')));
+        if (strlen($md5) < 32 || strlen($sha1) < 40) {
+            throw new \RuntimeException('unavailable hash: md5 and sha1 required');
+        }
+        $sourceFile = isset($req['source_file']) && is_string($req['source_file']) ? $req['source_file'] : '';
+        if ($sourceFile === '' || !is_file($sourceFile)) {
+            throw new \RuntimeException('unavailable hash: content is required for Quark proof code');
+        }
+        if ($name === '') {
+            throw new \RuntimeException('invalid name');
+        }
+        $parentId = $this->resolveId(Path::fixAndClean($dstDir));
+        $mime = self::detectMime($sourceFile);
+        $nowMs = (int) floor(microtime(true) * 1000);
+        $path = '/open/v1/file/upload_pre';
+        [$tm, $xPanToken, $reqId] = $this->generateReqSign('POST', $path, $this->signKey);
+        $proof = $this->generateProof($sourceFile, $size, $xPanToken);
+        $pre = $this->request($path, 'POST', [
+            'file_name' => $name,
+            'size' => $size,
+            'format_type' => $mime,
+            'md5' => $md5,
+            'sha1' => $sha1,
+            'l_created_at' => $nowMs,
+            'l_updated_at' => $nowMs,
+            'pdir_fid' => $parentId,
+            'same_path_reuse' => true,
+            'proof_version' => $proof['version'],
+            'proof_seed1' => $proof['seed1'],
+            'proof_seed2' => $proof['seed2'],
+            'proof_code1' => $proof['code1'],
+            'proof_code2' => $proof['code2'],
+        ], [$tm, $xPanToken, $reqId]);
+        if (!(bool) ($pre['data']['finish'] ?? false)) {
+            throw new \RuntimeException('hash mismatch: rapid upload was not confirmed');
+        }
+        $obj = Obj::file($name, $size, time());
+        $obj->id = (string) ($pre['data']['fid'] ?? '');
+        $obj->provider = 'QuarkOpen';
+        return $obj;
+    }
+
     public function details(): ?array
     {
         return null;

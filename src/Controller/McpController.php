@@ -34,6 +34,8 @@ final class McpController
     private const SERVER_VERSION = 'v4.2.10';
 
     private App $app;
+    /** @var bool whether the current POST response should be framed as a single SSE event */
+    private bool $sse = false;
 
     public function __construct(App $app)
     {
@@ -86,28 +88,28 @@ final class McpController
         return $r;
     }
 
-    private function jsonRpcResult(int $status, mixed $id, mixed $result, array $headers = []): Response
+    private function encodeRpcPayload(array $payload, int $status, array $headers = []): Response
     {
-        $payload = ['jsonrpc' => '2.0', 'id' => $id, 'result' => $result];
-        $r = Response::raw(
-            (string) json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-            'application/json; charset=utf-8',
-            $status
-        );
+        $json = (string) json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($this->sse) {
+            $r = Response::raw("event: message\ndata: " . $json . "\n\n", 'text/event-stream; charset=utf-8', $status);
+        } else {
+            $r = Response::raw($json, 'application/json; charset=utf-8', $status);
+        }
         foreach ($headers as $k => $v) {
             $r->headers[$k] = $v;
         }
         return $r;
     }
 
+    private function jsonRpcResult(int $status, mixed $id, mixed $result, array $headers = []): Response
+    {
+        return $this->encodeRpcPayload(['jsonrpc' => '2.0', 'id' => $id, 'result' => $result], $status, $headers);
+    }
+
     private function jsonRpcError(int $status, mixed $id, int $code, string $message): Response
     {
-        $payload = ['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => $code, 'message' => $message]];
-        return Response::raw(
-            (string) json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-            'application/json; charset=utf-8',
-            $status
-        );
+        return $this->encodeRpcPayload(['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => $code, 'message' => $message]], $status);
     }
 
     private function requestScheme(Request $request): string
@@ -161,13 +163,14 @@ final class McpController
         return false;
     }
 
-    private static function acceptsStreamableHttp(string $accept): bool
+    /** @return array{json:bool,sse:bool} */
+    private static function acceptKinds(string $accept): array
     {
-        if (trim($accept) === '') {
-            return false;
-        }
         $hasJson = false;
         $hasSse = false;
+        if (trim($accept) === '') {
+            return ['json' => false, 'sse' => false];
+        }
         foreach (explode(',', $accept) as $part) {
             $part = trim($part);
             if ($part === '') {
@@ -197,7 +200,19 @@ final class McpController
                 $hasSse = true;
             }
         }
-        return $hasJson || $hasSse;
+        return ['json' => $hasJson, 'sse' => $hasSse];
+    }
+
+    private static function acceptsStreamableHttp(string $accept): bool
+    {
+        $k = self::acceptKinds($accept);
+        return $k['json'] || $k['sse'];
+    }
+
+    private static function wantsSse(string $accept): bool
+    {
+        $k = self::acceptKinds($accept);
+        return $k['sse'] && !$k['json'];
     }
 
     private static function negotiateProtocolVersion(string $requested): string
@@ -259,9 +274,11 @@ final class McpController
         if (!$this->validateOrigin($request)) {
             return $this->emptyResponse(403);
         }
-        if (!self::acceptsStreamableHttp($request->header('accept'))) {
+        $acceptHeader = $request->header('accept');
+        if (!self::acceptsStreamableHttp($acceptHeader)) {
             return $this->jsonRpcError(406, null, -32000, 'Not Acceptable: client must accept both application/json and text/event-stream');
         }
+        $this->sse = self::wantsSse($acceptHeader);
         $raw = $request->rawBody();
         if (strlen($raw) > (1 << 20)) {
             $raw = substr($raw, 0, 1 << 20);
@@ -322,6 +339,31 @@ final class McpController
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
                 }
                 return $this->handleToolsCall($request, $user, $reqId, $params);
+            case 'resources/list':
+                if (!$this->sessions()->sessionInitialized($sid)) {
+                    return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
+                }
+                return $this->jsonRpcResult(200, $reqId, ['resources' => []]);
+            case 'resources/templates/list':
+                if (!$this->sessions()->sessionInitialized($sid)) {
+                    return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
+                }
+                return $this->jsonRpcResult(200, $reqId, ['resourceTemplates' => []]);
+            case 'resources/read':
+                if (!$this->sessions()->sessionInitialized($sid)) {
+                    return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
+                }
+                return $this->jsonRpcError(200, $reqId, -32002, 'resource not found');
+            case 'prompts/list':
+                if (!$this->sessions()->sessionInitialized($sid)) {
+                    return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
+                }
+                return $this->jsonRpcResult(200, $reqId, ['prompts' => []]);
+            case 'prompts/get':
+                if (!$this->sessions()->sessionInitialized($sid)) {
+                    return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
+                }
+                return $this->jsonRpcError(200, $reqId, -32602, 'unknown prompt');
             default:
                 return $this->jsonRpcError(200, $reqId, -32601, 'method "' . $method . '" not implemented yet');
         }
@@ -347,6 +389,8 @@ final class McpController
             'protocolVersion' => $protocolVersion,
             'capabilities' => [
                 'tools' => ['listChanged' => false],
+                'resources' => ['subscribe' => false, 'listChanged' => false],
+                'prompts' => ['listChanged' => false],
             ],
             'serverInfo' => [
                 'name' => 'OpenList MCP',

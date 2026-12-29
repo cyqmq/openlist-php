@@ -994,4 +994,34 @@ JSON;
             'free_space' => 0,
         ];
     }
+
+    // ------------------------------------------------------------------
+    // Direct upload (port of GetDirectUploadTools/GetDirectUploadInfo)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function directUploadTools(): array
+    {
+        if (!$this->enableDirectUpload) {
+            return [];
+        }
+        return ['HttpDirect'];
+    }
+
+    public function directUploadInfo(string $dstDir, string $fileName, int $fileSize, string $tool = '', string $contentType = ''): mixed
+    {
+        if (!$this->enableDirectUpload) {
+            throw new \RuntimeException('not implement');
+        }
+        if ($tool !== 'HttpDirect') {
+            throw new \RuntimeException('not implement');
+        }
+        $remote = $this->remotePath(Path::join($dstDir, $fileName));
+        $info = $this->createUploadInfo($remote, $fileSize);
+        return [
+            'upload_url' => (string) $info['uploadUrl'],
+            'chunk_size' => (int) $info['chunkSize'],
+            'method' => (string) $info['method'],
+        ];
+    }
 }

@@ -151,6 +151,33 @@ abstract class AbstractDriver implements DriverInterface
         return DriverMeta::info($name);
     }
 
+    /**
+     * Seed rapid-upload capability (port of driver.SeedRapidUploader).
+     *
+     * @return array<int,string> lowercase hash algorithm names accepted (e.g. md5, sha1)
+     */
+    public function rapidHashAlgos(): array
+    {
+        return [];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /**
+     * Attempt a hash-driven rapid upload (秒传).
+     *
+     * @param array<string,mixed> $req name, size, whole[algo=>hex], slice_size,
+     *        slice_md5s, slice_md5, slice_sha1s, source_file (?string temp path)
+     * @return Obj|null uploaded object; null/throw when unsupported or not confirmed
+     */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        return null;
+    }
+
     /** Build the driver metadata common to all drivers. */
     protected static function makeInfo(string $name, array $config, array $additional): array
     {

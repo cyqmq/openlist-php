@@ -19,8 +19,26 @@ final class OfflineDownloadService
 {
     public const TOOL = 'Simple HTTP';
 
+    /** Native cloud offline-download tool names (must match the drivers' offlineTools()). */
+    public const CLOUD_TOOLS = [
+        '115 Cloud',
+        '115 Open',
+        '123Pan',
+        '123 Open',
+        'GuangYaPan',
+        'PikPak',
+        'Thunder',
+        'ThunderX',
+        'ThunderBrowser',
+    ];
+
     public function __construct(?App $app = null)
     {
+    }
+
+    public static function isCloudTool(string $tool): bool
+    {
+        return in_array($tool, self::CLOUD_TOOLS, true);
     }
 
     /** @return array<int,string> */
@@ -36,6 +54,45 @@ final class OfflineDownloadService
             }
             if (trim($app->settings->get('transmission_uri', '')) !== '') {
                 $out[] = 'Transmission';
+            }
+        }
+        $cloud = [];
+        if ($app !== null) {
+            $addFromDriver = static function (mixed $driver) use (&$cloud): void {
+                if (!is_object($driver) || !method_exists($driver, 'offlineTools')) {
+                    return;
+                }
+                try {
+                    foreach ((array) $driver->offlineTools() as $name) {
+                        $name = trim((string) $name);
+                        if ($name !== '') {
+                            $cloud[$name] = true;
+                        }
+                    }
+                } catch (\Throwable) {
+                }
+            };
+            $targetResolved = false;
+            if ($path !== null && trim($path) !== '') {
+                try {
+                    [$driver] = $app->fs->resolve($path);
+                    $addFromDriver($driver);
+                    $targetResolved = true;
+                } catch (\Throwable) {
+                }
+            }
+            if (!$targetResolved) {
+                try {
+                    foreach ($app->fs->instances() as $inst) {
+                        $addFromDriver($inst['driver'] ?? null);
+                    }
+                } catch (\Throwable) {
+                }
+            }
+        }
+        foreach (array_keys($cloud) as $name) {
+            if (!in_array($name, $out, true)) {
+                $out[] = $name;
             }
         }
         return $out;
@@ -56,6 +113,33 @@ final class OfflineDownloadService
         }
         if ($lower === 'transmission') {
             return 'Transmission';
+        }
+        $cloudAliases = [
+            '115 cloud' => '115 Cloud',
+            '115cloud' => '115 Cloud',
+            '115_cloud' => '115 Cloud',
+            '115 open' => '115 Open',
+            '115open' => '115 Open',
+            '115_open' => '115 Open',
+            '123pan' => '123Pan',
+            '123 pan' => '123Pan',
+            '123 open' => '123 Open',
+            '123open' => '123 Open',
+            '123_open' => '123 Open',
+            'guangyapan' => 'GuangYaPan',
+            'guang ya pan' => 'GuangYaPan',
+            'guang_ya_pan' => 'GuangYaPan',
+            'pikpak' => 'PikPak',
+            'thunder' => 'Thunder',
+            'thunderx' => 'ThunderX',
+            'thunder x' => 'ThunderX',
+            'thunder_x' => 'ThunderX',
+            'thunderbrowser' => 'ThunderBrowser',
+            'thunder browser' => 'ThunderBrowser',
+            'thunder_browser' => 'ThunderBrowser',
+        ];
+        if (isset($cloudAliases[$lower])) {
+            return $cloudAliases[$lower];
         }
         throw new \RuntimeException('tool not found: ' . $tool);
     }
@@ -87,6 +171,10 @@ final class OfflineDownloadService
         }
         $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
         $tool = self::normalizeTool((string) ($payload['tool'] ?? self::TOOL));
+        if (self::isCloudTool($tool)) {
+            $this->downloadWithCloud($app, $tool, $url, $dstDir, $payload, $progress);
+            return;
+        }
         if ($tool !== self::TOOL) {
             $this->downloadWithExternal($app, $tool, $url, $dstDir, $payload, $progress);
             return;
@@ -182,6 +270,128 @@ final class OfflineDownloadService
             if (is_file($tmp)) {
                 @unlink($tmp);
             }
+        }
+    }
+
+    /** @param array<string,mixed> $payload @param callable(float,int):void|null $progress */
+    private function downloadWithCloud(App $app, string $tool, string $url, string $dstDir, array $payload, ?callable $progress): void
+    {
+        [$driver, $actualDir, $storage] = $app->fs->resolve($dstDir);
+        $tools = method_exists($driver, 'offlineTools') ? (array) $driver->offlineTools() : [];
+        if (!method_exists($driver, 'offlineDownload') || !in_array($tool, $tools, true)) {
+            throw new \RuntimeException('unsupported storage driver for offline download, only ' . $tool . ' is supported');
+        }
+        try {
+            $node = $app->fs->rawGet($dstDir);
+            if (!$node->isDir) {
+                throw new \RuntimeException('destination is not a directory: ' . $dstDir);
+            }
+        } catch (\RuntimeException $e) {
+            $msg = strtolower($e->getMessage());
+            if (str_contains($msg, 'not found') || str_contains($msg, 'not exist')) {
+                throw new \RuntimeException('destination directory does not exist: ' . $dstDir);
+            }
+            throw $e;
+        }
+        $options = [
+            'url' => $url,
+            'dst_dir' => $dstDir,
+            'delete_policy' => (string) ($payload['delete_policy'] ?? 'delete_on_upload_succeed'),
+        ];
+        $name = trim((string) ($payload['name'] ?? ''));
+        if ($name !== '') {
+            $options['file_name'] = $name;
+        }
+        $callback = trim((string) ($payload['callback_url'] ?? ''));
+        if ($callback === '') {
+            $callback = trim($app->settings->get('pan123_open_offline_download_callback_url', ''));
+        }
+        if ($callback !== '') {
+            $options['callback_url'] = $callback;
+        }
+        if (isset($payload['uris']) && is_array($payload['uris'])) {
+            $options['uris'] = array_values($payload['uris']);
+        }
+        if ($progress !== null) {
+            $progress(0.0, 0);
+        }
+        $result = $driver->offlineDownload($actualDir, $url, $options);
+        if (!is_array($result)) {
+            throw new \RuntimeException('failed to add offline download task: invalid driver response');
+        }
+        $taskId = trim((string) ($result['task_id'] ?? ''));
+        if ($taskId === '') {
+            throw new \RuntimeException('failed to add offline download task: empty task id');
+        }
+        if (!method_exists($driver, 'offlineDownloadStatus')) {
+            if ($progress !== null) {
+                $progress(100.0, 0);
+            }
+            return;
+        }
+        if ($progress !== null && is_numeric($result['percent'] ?? null)) {
+            $progress(max(0.0, min(100.0, (float) $result['percent'])), 0);
+        }
+        $timeout = 1800;
+        if (isset($payload['timeout']) && is_numeric($payload['timeout'])) {
+            $timeout = (int) $payload['timeout'];
+        } else {
+            $configured = $app->settings->getInt('offline_download_timeout', 1800);
+            if ($configured > 0) {
+                $timeout = $configured;
+            }
+        }
+        if ($timeout <= 0) {
+            $timeout = 1800;
+        }
+        $intervalMs = 3000;
+        if (isset($payload['poll_interval_ms']) && is_numeric($payload['poll_interval_ms'])) {
+            $intervalMs = max(10, (int) $payload['poll_interval_ms']);
+        }
+        $startedAt = microtime(true);
+        $errors = 0;
+        $lastPct = -1.0;
+        while (true) {
+            try {
+                $status = $driver->offlineDownloadStatus($taskId);
+                $errors = 0;
+            } catch (\Throwable $e) {
+                $errors++;
+                if ($errors > 5) {
+                    throw new \RuntimeException('failed to get offline download status after retries: ' . $e->getMessage(), 0, $e);
+                }
+                usleep($intervalMs * 1000);
+                continue;
+            }
+            if (!is_array($status)) {
+                $status = [];
+            }
+            $pct = max(0.0, min(100.0, (float) ($status['percent'] ?? 0)));
+            if ($progress !== null && ($pct !== $lastPct || !empty($status['done']) || !empty($status['failed']))) {
+                $progress($pct, 0);
+                $lastPct = $pct;
+            }
+            if (!empty($status['done'])) {
+                if ($progress !== null) {
+                    $progress(100.0, 0);
+                }
+                return;
+            }
+            $failed = !empty($status['failed']);
+            if (!$failed && isset($status['status']) && is_string($status['status'])) {
+                $upper = strtoupper($status['status']);
+                if (in_array($upper, ['PHASE_TYPE_ERROR', 'PHASE_TYPE_FAILED', 'FAILED', 'ERROR', 'CANCELED', 'CANCELLED', 'DELETED'], true)) {
+                    $failed = true;
+                }
+            }
+            if ($failed) {
+                $message = (string) ($status['message'] ?? (is_scalar($status['status'] ?? null) ? (string) $status['status'] : 'unknown error'));
+                throw new \RuntimeException('offline download failed: ' . $message);
+            }
+            if (microtime(true) - $startedAt >= $timeout) {
+                throw new \RuntimeException('offline download timeout after ' . $timeout . ' seconds');
+            }
+            usleep($intervalMs * 1000);
         }
     }
 

@@ -1055,4 +1055,226 @@ final class Cloud115Driver extends AbstractDriver
         }
         return 0;
     }
+
+    // ------------------------------------------------------------------
+    // Seed rapid upload (port of drivers/115/seed_rapid.go)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function rapidHashAlgos(): array
+    {
+        return ['sha1'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /**
+     * @param array<string,mixed> $req
+     */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $whole = is_array($req['whole'] ?? null) ? $req['whole'] : [];
+        $fullHash = strtoupper(trim((string) ($whole['sha1'] ?? '')));
+        if (strlen($fullHash) !== 40) {
+            throw new \RuntimeException('unavailable hash: sha1 is required');
+        }
+        $sourceFile = $req['source_file'] ?? null;
+        if (!is_string($sourceFile) || $sourceFile === '' || !is_file($sourceFile)) {
+            throw new \RuntimeException('unavailable hash: source file is required for 115 pre-hash');
+        }
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        if ($size < 0) {
+            $size = 0;
+        }
+        $hashSize = min($size > 0 ? $size : (int) filesize($sourceFile), 128 * 1024);
+        $fh = @fopen($sourceFile, 'rb');
+        if ($fh === false) {
+            throw new \RuntimeException('failed to open source file');
+        }
+        $preData = $hashSize > 0 ? (string) fread($fh, $hashSize) : '';
+        fclose($fh);
+        $preHash = strtoupper(sha1($preData));
+
+        $dstId = (string) ($this->resolveRaw($dstDir)['id'] ?? '');
+        if ($dstId === '') {
+            throw new \RuntimeException('invalid destination directory');
+        }
+        $fastInfo = $this->rapidUpload($size, $name, $dstId, $preHash, $fullHash, $sourceFile);
+        $status = self::toInt($fastInfo['status'] ?? 0);
+        if ($status !== 2) {
+            throw new \RuntimeException('rapid upload failed: file hash mismatch');
+        }
+        $pickCode = (string) ($fastInfo['pickcode'] ?? '');
+        if ($pickCode === '') {
+            throw new \RuntimeException('rapid upload failed: missing pickcode');
+        }
+        $this->clearCache();
+        return $this->getNewFileByPickCode($pickCode, Path::join($dstDir, $name));
+    }
+
+    /** @return array<string,mixed> */
+    private function getFileInfoByPickCode(string $pickCode): array
+    {
+        $url = self::API_FILE_INFO . '?' . http_build_query(['pick_code' => $pickCode]);
+        $res = $this->apiRequest('GET', $url, null, ['Accept' => 'application/json;charset=UTF-8']);
+        $json = is_array($res['json']) ? $res['json'] : [];
+        self::checkBasic($json, $res['body']);
+        $rows = is_array($json['data'] ?? null) ? $json['data'] : [];
+        if ($rows === [] || !is_array($rows[0] ?? null)) {
+            throw new \RuntimeException('failed to get file info by pickcode');
+        }
+        return self::mapFileInfo($rows[0]);
+    }
+
+    private function getNewFileByPickCode(string $pickCode, string $path): Obj
+    {
+        $meta = $this->getFileInfoByPickCode($pickCode);
+        return $this->metaToObj($meta, $path);
+    }
+
+    // ------------------------------------------------------------------
+    // Offline download (115 Cloud)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function offlineTools(): array
+    {
+        return ['115 Cloud'];
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     * @return array{task_id:string,status:string,raw:mixed}
+     */
+    public function offlineDownload(string $dstDir, string $uri, array $options = []): array
+    {
+        $uris = [];
+        if (isset($options['uris']) && is_array($options['uris'])) {
+            foreach ($options['uris'] as $u) {
+                $u = trim((string) $u);
+                if ($u !== '') {
+                    $uris[] = $u;
+                }
+            }
+        }
+        if ($uris === []) {
+            $uri = trim($uri);
+            if ($uri === '') {
+                throw new \RuntimeException('uris is empty');
+            }
+            $uris[] = $uri;
+        }
+        $dstId = (string) ($this->resolveRaw($dstDir)['id'] ?? '');
+        if ($dstId === '') {
+            throw new \RuntimeException('invalid destination directory');
+        }
+        if ($this->userId <= 0) {
+            $this->ensureUploadInfo();
+        }
+        $params = [
+            'ac' => 'add_task_urls',
+            'wp_path_id' => $dstId,
+            'app_ver' => $this->appVer,
+            'uid' => (string) $this->userId,
+        ];
+        foreach ($uris as $i => $u) {
+            $params['url[' . $i . ']'] = $u;
+        }
+        ksort($params, SORT_STRING);
+        $jsonParams = (string) json_encode($params, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $keyHex = Cookie115Crypto::generateKey();
+        $data = Cookie115Crypto::m115Encode($jsonParams, $keyHex);
+        $url = 'https://lixian.115.com/lixianssp/?ac=add_task_urls&t=' . time();
+        $headers = [
+            'Content-Type' => 'application/x-www-form-urlencoded',
+            'Accept' => 'application/json',
+        ];
+        $res = $this->rawHttp('POST', $url, array_merge($this->baseHeaders(), $headers), http_build_query(['data' => $data]));
+        $json = is_array($res['json']) ? $res['json'] : [];
+        self::checkBasic($json, $res['body']);
+        $encoded = (string) ($json['data'] ?? '');
+        if ($encoded === '') {
+            throw new \RuntimeException('failed to add offline download task: empty response data');
+        }
+        $decodedRaw = Cookie115Crypto::m115Decode($encoded, $keyHex);
+        $decoded = json_decode($decodedRaw, true);
+        if (!is_array($decoded)) {
+            throw new \RuntimeException('failed to add offline download task: invalid response');
+        }
+        $results = is_array($decoded['result'] ?? null) ? $decoded['result'] : [];
+        $hash = '';
+        foreach ($results as $item) {
+            if (is_array($item) && trim((string) ($item['info_hash'] ?? '')) !== '') {
+                $hash = trim((string) $item['info_hash']);
+                break;
+            }
+        }
+        if ($hash === '') {
+            throw new \RuntimeException('failed to add offline download task: no info_hash returned');
+        }
+        return ['task_id' => $hash, 'status' => 'queued', 'raw' => $decoded];
+    }
+
+    /**
+     * @return array{percent:float,status:int|string,done:bool,failed:bool,message:string,raw:mixed}
+     */
+    public function offlineDownloadStatus(string $taskId): array
+    {
+        $url = 'https://lixian.115.com/lixian/?ct=lixian&ac=task_lists&page=0';
+        $res = $this->rawHttp('POST', $url, array_merge($this->baseHeaders(), ['Accept' => 'application/json']));
+        $json = is_array($res['json']) ? $res['json'] : [];
+        self::checkBasic($json, $res['body']);
+        $tasks = is_array($json['tasks'] ?? null) ? $json['tasks'] : [];
+        foreach ($tasks as $t) {
+            if (!is_array($t)) {
+                continue;
+            }
+            if ((string) ($t['info_hash'] ?? '') !== $taskId) {
+                continue;
+            }
+            $status = self::toInt($t['status'] ?? 0);
+            $percent = (float) ($t['percentDone'] ?? 0);
+            $done = $status === 2;
+            $failed = $status === -1;
+            $message = match ($status) {
+                0 => 'Ready to start offline download',
+                1 => 'Offline task downloading',
+                2 => 'Offline download completed',
+                -1 => 'Offline download failed',
+                default => 'Unknown status: ' . $status,
+            };
+            return [
+                'percent' => $percent,
+                'status' => $status,
+                'done' => $done,
+                'failed' => $failed,
+                'message' => $message,
+                'raw' => $t,
+            ];
+        }
+        return [
+            'percent' => 0.0,
+            'status' => 'deleted',
+            'done' => false,
+            'failed' => true,
+            'message' => 'the task has been deleted',
+            'raw' => null,
+        ];
+    }
+
+    public function offlineDownloadRemove(string $taskId): void
+    {
+        $url = 'https://lixian.115.com/lixian/?ct=lixian&ac=task_del';
+        $body = http_build_query(['hash' => $taskId, 'flag' => '0']);
+        $res = $this->rawHttp('POST', $url, array_merge($this->baseHeaders(), [
+            'Content-Type' => 'application/x-www-form-urlencoded',
+            'Accept' => 'application/json',
+        ]), $body);
+        $json = is_array($res['json']) ? $res['json'] : [];
+        self::checkBasic($json, $res['body']);
+    }
 }

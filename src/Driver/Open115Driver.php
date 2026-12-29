@@ -536,4 +536,184 @@ final class Open115Driver extends AbstractDriver
         }
         return ['total_space' => $total, 'used_space' => $used, 'free_space' => max(0, $total - $used)];
     }
+
+    // ------------------------------------------------------------------
+    // Seed rapid upload (port of drivers/115_open/seed_rapid.go)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function rapidHashAlgos(): array
+    {
+        return ['sha1'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /**
+     * @param array<string,mixed> $req
+     */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $whole = is_array($req['whole'] ?? null) ? $req['whole'] : [];
+        $sha1Hash = strtoupper(trim((string) ($whole['sha1'] ?? '')));
+        if (strlen($sha1Hash) !== 40) {
+            throw new \RuntimeException('unavailable hash: sha1 is required');
+        }
+        $sourceFile = $req['source_file'] ?? null;
+        if (!is_string($sourceFile) || $sourceFile === '' || !is_file($sourceFile)) {
+            throw new \RuntimeException('unavailable hash: source file is required for 115 pre-hash');
+        }
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        if ($size < 0) {
+            $size = 0;
+        }
+        $hashSize = min($size > 0 ? $size : (int) filesize($sourceFile), 128 * 1024);
+        $fh = @fopen($sourceFile, 'rb');
+        if ($fh === false) {
+            throw new \RuntimeException('failed to open source file');
+        }
+        $preData = $hashSize > 0 ? (string) fread($fh, $hashSize) : '';
+        fclose($fh);
+        $preSha1 = strtoupper(sha1($preData));
+        $dstId = $this->resolveId($dstDir);
+        $init = $this->authRequest('POST', '/open/upload/init', [
+            'file_name' => $name,
+            'file_size' => $size,
+            'target' => 'U_1_' . $dstId,
+            'fileid' => $sha1Hash,
+            'preid' => $preSha1,
+            'pick_code' => '',
+            'topupload' => '',
+            'sign_key' => '',
+            'sign_val' => '',
+        ]);
+        $data = is_array($init['data'] ?? null) ? $init['data'] : [];
+        $status = (int) ($data['status'] ?? 0);
+        if ($status !== 2) {
+            throw new \RuntimeException('rapid upload failed: file hash mismatch');
+        }
+        $this->infoCache = [];
+        $obj = Obj::file($name, $size, time(), time());
+        $obj->id = (string) ($data['file_id'] ?? ($data['pick_code'] ?? ''));
+        $path = Path::join($dstDir, $name);
+        $obj->path = $path;
+        $obj->provider = '115 Open';
+        $obj->hashInfo['sha1'] = strtolower($sha1Hash);
+        return $obj;
+    }
+
+    // ------------------------------------------------------------------
+    // Offline download (115 Open)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function offlineTools(): array
+    {
+        return ['115 Open'];
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     * @return array{task_id:string,status:string,raw:mixed}
+     */
+    public function offlineDownload(string $dstDir, string $uri, array $options = []): array
+    {
+        $uris = [];
+        if (isset($options['uris']) && is_array($options['uris'])) {
+            foreach ($options['uris'] as $u) {
+                $u = trim((string) $u);
+                if ($u !== '') {
+                    $uris[] = $u;
+                }
+            }
+        }
+        if ($uris === []) {
+            $uri = trim($uri);
+            if ($uri === '') {
+                throw new \RuntimeException('uris is empty');
+            }
+            $uris[] = $uri;
+        }
+        $dstId = $this->resolveId($dstDir);
+        $resp = $this->authRequest('POST', '/open/offline/add_task_urls', [
+            'urls' => implode("\n", $uris),
+            'wp_path_id' => $dstId,
+        ]);
+        $rows = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $hash = '';
+        $failedMsg = '';
+        foreach ($rows as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            if (!empty($item['state']) && trim((string) ($item['info_hash'] ?? '')) !== '') {
+                $hash = trim((string) $item['info_hash']);
+                break;
+            }
+            if ($failedMsg === '') {
+                $failedMsg = trim((string) ($item['message'] ?? ''));
+            }
+        }
+        if ($hash === '') {
+            throw new \RuntimeException('failed to add offline download task' . ($failedMsg !== '' ? ': ' . $failedMsg : ''));
+        }
+        return ['task_id' => $hash, 'status' => 'queued', 'raw' => $rows];
+    }
+
+    /**
+     * @return array{percent:float,status:int|string,done:bool,failed:bool,message:string,raw:mixed}
+     */
+    public function offlineDownloadStatus(string $taskId): array
+    {
+        $resp = $this->authRequest('GET', '/open/offline/get_task_list', [], ['page' => 1]);
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $tasks = is_array($data['tasks'] ?? null) ? $data['tasks'] : [];
+        foreach ($tasks as $t) {
+            if (!is_array($t)) {
+                continue;
+            }
+            if ((string) ($t['info_hash'] ?? '') !== $taskId) {
+                continue;
+            }
+            $status = (int) ($t['status'] ?? 0);
+            $percent = (float) ($t['percentDone'] ?? 0);
+            $done = $status === 2;
+            $failed = $status === -1;
+            $message = match ($status) {
+                0 => 'Ready to start offline download',
+                1 => 'Offline task downloading',
+                2 => 'Offline download completed',
+                -1 => 'Offline download failed',
+                default => 'Unknown status: ' . $status,
+            };
+            return [
+                'percent' => $percent,
+                'status' => $status,
+                'done' => $done,
+                'failed' => $failed,
+                'message' => $message,
+                'raw' => $t,
+            ];
+        }
+        return [
+            'percent' => 0.0,
+            'status' => 'deleted',
+            'done' => false,
+            'failed' => true,
+            'message' => 'the task has been deleted',
+            'raw' => null,
+        ];
+    }
+
+    public function offlineDownloadRemove(string $taskId): void
+    {
+        $this->authRequest('POST', '/open/offline/del_task', [
+            'info_hash' => $taskId,
+            'del_source_file' => '0',
+        ]);
+    }
 }

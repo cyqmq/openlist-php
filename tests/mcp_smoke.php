@@ -271,6 +271,25 @@ $r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 902, 'method' =>
 mck($r['status'] === 400 && ($r['json']['error']['code'] ?? 0) === -32002, 're-initialized session requires notifications/initialized again', $r['body']);
 mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'method' => 'notifications/initialized'], $sessH);
 
+echo "== SSE / resources / prompts ==\n";
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 904, 'method' => 'ping'], array_merge($authH, ['mcp-session-id' => $sid, 'mcp-protocol-version' => '2025-06-18', 'Accept' => 'text/event-stream']));
+$sseData = null;
+if (preg_match('/^data: (.+)$/m', $r['body'], $mm)) {
+    $sseData = json_decode($mm[1], true);
+}
+mck($r['status'] === 200 && str_contains((string) ($r['headers']['content-type'] ?? ''), 'text/event-stream') && str_starts_with($r['body'], "event: message\ndata: ") && ($sseData['id'] ?? null) === 904 && isset($sseData['result']), 'Accept text/event-stream only returns a single SSE message event', ['headers' => $r['headers'], 'body' => $r['body']]);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 905, 'method' => 'resources/list'], $sessH);
+mck($r['status'] === 200 && ($r['json']['result']['resources'] ?? null) === [], 'resources/list returns empty resources list', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 906, 'method' => 'resources/templates/list'], $sessH);
+mck($r['status'] === 200 && ($r['json']['result']['resourceTemplates'] ?? null) === [], 'resources/templates/list returns empty templates list', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 907, 'method' => 'prompts/list'], $sessH);
+mck($r['status'] === 200 && ($r['json']['result']['prompts'] ?? null) === [], 'prompts/list returns empty prompts list', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 908, 'method' => 'resources/read', 'params' => ['uri' => 'openlist://x']], $sessH);
+mck($r['status'] === 200 && ($r['json']['error']['code'] ?? 0) === -32002 && ($r['json']['error']['message'] ?? '') === 'resource not found', 'resources/read returns -32002 resource not found', $r['body']);
+$r = mhttp('POST', $base . '/mcp', $initBody, $authH);
+$caps = $r['json']['result']['capabilities'] ?? [];
+mck(isset($caps['resources']['listChanged'], $caps['prompts']['listChanged'], $caps['tools']['listChanged']) && $caps['tools']['listChanged'] === false, 'initialize advertises tools/resources/prompts capabilities', $caps);
+
 $r = mhttp('DELETE', $base . '/mcp', null, $sessH);
 mck($r['status'] === 204 && $r['body'] === '', 'DELETE /mcp deletes session with 204', $r);
 $r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 903, 'method' => 'ping'], $sessH);

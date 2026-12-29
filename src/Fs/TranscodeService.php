@@ -898,6 +898,100 @@ final class TranscodeService
         return is_file($path) ? $path : null;
     }
 
+    /** Path of the per-(job, profile) seek hint written when a missing HLS segment is requested. */
+    public function seekHintPath(string $jobId, string $profile): ?string
+    {
+        if (!preg_match('/^[A-Za-z0-9_-]{1,64}$/', $jobId) || !preg_match('/^[A-Za-z0-9_-]{1,32}$/', $profile)) {
+            return null;
+        }
+        return $this->baseDir . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . $jobId
+            . DIRECTORY_SEPARATOR . $profile . DIRECTORY_SEPARATOR . 'request.json';
+    }
+
+    /**
+     * Atomically record that a player is waiting for a missing segment.
+     * The worker polls this file and prioritizes the chunk covering seq.
+     *
+     * @param array<string,mixed>|null $job
+     */
+    public function writeSeekHint(string $jobId, string $profile, int $seq, ?array $job = null): bool
+    {
+        $path = $this->seekHintPath($jobId, $profile);
+        if ($path === null || $seq < 0) {
+            return false;
+        }
+        $chunkIndex = -1;
+        if (is_array($job)) {
+            $duration = (float) ($job['probe']['duration'] ?? 0);
+            $segDur = max(1, (int) ($job['output']['segment_duration'] ?? 6));
+            $chunkDur = $this->app->settings->getInt('transcode_chunk_duration_sec', 60);
+            if ($duration > 0) {
+                $chunks = TranscodeChunkScheduler::buildChunks($duration, $segDur, $chunkDur);
+                $chunkIndex = TranscodeChunkScheduler::findChunkBySeq($chunks, $seq);
+            }
+        }
+        $hint = [
+            'seq' => $seq,
+            'chunk_index' => $chunkIndex,
+            'at' => round(microtime(true), 6),
+        ];
+        $dir = dirname($path);
+        if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
+            return false;
+        }
+        $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+        $json = json_encode($hint, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (@file_put_contents($tmp, $json, LOCK_EX) === false) {
+            @unlink($tmp);
+            return false;
+        }
+        if (!@rename($tmp, $path)) {
+            @unlink($path);
+            if (!@rename($tmp, $path)) {
+                @unlink($tmp);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @return array{seq:int,chunk_index:int,at:float}|null */
+    public function readSeekHint(string $jobId, string $profile): ?array
+    {
+        $path = $this->seekHintPath($jobId, $profile);
+        if ($path === null || !is_file($path)) {
+            return null;
+        }
+        $raw = @file_get_contents($path);
+        $d = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+        if (!is_array($d)) {
+            return null;
+        }
+        $seq = (int) ($d['seq'] ?? -1);
+        if ($seq < 0) {
+            return null;
+        }
+        $at = $d['at'] ?? 0;
+        return [
+            'seq' => $seq,
+            'chunk_index' => (int) ($d['chunk_index'] ?? -1),
+            'at' => is_numeric($at) ? (float) $at : (float) (strtotime((string) $at) ?: 0),
+        ];
+    }
+
+    /**
+     * Chunk metadata for an HLS job; shared with worker/tests for hint math.
+     *
+     * @return array<int,array{index:int,start_seq:int,end_seq:int,start_time:float,duration:float}>
+     */
+    public function buildChunkMetadata(array $job): array
+    {
+        $duration = (float) ($job['probe']['duration'] ?? 0);
+        $segDur = max(1, (int) ($job['output']['segment_duration'] ?? 6));
+        $chunkDur = $this->app->settings->getInt('transcode_chunk_duration_sec', 60);
+        return TranscodeChunkScheduler::buildChunks($duration, $segDur, $chunkDur);
+    }
+
     /**
      * Resolve a Local-driver virtual path to a real file path for ffmpeg.
      */

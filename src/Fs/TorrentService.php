@@ -1469,6 +1469,44 @@ final class TorrentService
         return $result;
     }
 
+    /** @param array<string,mixed> $seed @param array<string,mixed> $f @return array<string,mixed> */
+    public function buildSeedRapidRequest(array $seed, array $f, string $name, ?string $sourceFile = null): array
+    {
+        $hashes = is_array($f['hashes'] ?? null) ? $f['hashes'] : [];
+        $pieces = is_array($hashes['pieces'] ?? null) ? $hashes['pieces'] : [];
+        $whole = [];
+        foreach (['md5', 'sha1', 'sha256'] as $a) {
+            $v = strtolower(trim((string) ($hashes[$a] ?? '')));
+            if ($v !== '') {
+                $whole[$a] = $v;
+            }
+        }
+        return [
+            'name' => $name,
+            'size' => (int) ($f['size'] ?? 0),
+            'whole' => $whole,
+            'slice_size' => (int) ($seed['piece_size'] ?? 0),
+            'slice_md5s' => array_values(array_map('strval', (array) ($pieces['md5'] ?? []))),
+            'slice_md5' => strtoupper(trim((string) ($f['cas_slice_md5'] ?? ''))),
+            'slice_sha1s' => array_values(array_map('strval', (array) ($pieces['sha1'] ?? []))),
+            'source_file' => $sourceFile,
+        ];
+    }
+
+    /** @param array<string,mixed> $f */
+    private function fetchSeedSource(string $src, array $f): string
+    {
+        $ch = curl_init($src);
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 120, CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 3]);
+        $bytes = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if ($bytes === false || $status >= 400 || ((int) ($f['size'] ?? 0) > 0 && strlen((string) $bytes) !== (int) $f['size'])) {
+            throw new \RuntimeException('failed to download seed content');
+        }
+        return (string) $bytes;
+    }
+
     /**
      * Plan/save seed files from their public source URLs.
      *
@@ -1538,35 +1576,124 @@ final class TorrentService
                 $src = $u;
                 break;
             }
+            $relPath = (string) $f['path'];
+            $name = Path::base('/' . $relPath);
+            $target = Path::join($dstDir, $relPath);
+            $targetDir = Path::dir($target);
+            $overwrite = array_key_exists('overwrite', $req)
+                ? !in_array($req['overwrite'], [false, 'false', 0, '0', ''], true)
+                : true;
+
+            $rapidErr = null;
+            $rapidAttempted = false;
+            $rapidCtx = null;
+            $isContainer = preg_match('/\.(cas\.torrent|torrent|cas)$/i', $name) === 1;
+            try {
+                $this->ensureVirtualDir($targetDir);
+                [$driver, $actualDir, $storage] = $this->app->fs->resolve($targetDir);
+                $algos = method_exists($driver, 'rapidHashAlgos') ? $driver->rapidHashAlgos() : [];
+                $hashes = is_array($f['hashes'] ?? null) ? $f['hashes'] : [];
+                $supported = false;
+                foreach ($algos as $algo) {
+                    if ((string) ($hashes[strtolower((string) $algo)] ?? '') !== '') {
+                        $supported = true;
+                        break;
+                    }
+                }
+                if ($supported && method_exists($driver, 'rapidUploadByHashes')) {
+                    if ($isContainer) {
+                        $rapidErr = 'this seed describes a seed file itself, not the content inside it';
+                    } else {
+                        $rapidAttempted = true;
+                        $rapidCtx = [$driver, $actualDir];
+                        try {
+                            $obj = $driver->rapidUploadByHashes($actualDir, $this->buildSeedRapidRequest($seed, $f, $name, null), $overwrite);
+                            if ($obj !== null) {
+                                $results[] = ['path' => $relPath, 'name' => $obj->name !== '' ? $obj->name : $name, 'method' => 'rapid_upload'];
+                                continue;
+                            }
+                            $rapidErr = 'rapid upload was not confirmed';
+                        } catch (\Throwable $e) {
+                            $rapidErr = $e->getMessage();
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                $rapidErr = $rapidErr ?? $e->getMessage();
+            }
+
+            if ($rapidOnly) {
+                $bytesDownloaded = null;
+                if ($rapidAttempted && $rapidCtx !== null && $rapidErr !== null && $src !== null
+                    && (stripos($rapidErr, 'content') !== false || stripos($rapidErr, 'missing hash') !== false || stripos($rapidErr, 'proof') !== false)) {
+                    try {
+                        $bytesDownloaded = $this->fetchSeedSource($src, $f);
+                        $tmp = tempnam($this->app->config->tempDir, 'olseedrapid_');
+                        if ($tmp !== false) {
+                            file_put_contents($tmp, $bytesDownloaded);
+                            try {
+                                $obj = $rapidCtx[0]->rapidUploadByHashes($rapidCtx[1], $this->buildSeedRapidRequest($seed, $f, $name, $tmp), $overwrite);
+                                if ($obj !== null) {
+                                    @unlink($tmp);
+                                    $results[] = ['path' => $relPath, 'name' => $obj->name !== '' ? $obj->name : $name, 'method' => 'rapid_upload'];
+                                    continue;
+                                }
+                            } catch (\Throwable $e) {
+                                $rapidErr = $e->getMessage();
+                            } finally {
+                                @unlink($tmp);
+                            }
+                        }
+                    } catch (\Throwable $e) {
+                        $rapidErr = $rapidErr . '; ' . $e->getMessage();
+                    }
+                }
+                $failed++;
+                $results[] = [
+                    'path' => $relPath,
+                    'method' => 'unavailable',
+                    'error' => $rapidErr !== null ? 'rapid upload failed: ' . $rapidErr : 'rapid upload is not supported by this storage',
+                ];
+                continue;
+            }
             if ($src === null) {
                 $failed++;
-                $results[] = ['path' => $f['path'], 'method' => 'unavailable', 'error' => $site === '' ? 'seed_site_url is not configured' : 'no usable source URL'];
+                $results[] = ['path' => $relPath, 'method' => 'unavailable', 'error' => $site === '' ? 'seed_site_url is not configured' : 'no usable source URL'];
                 continue;
             }
-            if ($rapidOnly) {
-                $failed++;
-                $results[] = ['path' => $f['path'], 'method' => 'unavailable', 'error' => 'rapid upload is not supported by this storage'];
-                continue;
-            }
-            $ch = curl_init($src);
-            curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 120, CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 3]);
-            $bytes = curl_exec($ch);
-            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-            curl_close($ch);
-            if ($bytes === false || $status >= 400 || ((int) $f['size'] > 0 && strlen((string) $bytes) !== (int) $f['size'])) {
-                $failed++;
-                $results[] = ['path' => $f['path'], 'method' => 'unavailable', 'error' => 'failed to download seed content'];
-                continue;
-            }
-            $target = Path::join($dstDir, $f['path']);
             try {
-                $this->writeVirtualFile(Path::dir($target), Path::base($target), (string) $bytes);
+                $bytes = $this->fetchSeedSource($src, $f);
             } catch (\Throwable $e) {
                 $failed++;
-                $results[] = ['path' => $f['path'], 'method' => 'unavailable', 'error' => $e->getMessage()];
+                $results[] = ['path' => $relPath, 'method' => 'unavailable', 'error' => $e->getMessage()];
                 continue;
             }
-            $results[] = ['path' => $f['path'], 'method' => 'transfer', 'size' => strlen((string) $bytes)];
+            // Proof-based drivers (AliyunDrive/Quark) need real content to compute proof_code.
+            if ($rapidAttempted && $rapidCtx !== null && $rapidErr !== null && $bytes !== '') {
+                $tmp = tempnam($this->app->config->tempDir, 'olseedrapid_');
+                if ($tmp !== false) {
+                    file_put_contents($tmp, $bytes);
+                    try {
+                        $obj = $rapidCtx[0]->rapidUploadByHashes($rapidCtx[1], $this->buildSeedRapidRequest($seed, $f, $name, $tmp), $overwrite);
+                        if ($obj !== null) {
+                            $results[] = ['path' => $relPath, 'name' => $obj->name !== '' ? $obj->name : $name, 'method' => 'rapid_upload'];
+                            continue;
+                        }
+                    } catch (\Throwable) {
+                        // Fall back to normal transfer below.
+                    } finally {
+                        @unlink($tmp);
+                    }
+                }
+            }
+            try {
+                $this->writeVirtualFile($targetDir, $name, $bytes);
+            } catch (\Throwable $e) {
+                $failed++;
+                $results[] = ['path' => $relPath, 'method' => 'unavailable', 'error' => $e->getMessage()];
+                continue;
+            }
+            $results[] = ['path' => $relPath, 'method' => 'transfer', 'size' => strlen($bytes)];
         }
         if ($failed > 0) {
             return ['status' => 400, 'error' => $failed . '/' . count($results) . ' seed files failed to save', 'data' => ['results' => $results]];

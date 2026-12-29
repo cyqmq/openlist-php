@@ -725,6 +725,69 @@ final class AliyundriveOpenDriver extends AbstractDriver
         ]);
     }
 
+    public function rapidHashAlgos(): array
+    {
+        return ['sha1'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /** Port of drivers/aliyundrive_open/seed_rapid.go. */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        $sha1 = strtolower(trim((string) ($req['whole']['sha1'] ?? '')));
+        if (strlen($sha1) < 40) {
+            throw new \RuntimeException('unavailable hash: sha1');
+        }
+        $sourceFile = isset($req['source_file']) && is_string($req['source_file']) ? $req['source_file'] : '';
+        if ($sourceFile === '' || !is_file($sourceFile)) {
+            throw new \RuntimeException('unavailable hash: content is required for Aliyun proof code');
+        }
+        if ($name === '') {
+            throw new \RuntimeException('invalid name');
+        }
+        $parentId = $this->resolveId(Path::fixAndClean($dstDir));
+        $proofCode = $this->calProofCode($sourceFile, $size);
+        $r = $this->apiRequest('POST', '/adrive/v1.0/openFile/create', [
+            'drive_id' => $this->driveId,
+            'parent_file_id' => $parentId,
+            'name' => $name,
+            'type' => 'file',
+            'check_name_mode' => 'auto_rename',
+            'size' => $size,
+            'content_hash' => $sha1,
+            'content_hash_name' => 'sha1',
+            'proof_version' => 'v1',
+            'proof_code' => $proofCode,
+        ]);
+        if ($r['errorCode'] !== '') {
+            throw new \RuntimeException($r['errorCode'] . ':' . $r['errorMessage']);
+        }
+        $resp = $r['json'];
+        if (empty($resp['rapid_upload'])) {
+            throw new \RuntimeException('hash mismatch: rapid upload was not confirmed');
+        }
+        $fileId = (string) ($resp['file_id'] ?? '');
+        $uploadId = (string) ($resp['upload_id'] ?? '');
+        if ($fileId !== '') {
+            try {
+                $this->completeUpload($fileId, $uploadId);
+            } catch (\Throwable) {
+                // Rapid uploads may already be complete; do not fail on duplicate complete.
+            }
+        }
+        $this->pathCache = [];
+        $obj = Obj::file($name, $size, time());
+        $obj->id = $fileId;
+        $obj->provider = 'AliyundriveOpen';
+        return $obj;
+    }
+
     public function details(): ?array
     {
         try {

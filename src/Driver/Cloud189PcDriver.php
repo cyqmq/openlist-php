@@ -2232,6 +2232,105 @@ final class Cloud189PcDriver extends AbstractDriver
         }
     }
 
+    public function rapidHashAlgos(): array
+    {
+        return ['md5'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return true;
+    }
+
+    /** Port of drivers/189pc/seed_rapid.go + utils.go rapidUploadByCAS. */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        $md5 = strtoupper(trim((string) ($req['whole']['md5'] ?? '')));
+        if (strlen($md5) < 32) {
+            throw new \RuntimeException('unavailable hash: md5');
+        }
+        if ($name === '') {
+            throw new \RuntimeException('invalid name');
+        }
+        $dstId = $this->resolveDirId(Path::fixAndClean($dstDir));
+        $isFamily = $this->isFamily();
+        $sourceFile = isset($req['source_file']) && is_string($req['source_file']) ? $req['source_file'] : '';
+        $sliceMd5s = array_values(array_filter(array_map(static fn ($x) => strtoupper(trim((string) $x)), (array) ($req['slice_md5s'] ?? []))));
+        $sliceMd5Raw = strtoupper(trim((string) ($req['slice_md5'] ?? '')));
+        $casErr = null;
+
+        if ($sliceMd5Raw !== '' || $sliceMd5s !== []) {
+            try {
+                $sliceDigest = $sliceMd5Raw !== ''
+                    ? $sliceMd5Raw
+                    : Cloud189Crypto::sliceMd5FromPieces($sliceMd5s, $md5);
+                $sliceSize = Cloud189Crypto::partSize($size);
+                $fullUrl = self::UPLOAD_URL . ($isFamily ? '/family' : '/person');
+                $initParams = [
+                    'parentFolderId' => $dstId,
+                    'fileName' => urlencode($name),
+                    'fileSize' => (string) $size,
+                    'sliceSize' => (string) $sliceSize,
+                    'lazyCheck' => '1',
+                ];
+                if ($isFamily) {
+                    $initParams['familyId'] = $this->familyId;
+                }
+                $init = $this->requestRaw($fullUrl . '/initMultiUpload', 'GET', $isFamily, [], null, $initParams)['json'] ?? [];
+                $uploadFileId = (string) ($init['data']['uploadFileId'] ?? '');
+                if ($uploadFileId === '') {
+                    throw new \RuntimeException('initMultiUpload failed: missing uploadFileId');
+                }
+                $check = $this->requestRaw($fullUrl . '/checkTransSecond', 'GET', $isFamily, [], null, [
+                    'fileMd5' => $md5,
+                    'sliceMd5' => $sliceDigest,
+                    'uploadFileId' => $uploadFileId,
+                ])['json'] ?? [];
+                if ((int) ($check['data']['fileDataExists'] ?? 0) !== 1) {
+                    throw new \RuntimeException(sprintf('rapid upload failed: the file does not exist in the cloud (fileMD5=%s, sliceMD5=%s, size=%d)', $md5, $sliceDigest, $size));
+                }
+                $commit = $this->requestRaw($fullUrl . '/commitMultiUploadFile', 'GET', $isFamily, [], null, [
+                    'uploadFileId' => $uploadFileId,
+                    'fileMd5' => $md5,
+                    'sliceMd5' => $sliceDigest,
+                    'lazyCheck' => '1',
+                    'opertype' => $overwrite ? '3' : '1',
+                ])['json'] ?? [];
+                $file = $this->fileFromCommitJson($commit);
+                $obj = Obj::file($file['name'] !== '' ? $file['name'] : $name, (int) ($file['size'] ?: $size), time());
+                $obj->id = (string) $file['id'];
+                $obj->provider = '189CloudPC';
+                return $obj;
+            } catch (\Throwable $e) {
+                $casErr = $e;
+                if (str_contains(strtolower($e->getMessage()), 'userdayflowoverlimited') || str_contains(strtolower($e->getMessage()), 'flow is out')) {
+                    throw new \RuntimeException('the 189 account has used up its daily upload flow; retry after the daily reset or switch account/membership (' . $e->getMessage() . ')');
+                }
+            }
+        }
+
+        if ($sourceFile !== '' && is_file($sourceFile)) {
+            try {
+                $file = $this->rapidUploadFile($sourceFile, $name, $dstId, $isFamily, $overwrite);
+                $obj = Obj::file($file['name'] !== '' ? $file['name'] : $name, (int) ($file['size'] ?: $size), time());
+                $obj->id = (string) $file['id'];
+                $obj->provider = '189CloudPC';
+                return $obj;
+            } catch (\Throwable $e) {
+                if ($casErr !== null) {
+                    throw new \RuntimeException($casErr->getMessage());
+                }
+                throw $e;
+            }
+        }
+        if ($casErr !== null) {
+            throw new \RuntimeException($casErr->getMessage());
+        }
+        throw new \RuntimeException('rapid upload failed: missing slice hashes or file content');
+    }
+
     public function details(): ?array
     {
         try {

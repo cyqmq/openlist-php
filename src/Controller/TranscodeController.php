@@ -251,6 +251,12 @@ final class TranscodeController
         $path = $svc->segmentPath($job, $profile, (int) $m[1]);
         $profileFinal = !empty($job['final'][$profile]) || in_array((string) ($job['status'] ?? ''), ['finished', 'failed'], true);
         if ($path === null && !$profileFinal && in_array((string) ($job['status'] ?? ''), ['running', 'ready'], true)) {
+            // Tell the chunk worker which chunk the player is waiting for, so a
+            // random seek can start that chunk immediately instead of waiting
+            // for linear transcoding to reach it.
+            if (strtolower((string) ($job['output']['format'] ?? 'hls')) === 'hls') {
+                $svc->writeSeekHint($jobId, $profile, (int) $m[1], $job);
+            }
             // Upstream blocks up to 60s waiting for the worker to produce the segment.
             $deadline = microtime(true) + 30;
             while ($path === null && microtime(true) < $deadline) {

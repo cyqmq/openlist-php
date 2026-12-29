@@ -629,4 +629,196 @@ final class Pan123Driver extends AbstractDriver
             'free_space' => max(0, $total - $used),
         ];
     }
+
+    // ------------------------------------------------------------------
+    // Seed rapid upload (port of drivers/123/seed_rapid.go)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function rapidHashAlgos(): array
+    {
+        return ['md5'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /**
+     * @param array<string,mixed> $req
+     */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $whole = is_array($req['whole'] ?? null) ? $req['whole'] : [];
+        $etag = strtolower(trim((string) ($whole['md5'] ?? '')));
+        if (strlen($etag) < 32) {
+            throw new \RuntimeException('unavailable hash: md5 is required');
+        }
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        if ($size < 0) {
+            $size = 0;
+        }
+        $dstId = $this->resolveId($dstDir);
+        $resp = $this->request(self::MAIN_API . '/file/upload_request', 'POST', [
+            'driveId' => 0,
+            'duplicate' => $overwrite ? 2 : 0,
+            'etag' => $etag,
+            'fileName' => $name,
+            'parentFileId' => $dstId,
+            'size' => $size,
+            'type' => 0,
+        ]);
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $reuse = !empty($data['Reuse']);
+        $key = (string) ($data['Key'] ?? '');
+        if (!$reuse && $key !== '') {
+            throw new \RuntimeException('rapid upload failed: file hash mismatch');
+        }
+        $this->clearCache();
+        $obj = Obj::file($name, $size, time(), time());
+        $obj->id = (string) ($data['FileId'] ?? '');
+        $obj->path = Path::join($dstDir, $name);
+        $obj->provider = '123Pan';
+        $obj->hashInfo['md5'] = $etag;
+        return $obj;
+    }
+
+    // ------------------------------------------------------------------
+    // Offline download (123Pan)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function offlineTools(): array
+    {
+        return ['123Pan'];
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     * @return array{task_id:string,status:string,raw:mixed}
+     */
+    public function offlineDownload(string $dstDir, string $uri, array $options = []): array
+    {
+        $uri = trim($uri);
+        if ($uri === '') {
+            $uri = trim((string) ($options['url'] ?? ''));
+        }
+        if ($uri === '') {
+            throw new \RuntimeException('offline url is empty');
+        }
+        $resolve = $this->request(self::MAIN_API . '/v2/offline_download/task/resolve', 'POST', [
+            'urls' => $uri,
+        ]);
+        $list = is_array($resolve['data']['list'] ?? null) ? $resolve['data']['list'] : [];
+        if ($list === []) {
+            throw new \RuntimeException('offline resolve failed: empty response');
+        }
+        $first = is_array($list[0] ?? null) ? $list[0] : [];
+        if ((int) ($first['result'] ?? 0) !== 0) {
+            $msg = trim((string) ($first['err_msg'] ?? ''));
+            throw new \RuntimeException($msg !== '' ? $msg : 'offline resolve failed');
+        }
+        $resourceId = (int) ($first['id'] ?? 0);
+        if ($resourceId === 0) {
+            throw new \RuntimeException('offline resolve failed: empty resource id');
+        }
+        $selectFileIds = [];
+        foreach ((array) ($first['files'] ?? []) as $f) {
+            if (is_array($f) && (int) ($f['id'] ?? 0) > 0) {
+                $selectFileIds[] = (int) $f['id'];
+            }
+        }
+        if ($selectFileIds === []) {
+            throw new \RuntimeException('offline resolve failed: empty file list');
+        }
+        $dstId = $this->resolveId($dstDir);
+        if (!is_numeric($dstId)) {
+            throw new \RuntimeException('invalid destination dir id: ' . $dstId);
+        }
+        $uploadDir = (int) $dstId;
+        $submit = $this->request(self::MAIN_API . '/v2/offline_download/task/submit', 'POST', [
+            'resource_list' => [
+                [
+                    'resource_id' => $resourceId,
+                    'select_file_id' => $selectFileIds,
+                ],
+            ],
+            'upload_dir' => $uploadDir,
+        ]);
+        $taskList = is_array($submit['data']['task_list'] ?? null) ? $submit['data']['task_list'] : [];
+        if ($taskList === []) {
+            throw new \RuntimeException('offline submit failed: empty task list');
+        }
+        $task = is_array($taskList[0] ?? null) ? $taskList[0] : [];
+        if ((int) ($task['result'] ?? 0) !== 0) {
+            throw new \RuntimeException('offline submit failed');
+        }
+        $taskId = (int) ($task['task_id'] ?? 0);
+        if ($taskId === 0) {
+            throw new \RuntimeException('offline submit failed: empty task id');
+        }
+        return ['task_id' => (string) $taskId, 'status' => 'queued', 'raw' => $task];
+    }
+
+    /**
+     * @return array{percent:float,status:int|string,done:bool,failed:bool,message:string,raw:mixed}
+     */
+    public function offlineDownloadStatus(string $taskId): array
+    {
+        if (!is_numeric($taskId) || (int) $taskId <= 0) {
+            throw new \RuntimeException('failed to parse task ID: ' . $taskId);
+        }
+        $id = (int) $taskId;
+        $page = 1;
+        $pageSize = 100;
+        for ($guard = 0; $guard < 100000; $guard++) {
+            $resp = $this->request(self::MAIN_API . '/offline_download/task/list', 'POST', [
+                'current_page' => $page,
+                'page_size' => $pageSize,
+                'status_arr' => [0, 1, 2, 3],
+            ]);
+            $list = is_array($resp['data']['list'] ?? null) ? $resp['data']['list'] : [];
+            foreach ($list as $t) {
+                if (!is_array($t) || (int) ($t['task_id'] ?? 0) !== $id) {
+                    continue;
+                }
+                $status = (int) ($t['status'] ?? 0);
+                $done = $status === 2;
+                $failed = $status === 1;
+                $message = match ($status) {
+                    0 => 'downloading',
+                    1 => 'failed',
+                    2 => 'succeed',
+                    3 => 'retrying',
+                    default => 'status_' . $status,
+                };
+                return [
+                    'percent' => (float) ($t['progress'] ?? 0),
+                    'status' => $status,
+                    'done' => $done,
+                    'failed' => $failed,
+                    'message' => $message,
+                    'raw' => $t,
+                ];
+            }
+            $total = (int) ($resp['data']['total'] ?? 0);
+            if ($list === [] || $page * $pageSize >= $total) {
+                break;
+            }
+            $page++;
+        }
+        throw new \RuntimeException('offline task not found');
+    }
+
+    public function offlineDownloadRemove(string $taskId): void
+    {
+        if (!is_numeric($taskId) || (int) $taskId <= 0) {
+            throw new \RuntimeException('failed to parse task ID: ' . $taskId);
+        }
+        $this->request(self::MAIN_API . '/offline_download/task/delete', 'POST', [
+            'task_ids' => [(int) $taskId],
+        ]);
+    }
 }

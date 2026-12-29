@@ -677,4 +677,129 @@ final class Open123Driver extends AbstractDriver
         }
         return ['total_space' => $total, 'used_space' => $used, 'free_space' => max(0, $total - $used)];
     }
+
+    // ------------------------------------------------------------------
+    // Seed rapid upload (port of drivers/123_open/seed_rapid.go)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function rapidHashAlgos(): array
+    {
+        return ['sha1'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /**
+     * @param array<string,mixed> $req
+     */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $whole = is_array($req['whole'] ?? null) ? $req['whole'] : [];
+        $sha1Hash = strtolower(trim((string) ($whole['sha1'] ?? '')));
+        if (strlen($sha1Hash) < 40) {
+            throw new \RuntimeException('unavailable hash: sha1 is required');
+        }
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        if ($size < 0) {
+            $size = 0;
+        }
+        $dstIdStr = $this->resolveId($dstDir);
+        if (!is_numeric($dstIdStr)) {
+            throw new \RuntimeException('invalid destination dir id: ' . $dstIdStr);
+        }
+        $parentId = (int) $dstIdStr;
+        $resp = $this->request('POST', '/upload/v2/file/sha1_reuse', [
+            'parentFileID' => $parentId,
+            'filename' => $name,
+            'sha1' => $sha1Hash,
+            'size' => $size,
+            'duplicate' => 1,
+        ]);
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        if (empty($data['reuse'])) {
+            throw new \RuntimeException('rapid upload failed: file hash mismatch');
+        }
+        $this->infoCache = [];
+        $obj = Obj::file($name, $size, time(), time());
+        $obj->id = (string) ($data['fileID'] ?? ($data['fileId'] ?? ''));
+        $path = Path::join($dstDir, $name);
+        $obj->path = $path;
+        $obj->provider = '123 Open';
+        $obj->hashInfo['sha1'] = $sha1Hash;
+        return $obj;
+    }
+
+    // ------------------------------------------------------------------
+    // Offline download (123 Open)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function offlineTools(): array
+    {
+        return ['123 Open'];
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     * @return array{task_id:string,status:string,raw:mixed}
+     */
+    public function offlineDownload(string $dstDir, string $uri, array $options = []): array
+    {
+        $uri = trim($uri);
+        if ($uri === '') {
+            throw new \RuntimeException('offline url is empty');
+        }
+        $dstId = $this->resolveId($dstDir);
+        $body = [
+            'url' => $uri,
+            'dirID' => $dstId,
+        ];
+        $callback = trim((string) ($options['callback_url'] ?? ''));
+        if ($callback !== '') {
+            $body['callBackUrl'] = $callback;
+        }
+        $resp = $this->request('POST', '/api/v1/offline/download', $body);
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $taskId = (int) ($data['taskID'] ?? ($data['taskId'] ?? 0));
+        if ($taskId <= 0) {
+            throw new \RuntimeException('failed to add offline download task: empty task id');
+        }
+        return ['task_id' => (string) $taskId, 'status' => 'queued', 'raw' => $data];
+    }
+
+    /**
+     * @return array{percent:float,status:int|string,done:bool,failed:bool,message:string,raw:mixed}
+     */
+    public function offlineDownloadStatus(string $taskId): array
+    {
+        if (!is_numeric($taskId) || (int) $taskId <= 0) {
+            throw new \RuntimeException('failed to parse task ID: ' . $taskId);
+        }
+        $resp = $this->request('GET', '/api/v1/offline/download/process', null, ['taskID' => (int) $taskId]);
+        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+        $status = (int) ($data['status'] ?? 0);
+        $process = (float) ($data['process'] ?? 0);
+        $done = $status === 2;
+        $failed = $status === 1;
+        $message = match ($status) {
+            0 => 'downloading',
+            1 => 'failed',
+            2 => 'succeed',
+            3 => 'retrying',
+            default => 'status_' . $status,
+        };
+        return [
+            'percent' => $process,
+            'status' => $status,
+            'done' => $done,
+            'failed' => $failed,
+            'message' => $message,
+            'raw' => $data,
+        ];
+    }
 }

@@ -579,4 +579,46 @@ final class OnedriveAppDriver extends AbstractDriver
         }
         return ['total_space' => $total, 'used_space' => $used, 'free_space' => max(0, $total - $used)];
     }
+
+    // ------------------------------------------------------------------
+    // Direct upload (port of GetDirectUploadTools/GetDirectUploadInfo)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function directUploadTools(): array
+    {
+        if (!$this->enableDirectUpload) {
+            return [];
+        }
+        return ['HttpDirect'];
+    }
+
+    public function directUploadInfo(string $dstDir, string $fileName, int $fileSize, string $tool = '', string $contentType = ''): mixed
+    {
+        if (!$this->enableDirectUpload) {
+            throw new \RuntimeException('not implement');
+        }
+        return $this->getDirectUploadInfo(Path::join($dstDir, $fileName));
+    }
+
+    /** @return array{upload_url:string,chunk_size:int,method:string} */
+    private function getDirectUploadInfo(string $path): array
+    {
+        $remote = $this->remotePath($path);
+        $url = $this->getMetaUrl(false, $remote) . '/createUploadSession';
+        $data = $this->apiRequest($url, 'POST', [
+            'item' => [
+                '@microsoft.graph.conflictBehavior' => 'rename',
+            ],
+        ]);
+        $uploadUrl = trim((string) ($data['uploadUrl'] ?? ''));
+        if ($uploadUrl === '') {
+            throw new \RuntimeException('failed to get upload URL from response');
+        }
+        return [
+            'upload_url' => $uploadUrl,
+            'chunk_size' => max(1, $this->chunkSize) * 1024 * 1024,
+            'method' => 'PUT',
+        ];
+    }
 }

@@ -860,6 +860,48 @@ final class BaiduNetdiskDriver extends AbstractDriver
         $this->pathCache = [];
     }
 
+    public function rapidHashAlgos(): array
+    {
+        return ['md5'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /** Port of drivers/baidu_netdisk/seed_rapid.go PutRapid. */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        $md5 = strtolower(trim((string) ($req['whole']['md5'] ?? '')));
+        if (strlen($md5) < 32) {
+            throw new \RuntimeException('unavailable hash: md5');
+        }
+        if ($name === '') {
+            throw new \RuntimeException('invalid name');
+        }
+        $path = $this->remotePath(Path::join(Path::fixAndClean($dstDir), $name));
+        $ts = time();
+        $blockList = (string) json_encode([$md5], JSON_UNESCAPED_SLASHES);
+        $res = $this->create($path, $size, 0, '', $blockList, $ts, $ts);
+        $this->pathCache = [];
+        $info = is_array($res['info'] ?? null) ? $res['info'] : $res;
+        $obj = $this->fileToObj(is_array($info) ? $info : [], Path::join(Path::fixAndClean($dstDir), $name));
+        if ($obj->name === '') {
+            $obj->name = $name;
+        }
+        if ($obj->size === 0) {
+            $obj->size = $size;
+        }
+        if ($obj->modified === 0) {
+            $obj->modified = $ts;
+        }
+        $obj->provider = 'BaiduNetdisk';
+        return $obj;
+    }
+
     public function details(): ?array
     {
         try {

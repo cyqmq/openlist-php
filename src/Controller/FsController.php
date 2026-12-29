@@ -981,6 +981,10 @@ final class FsController
         } catch (\Throwable $e) {
             $this->fail($e->getMessage(), 500);
         }
+        $availableTools = OfflineDownloadService::tools($this->app, $reqPath);
+        if (!in_array($tool, $availableTools, true)) {
+            $this->fail('tool not found: ' . $tool, 500);
+        }
         $deletePolicy = $request->str('delete_policy', 'delete_on_upload_succeed');
         $urlsParam = $request->param('urls', []);
         if (is_string($urlsParam)) {
@@ -1132,7 +1136,37 @@ final class FsController
             if (!$overwrite && $this->app->fs->rawExists($dst)) {
                 return Response::error('file exists', 403);
             }
-            return Response::json(null);
+            $contentType = trim((string) $request->param('content_type', ''));
+            if ($contentType !== '' && !preg_match('#^[\w.+-]+/[\w.+-]+(\s*;.*)?$#', $contentType)) {
+                return Response::error('invalid content type', 400);
+            }
+            [$driver, $actualDir, $storage] = $this->app->fs->resolve($dir);
+            try {
+                [, , $dstStorage] = $this->app->fs->resolve($dst);
+                $sameMount = isset($storage['id'], $dstStorage['id'])
+                    ? (string) $storage['id'] === (string) $dstStorage['id']
+                    : (string) ($storage['mount_path'] ?? '') === (string) ($dstStorage['mount_path'] ?? '');
+                if (!$sameMount) {
+                    return Response::error('permission denied', 403);
+                }
+            } catch (\Throwable) {
+            }
+            if (!method_exists($driver, 'directUploadInfo')) {
+                return Response::json(null);
+            }
+            $fileSize = (int) $request->param('file_size', 0);
+            $tool = trim((string) $request->param('tool', ''));
+            try {
+                $ref = new \ReflectionMethod($driver, 'directUploadInfo');
+                if ($ref->getNumberOfParameters() >= 5) {
+                    $info = $driver->directUploadInfo($actualDir, $fileName, $fileSize, $tool, $contentType);
+                } else {
+                    $info = $driver->directUploadInfo($actualDir, $fileName, $fileSize, $tool);
+                }
+            } catch (\Throwable $e) {
+                return Response::error($e->getMessage(), 500);
+            }
+            return Response::json($info);
         } catch (ApiException $e) {
             throw $e;
         } catch (\Throwable $e) {

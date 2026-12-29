@@ -215,6 +215,7 @@ final class Settings
             ['s3_access_key_id', '', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
             ['s3_secret_access_key', '', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
             ['s3_buckets', '[]', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
+            ['s3_versioning', '{}', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
             ['ftp_public_host', '127.0.0.1', self::TYPE_STRING, '', self::GROUP_FTP, self::FLAG_PRIVATE],
             ['stream_max_client_download_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],
             ['stream_max_client_upload_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],

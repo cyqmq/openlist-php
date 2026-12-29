@@ -1285,4 +1285,144 @@ final class GuangyapanDriver extends AbstractDriver
             'free_space' => max(0, $total - $used),
         ];
     }
+
+    // ------------------------------------------------------------------
+    // Offline download (port of drivers/guangyapan/offline.go)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function offlineTools(): array
+    {
+        return ['GuangYaPan'];
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     * @return array{task_id:string,status:string,raw:mixed}
+     */
+    public function offlineDownload(string $dstDir, string $uri, array $options = []): array
+    {
+        $uri = trim($uri);
+        if ($uri === '') {
+            throw new \RuntimeException('offline url is empty');
+        }
+        $resolveResp = $this->postAPI('/cloudcollection/v1/resolve_res', ['url' => $uri]);
+        if (!self::isSuccessMsg((string) ($resolveResp['msg'] ?? ''))) {
+            throw new \RuntimeException('resolve offline resource failed: ' . trim((string) ($resolveResp['msg'] ?? '')));
+        }
+        $resolved = is_array($resolveResp['data'] ?? null) ? $resolveResp['data'] : [];
+        $dstId = $this->resolveId($dstDir);
+        $rootId = $this->getRootFolderID();
+        $parentId = $dstId === $rootId ? '' : $dstId;
+        $taskUrl = trim((string) ($resolved['url'] ?? ''));
+        if ($taskUrl === '') {
+            $taskUrl = $uri;
+        }
+        $name = trim((string) ($options['file_name'] ?? ''));
+        $bt = is_array($resolved['btResInfo'] ?? null) ? $resolved['btResInfo'] : [];
+        if ($name === '') {
+            $name = trim((string) ($bt['fileName'] ?? ''));
+        }
+        if ($name === '') {
+            $p = (string) (parse_url($taskUrl, PHP_URL_PATH) ?? '');
+            $base = trim((string) pathinfo($p, PATHINFO_BASENAME));
+            $base = rawurldecode($base);
+            if ($base !== '' && $base !== '.' && $base !== '/') {
+                $name = $base;
+            } else {
+                $name = 'offline_download';
+            }
+        }
+        $body = [
+            'url' => $taskUrl,
+            'parentId' => $parentId,
+            'newName' => $name,
+        ];
+        $subfiles = is_array($bt['subfiles'] ?? null) ? $bt['subfiles'] : [];
+        if ($subfiles !== []) {
+            $indexes = [];
+            foreach ($subfiles as $i => $sf) {
+                if (is_array($sf) && array_key_exists('fileIndex', $sf) && $sf['fileIndex'] !== null) {
+                    $indexes[] = (int) $sf['fileIndex'];
+                } else {
+                    $indexes[] = (int) $i;
+                }
+            }
+            if ($indexes !== []) {
+                $body['fileIndexes'] = $indexes;
+            }
+        }
+        $createResp = $this->postAPI('/cloudcollection/v1/create_task', $body);
+        if (!self::isSuccessMsg((string) ($createResp['msg'] ?? ''))) {
+            throw new \RuntimeException('create offline task failed: ' . trim((string) ($createResp['msg'] ?? '')));
+        }
+        $taskId = trim((string) ($createResp['data']['taskId'] ?? ''));
+        if ($taskId === '') {
+            throw new \RuntimeException('create offline task failed: empty task id');
+        }
+        return [
+            'task_id' => $taskId,
+            'status' => 'queued',
+            'raw' => [
+                'taskId' => $taskId,
+                'fileName' => $name,
+                'res' => $taskUrl,
+                'url' => (string) ($createResp['data']['url'] ?? ''),
+            ],
+        ];
+    }
+
+    /**
+     * @return array{percent:float,status:int|string,done:bool,failed:bool,message:string,raw:mixed}
+     */
+    public function offlineDownloadStatus(string $taskId): array
+    {
+        $resp = $this->postAPI('/cloudcollection/v1/list_task', ['taskIds' => [$taskId]]);
+        if (!self::isSuccessMsg((string) ($resp['msg'] ?? ''))) {
+            throw new \RuntimeException('list offline tasks failed: ' . trim((string) ($resp['msg'] ?? '')));
+        }
+        $list = is_array($resp['data']['list'] ?? null) ? $resp['data']['list'] : [];
+        foreach ($list as $t) {
+            if (!is_array($t) || (string) ($t['taskId'] ?? '') !== $taskId) {
+                continue;
+            }
+            $status = (int) ($t['status'] ?? 0);
+            $progress = (float) ($t['progress'] ?? 0);
+            $done = $status === 2 || $status === 5;
+            $failed = $status === 3 || $status === 4;
+            $text = match ($status) {
+                0 => 'queued',
+                1 => $progress > 0 ? 'running (' . (int) $progress . '%)' : 'running',
+                2 => 'completed',
+                3 => 'failed',
+                4 => 'canceled',
+                5 => 'partially completed',
+                default => 'unknown status ' . $status,
+            };
+            return [
+                'percent' => $progress,
+                'status' => $status,
+                'done' => $done,
+                'failed' => $failed,
+                'message' => $text,
+                'raw' => $t,
+            ];
+        }
+        return [
+            'percent' => 0.0,
+            'status' => 'deleted',
+            'done' => false,
+            'failed' => true,
+            'message' => 'the task has been deleted',
+            'raw' => null,
+        ];
+    }
+
+    public function offlineDownloadRemove(string $taskId): void
+    {
+        $resp = $this->postAPI('/cloudcollection/v2/delete_task', ['taskIds' => [$taskId]]);
+        if (!self::isSuccessMsg((string) ($resp['msg'] ?? ''))) {
+            throw new \RuntimeException('delete offline tasks failed: ' . trim((string) ($resp['msg'] ?? '')));
+        }
+    }
 }

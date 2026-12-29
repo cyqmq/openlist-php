@@ -659,4 +659,154 @@ final class ThunderXDriver extends AbstractDriver
             'free_space' => max(0, $total - $used),
         ];
     }
+
+    // ------------------------------------------------------------------
+    // Seed rapid upload (port of drivers/thunderx/seed_rapid.go)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function rapidHashAlgos(): array
+    {
+        return ['gcid'];
+    }
+
+    public function rapidHashNeedsPieces(): bool
+    {
+        return false;
+    }
+
+    /**
+     * @param array<string,mixed> $req
+     */
+    public function rapidUploadByHashes(string $dstDir, array $req, bool $overwrite = false): ?Obj
+    {
+        $whole = is_array($req['whole'] ?? null) ? $req['whole'] : [];
+        $gcid = trim((string) ($whole['gcid'] ?? ''));
+        if (strlen($gcid) < 40) {
+            throw new \RuntimeException('unavailable hash: gcid is required');
+        }
+        $name = (string) ($req['name'] ?? '');
+        $size = (int) ($req['size'] ?? 0);
+        if ($size < 0) {
+            $size = 0;
+        }
+        $dst = $this->resolveInfo($dstDir);
+        $json = $this->xunleiRequest('POST', self::FILE_API_URL, [
+            'kind' => 'drive#file',
+            'parent_id' => (string) ($dst['id'] ?? ''),
+            'name' => $name,
+            'size' => $size,
+            'hash' => $gcid,
+            'upload_type' => 'UPLOAD_TYPE_RESUMABLE',
+        ]);
+        if ((string) ($json['upload_type'] ?? '') === 'UPLOAD_TYPE_RESUMABLE') {
+            throw new \RuntimeException('rapid upload failed: file hash mismatch');
+        }
+        $this->infoCache = [];
+        $path = Path::join($dstDir, $name);
+        $file = is_array($json['file'] ?? null) ? $json['file'] : [];
+        if ($file !== []) {
+            $obj = $this->fileToObj($file, $path);
+        } else {
+            $obj = Obj::file($name, $size, time(), time());
+            $obj->path = $path;
+            $obj->provider = 'ThunderX';
+        }
+        if (($obj->hashInfo['gcid'] ?? '') === '') {
+            $obj->hashInfo['gcid'] = $gcid;
+        }
+        return $obj;
+    }
+
+    // ------------------------------------------------------------------
+    // Offline download (ThunderX)
+    // ------------------------------------------------------------------
+
+    /** @return array<int,string> */
+    public function offlineTools(): array
+    {
+        return ['ThunderX'];
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     * @return array{task_id:string,status:string,raw:mixed}
+     */
+    public function offlineDownload(string $dstDir, string $uri, array $options = []): array
+    {
+        $uri = trim($uri);
+        if ($uri === '') {
+            throw new \RuntimeException('offline url is empty');
+        }
+        $dst = $this->resolveInfo($dstDir);
+        $fileName = (string) ($options['file_name'] ?? '');
+        $json = $this->xunleiRequest('POST', self::FILE_API_URL, [
+            'kind' => 'drive#file',
+            'name' => $fileName,
+            'upload_type' => 'UPLOAD_TYPE_URL',
+            'url' => ['url' => $uri],
+            'params' => new \stdClass(),
+            'parent_id' => (string) ($dst['id'] ?? ''),
+        ]);
+        $task = is_array($json['task'] ?? null) ? $json['task'] : [];
+        $taskId = (string) ($task['id'] ?? '');
+        if ($taskId === '') {
+            throw new \RuntimeException('failed to add offline download task: empty task id');
+        }
+        return [
+            'task_id' => $taskId,
+            'status' => (string) ($task['phase'] ?? 'PHASE_TYPE_PENDING'),
+            'raw' => $task,
+        ];
+    }
+
+    /**
+     * @return array{percent:float,status:int|string,done:bool,failed:bool,message:string,raw:mixed}
+     */
+    public function offlineDownloadStatus(string $taskId): array
+    {
+        $phases = ['PHASE_TYPE_RUNNING', 'PHASE_TYPE_ERROR', 'PHASE_TYPE_PENDING', 'PHASE_TYPE_COMPLETE'];
+        $json = $this->xunleiRequest('GET', self::TASKS_API_URL, null, [
+            'type' => 'offline',
+            'thumbnail_size' => 'SIZE_SMALL',
+            'limit' => '10000',
+            'page_token' => '',
+            'with' => 'reference_resource',
+            'filters' => (string) json_encode(['phase' => ['in' => implode(',', $phases)]], JSON_UNESCAPED_SLASHES),
+        ]);
+        $tasks = is_array($json['tasks'] ?? null) ? $json['tasks'] : [];
+        foreach ($tasks as $t) {
+            if (!is_array($t) || (string) ($t['id'] ?? '') !== $taskId) {
+                continue;
+            }
+            $phase = (string) ($t['phase'] ?? '');
+            $done = $phase === 'PHASE_TYPE_COMPLETE';
+            $failed = $phase === 'PHASE_TYPE_ERROR';
+            $message = (string) ($t['message'] ?? $phase);
+            return [
+                'percent' => (float) ($t['progress'] ?? 0),
+                'status' => $phase,
+                'done' => $done,
+                'failed' => $failed,
+                'message' => $message,
+                'raw' => $t,
+            ];
+        }
+        return [
+            'percent' => 0.0,
+            'status' => 'deleted',
+            'done' => false,
+            'failed' => true,
+            'message' => 'the task has been deleted',
+            'raw' => null,
+        ];
+    }
+
+    public function offlineDownloadRemove(string $taskId): void
+    {
+        $this->xunleiRequest('DELETE', self::TASKS_API_URL, null, [
+            'task_ids' => $taskId,
+            'delete_files' => 'false',
+        ]);
+    }
 }
