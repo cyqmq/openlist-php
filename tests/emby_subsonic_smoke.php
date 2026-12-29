@@ -125,6 +125,12 @@ echeck($r['status'] === 200 && $embyToken !== '' && ($r['json']['User']['Name'] 
 
 $r = ereq('GET', $base . '/@emby/Users', null, ['X-Emby-Token' => $embyToken]);
 echeck($r['status'] === 200 && count($r['json'] ?? []) >= 1 && ($r['json'][0]['Name'] ?? '') === 'admin', 'Emby Users list with X-Emby-Token', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/System/Info', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['Id'] ?? '') === 'openlist-phpos' && ($r['json']['Version'] ?? '') === '4.8.0', 'Emby authenticated System/Info', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/1/Views', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['Items'][0]['Id'] ?? '') === 'media', 'Emby user Views returns Media Library view', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/1/Items/Latest?Limit=1', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && count($r['json'] ?? []) === 1, 'Emby Items/Latest honors Limit', $r['json'] ?? $r['body']);
 $r = ereq('GET', $base . '/@emby/Items?api_key=' . rawurlencode($embyToken));
 $items = $r['json']['Items'] ?? [];
 $movie = null;

@@ -180,11 +180,35 @@ final class EmbyController
             }
             return $this->json(200, $rows);
         }
+        if ($lower === '/system/info' && $method === 'GET') {
+            return $this->json(200, [
+                'ServerName' => $this->app->settings->get('site_title') ?: 'OpenList',
+                'Version' => '4.8.0',
+                'ProductName' => 'Emby Server',
+                'Id' => self::SERVER_ID,
+                'StartupWizardCompleted' => true,
+                'OperatingSystem' => PHP_OS_FAMILY,
+                'LocalAddress' => $this->app->apiUrl($request),
+            ]);
+        }
         $user = $this->authUser($request);
         if ($user === null) {
             return $this->err(401, 'Access token is invalid or expired');
         }
         $media = new MediaService($this->app);
+
+        if (preg_match('#^/users/(\d+)/views$#i', $sub, $m) && $method === 'GET') {
+            return $this->json(200, [
+                'Items' => [['Id' => 'media', 'Name' => 'Media Library', 'CollectionType' => 'mixed', 'ServerId' => self::SERVER_ID]],
+                'TotalRecordCount' => 1,
+                'StartIndex' => 0,
+            ]);
+        }
+        if (preg_match('#^/users/(\d+)/items/latest$#i', $sub, $m) && $method === 'GET') {
+            $limit = max(1, min(100, $request->int('Limit', 20)));
+            $res = $media->items(null, 1, $limit, '', 0, '');
+            return $this->json(200, array_map(fn (array $it): array => $this->embyItem($it), $res['content']));
+        }
 
         if (preg_match('#^/users/(\d+)$#i', $sub, $m) && $method === 'GET') {
             $u = $this->app->store->userById((int) $m[1]);
