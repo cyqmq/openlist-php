@@ -115,8 +115,8 @@ final class SubsonicController
             'parent' => $albumId,
             'isDir' => false,
             'title' => (string) ($item['title'] !== '' ? $item['title'] : $item['file_name']),
-            'album' => Path::base($folder) ?: 'Unknown',
-            'artist' => Path::base(Path::dir($folder)) ?: 'Unknown',
+            'album' => (string) (($item['album'] ?? '') !== '' ? $item['album'] : (Path::base($folder) ?: 'Unknown')),
+            'artist' => (string) (($item['artist'] ?? '') !== '' ? $item['artist'] : (Path::base(Path::dir($folder)) ?: 'Unknown')),
             'albumId' => $albumId,
             'artistId' => (string) sprintf('%u', crc32(Path::dir($folder))),
             'type' => 'music',
@@ -139,7 +139,8 @@ final class SubsonicController
             $folder = (string) $item['folder_path'];
             $id = (string) sprintf('%u', crc32($folder));
             if (!isset($albums[$id])) {
-                $albums[$id] = ['name' => Path::base($folder) ?: 'Unknown', 'artist' => Path::base(Path::dir($folder)) ?: 'Unknown', 'songs' => []];
+                $song0 = $this->song($item);
+                $albums[$id] = ['name' => $song0['album'], 'artist' => $song0['artist'], 'songs' => []];
             }
             $albums[$id]['songs'][] = $this->song($item);
         }

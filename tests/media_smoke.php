@@ -81,7 +81,15 @@ file_put_contents($fixture . '/video/movie.mp4', 'fake mp4 video data');
 file_put_contents($fixture . '/video/sample.MKV', 'fake mkv video data');
 file_put_contents($fixture . '/video/notes.txt', 'not a video');
 file_put_contents($fixture . '/video/movie.nfo', '<?xml version="1.0" encoding="UTF-8"?><movie><title>Scraped Movie</title><plot>Plot here</plot><year>2024</year><rating>7.5</rating></movie>');
-file_put_contents($fixture . '/music/song.mp3', 'fake mp3 audio data');
+function mid3frame(string $id, string $text): string
+{
+    $payload = "\x03" . $text;
+    return $id . pack('N', strlen($payload)) . "\x00\x00" . $payload;
+}
+$frames = mid3frame('TIT2', 'Song Title') . mid3frame('TPE1', 'Song Artist') . mid3frame('TALB', 'Song Album');
+$sz = strlen($frames);
+$id3header = 'ID3' . "\x03\x00\x00" . chr(($sz >> 21) & 0x7F) . chr(($sz >> 14) & 0x7F) . chr(($sz >> 7) & 0x7F) . chr($sz & 0x7F);
+file_put_contents($fixture . '/music/song.mp3', $id3header . $frames . 'fake mp3 audio data');
 file_put_contents($fixture . '/music/cover.jpg', 'fake image inside music dir');
 file_put_contents($fixture . '/images/photo.png', 'fake png image');
 file_put_contents($fixture . '/books/book.epub', 'fake epub book');
@@ -212,6 +220,16 @@ $r = mapi('POST', '/api/admin/media/scan/start', []);
 mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['paths'] ?? -1) === 2 && ($r['json']['data']['total'] ?? -1) === 3, 'scan all rescans video + music (cover.jpg ignored for music)', $r['json'] ?? $r['body']);
 $r = mapi('GET', '/api/fs/media/list?media_type=music');
 mcheck(array_column($r['json']['data']['content'] ?? [], 'file_name') === ['song.mp3'], 'music list contains only song.mp3', $r['json'] ?? $r['body']);
+
+$r = mapi('POST', '/api/admin/media/scrape/start', ['media_type' => 'music']);
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['total'] ?? -1) === 1 && ($r['json']['data']['scraped'] ?? -1) === 1, 'music scrape reads ID3v2 tags', $r['json'] ?? $r['body']);
+$r = mapi('GET', '/api/fs/media/list?media_type=music');
+$songItem = $r['json']['data']['content'][0] ?? [];
+mcheck(($songItem['title'] ?? '') === 'Song Title' && ($songItem['artist'] ?? '') === 'Song Artist' && ($songItem['album'] ?? '') === 'Song Album', 'ID3 title/artist/album exposed on music item', $songItem);
+$songId2 = (int) ($songItem['id'] ?? 0);
+$r = mapi('POST', '/api/admin/media/clear_scrape', ['media_type' => 'music']);
+$r2 = mapi('GET', '/api/fs/media/item/' . $songId2);
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r2['json']['data']['title'] ?? '') === 'song' && ($r2['json']['data']['artist'] ?? 'x') === '' && ($r2['json']['data']['album'] ?? 'x') === '', 'clear_scrape resets music ID3 metadata', $r2['json'] ?? $r2['body']);
 
 $r = mapi('POST', '/api/admin/media/items/update', ['id' => $videoId, 'hidden' => true, 'scraped_name' => 'Hidden Movie']);
 mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['hidden'] ?? false) === true && ($r['json']['data']['scraped_name'] ?? '') === 'Hidden Movie', 'admin item update sets hidden/title', $r['json'] ?? $r['body']);

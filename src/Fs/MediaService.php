@@ -64,6 +64,8 @@ final class MediaService
             "year" INTEGER DEFAULT 0,
             "rating" REAL DEFAULT 0,
             "poster" TEXT DEFAULT \'\',
+            "artist" TEXT DEFAULT \'\',
+            "album" TEXT DEFAULT \'\',
             "full_path" TEXT NOT NULL UNIQUE,
             "folder_path" TEXT NOT NULL,
             "modified" INTEGER DEFAULT 0,
@@ -76,7 +78,7 @@ final class MediaService
         foreach ($this->pdo->query('PRAGMA table_info("' . $p . 'media_items")')->fetchAll() as $ci) {
             $cols[(string) $ci['name']] = true;
         }
-        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0', 'poster' => "TEXT DEFAULT ''"] as $col => $decl) {
+        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0', 'poster' => "TEXT DEFAULT ''", 'artist' => "TEXT DEFAULT ''", 'album' => "TEXT DEFAULT ''"] as $col => $decl) {
             if (!isset($cols[$col])) {
                 try {
                     $this->pdo->exec('ALTER TABLE "' . $p . 'media_items" ADD COLUMN "' . $col . '" ' . $decl);
@@ -135,6 +137,8 @@ final class MediaService
             'year' => (int) ($r['year'] ?? 0),
             'rating' => (float) ($r['rating'] ?? 0),
             'poster' => (string) ($r['poster'] ?? ''),
+            'artist' => (string) ($r['artist'] ?? ''),
+            'album' => (string) ($r['album'] ?? ''),
             'full_path' => (string) $r['full_path'],
             'folder_path' => (string) $r['folder_path'],
             'modified' => Util::rfc3339((int) ($r['modified'] ?? 0)),
@@ -428,7 +432,7 @@ final class MediaService
     {
         $items = $this->items($mediaType !== null && $mediaType !== '' ? $mediaType : null, 1, 200, '', $scanPathId, '', true)['content'];
         $scraped = 0;
-        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "poster" = ?, "updated_at" = ? WHERE "id" = ?');
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "poster" = ?, "artist" = ?, "album" = ?, "updated_at" = ? WHERE "id" = ?');
         $tmdbKey = trim($this->app->settings->get('media_tmdb_key', ''));
         foreach ($items as $item) {
             $full = (string) $item['full_path'];
@@ -437,6 +441,7 @@ final class MediaService
             $title = $desc = $poster = '';
             $year = 0;
             $rating = 0.0;
+            $artist = $album = '';
             $scrapedAny = false;
             if ($raw !== null && trim($raw) !== '') {
                 $prev = libxml_use_internal_errors(true);
@@ -463,6 +468,18 @@ final class MediaService
                     $scrapedAny = ($title !== '' || $desc !== '' || $year > 0 || $rating > 0.0);
                 }
             }
+            if (!$scrapedAny && ($item['media_type'] ?? '') === 'music' && $raw === null) {
+                $tags = $this->readId3Tags($full);
+                if ($tags !== null) {
+                    $title = $tags['title'];
+                    $artist = $tags['artist'];
+                    $album = $tags['album'];
+                    if ($title === '') {
+                        $title = (string) $item['title'];
+                    }
+                    $scrapedAny = $title !== '' || $artist !== '' || $album !== '';
+                }
+            }
             if (!$scrapedAny && $tmdbKey !== '' && ($item['media_type'] ?? '') === 'video') {
                 $tmdb = $this->fetchTmdb((string) $item['title'], $tmdbKey);
                 if ($tmdb !== null) {
@@ -480,12 +497,60 @@ final class MediaService
             if ($title === '') {
                 $title = (string) $item['title'];
             }
-            $upd->execute([$title, $desc, $year, $rating, $poster, time(), (int) $item['id']]);
+            $upd->execute([$title, $desc, $year, $rating, $poster, $artist, $album, time(), (int) $item['id']]);
             $scraped++;
         }
         $res = ['total' => count($items), 'scraped' => $scraped];
         $this->app->settings->set('media_scrape_stats', (string) json_encode($res + ['updated_at' => time()]));
         return $res;
+    }
+
+    /**
+     * Read ID3v2.3/2.4 text frames (TIT2/TPE1/TALB) from an audio file.
+     *
+     * @return array{title:string,artist:string,album:string}|null
+     */
+    private function readId3Tags(string $path): ?array
+    {
+        $data = $this->readVirtualFile($path);
+        if ($data === null || strlen($data) < 10 || substr($data, 0, 3) !== 'ID3') {
+            return null;
+        }
+        $ver = ord($data[3]);
+        if ($ver !== 3 && $ver !== 4) {
+            return null;
+        }
+        $size = ((ord($data[6]) & 0x7F) << 21) | ((ord($data[7]) & 0x7F) << 14) | ((ord($data[8]) & 0x7F) << 7) | (ord($data[9]) & 0x7F);
+        $end = min(strlen($data), 10 + $size);
+        $pos = 10;
+        $tags = ['title' => '', 'artist' => '', 'album' => ''];
+        $wanted = ['TIT2' => 'title', 'TPE1' => 'artist', 'TALB' => 'album'];
+        while ($pos + 10 <= $end) {
+            $id = substr($data, $pos, 4);
+            if ($id === "\0\0\0\0") {
+                break;
+            }
+            if ($ver === 4) {
+                $len = ((ord($data[$pos + 4]) & 0x7F) << 21) | ((ord($data[$pos + 5]) & 0x7F) << 14) | ((ord($data[$pos + 6]) & 0x7F) << 7) | (ord($data[$pos + 7]) & 0x7F);
+            } else {
+                $len = unpack('N', substr($data, $pos + 4, 4))[1] ?? 0;
+            }
+            $pos += 10;
+            if (isset($wanted[$id]) && $len > 0 && $pos + $len <= $end) {
+                $payload = substr($data, $pos, $len);
+                $enc = ord($payload[0]);
+                $text = substr($payload, 1);
+                if ($enc === 1 || $enc === 2) {
+                    $converted = @mb_convert_encoding($text, 'UTF-8', 'UTF-16');
+                    $text = $converted !== false ? $converted : $text;
+                } elseif ($enc === 0) {
+                    $text = @mb_convert_encoding($text, 'UTF-8', 'ISO-8859-1') ?: $text;
+                }
+                $tags[$wanted[$id]] = trim(str_replace("\0", '', $text));
+            }
+            $pos += $len;
+        }
+        return ($tags['title'] !== '' || $tags['artist'] !== '' || $tags['album'] !== '') ? $tags : null;
     }
 
     /**
@@ -545,7 +610,7 @@ final class MediaService
             $st->execute([$type]);
             $rows = $st->fetchAll();
         }
-        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = \'\', "year" = 0, "rating" = 0, "poster" = \'\', "updated_at" = ? WHERE "id" = ?');
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = \'\', "year" = 0, "rating" = 0, "poster" = \'\', "artist" = \'\', "album" = \'\', "updated_at" = ? WHERE "id" = ?');
         foreach ($rows as $r) {
             $upd->execute([(string) preg_replace('/\.[^.]+$/', '', (string) $r['file_name']), time(), (int) $r['id']]);
         }
