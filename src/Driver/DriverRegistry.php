@@ -20,6 +20,7 @@ final class DriverRegistry
         'S3' => S3Driver::class,
         'YandexDisk' => YandexDiskDriver::class,
         'Onedrive' => OneDriveDriver::class,
+        'Cloudreve' => CloudreveDriver::class,
     ];
 
     /** @return array<int,string> */
