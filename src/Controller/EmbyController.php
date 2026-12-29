@@ -263,6 +263,27 @@ final class EmbyController
             $media->saveProgress((int) $m[1], (int) $m[2], 0, true);
             return new Response();
         }
+        if (preg_match('#^/users/(\d+)/items/resume$#i', $sub, $m) && $method === 'GET') {
+            $rows = $media->resumeItems((int) $m[1]);
+            $items = array_map(fn (array $it): array => $this->embyItem($it), $rows);
+            return $this->json(200, ['Items' => $items, 'TotalRecordCount' => count($items), 'StartIndex' => 0]);
+        }
+        if (preg_match('#^/users/(\d+)/items/(\d+)$#i', $sub, $m) && $method === 'GET') {
+            $item = $media->item((int) $m[2]);
+            if ($item === null || $item['hidden']) {
+                return $this->err(404, 'Item not found');
+            }
+            return $this->json(200, $this->embyItem($item));
+        }
+        if (preg_match('#^/users/(\d+)/favoriteitems/(\d+)$#i', $sub, $m)) {
+            $item = $media->item((int) $m[2]);
+            if ($item === null) {
+                return $this->err(404, 'Item not found');
+            }
+            $fav = $method !== 'DELETE';
+            $data = $media->setFavorite((int) $m[1], (int) $m[2], $fav);
+            return $this->json(200, ['IsFavorite' => $data['is_favorite'], 'PlaybackPositionTicks' => $data['playback_position_ticks'], 'Played' => $data['played']]);
+        }
         return $this->err(404, 'Not found: ' . $sub);
     }
 }

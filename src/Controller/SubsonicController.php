@@ -255,7 +255,23 @@ final class SubsonicController
             $songs = array_map(fn (array $it): array => $this->song($it), $media->favoriteItems($uid));
             return $this->respond(['starred2' => ['artist' => [], 'album' => [], 'song' => $songs], 'starred' => ['artist' => [], 'album' => [], 'song' => $songs]], $request);
         }
-        if ($endpoint === 'getscannstatus' || $endpoint === 'getscanstatus') {
+        if ($endpoint === 'getrandomsongs') {
+            $limit = max(1, min(200, (int) $request->int('limit', 10)));
+            $all = $media->items('music', 1, 500, '', 0, '')['content'];
+            shuffle($all);
+            $songs = array_map(fn (array $it): array => $this->song($it), array_slice($all, 0, $limit));
+            return $this->respond(['randomSongs' => ['song' => $songs]], $request);
+        }
+        if ($endpoint === 'getmusicdirectory') {
+            $id = $request->str('id');
+            $albums = $this->musicAlbums();
+            if (!isset($albums[$id])) {
+                return $this->error(70, 'Directory not found', $request);
+            }
+            $a = $albums[$id];
+            return $this->respond(['directory' => ['id' => $id, 'name' => $a['name'], 'child' => $a['songs']]], $request);
+        }
+        if ($endpoint === 'getscanstatus') {
             return $this->respond(['scanStatus' => ['scanning' => false, 'count' => $media->countItems('music')]], $request);
         }
         if ($endpoint === 'startscan') {

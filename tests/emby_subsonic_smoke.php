@@ -162,6 +162,7 @@ echeck(($r['json']['subsonic-response']['status'] ?? '') === 'failed' && ($r['js
 
 $r = ereq('GET', $base . '/@rest/getAlbumList2.view?' . $q);
 $albums = $r['json']['subsonic-response']['albumList2']['album'] ?? [];
+$albumId = (string) ($albums[0]['id'] ?? '');
 echeck(($r['json']['subsonic-response']['status'] ?? '') === 'ok' && count($albums) === 1 && ($albums[0]['name'] ?? '') === 'music' && ($albums[0]['songCount'] ?? 0) === 1, 'Subsonic getAlbumList2 groups music items by folder', $r['json'] ?? $r['body']);
 $r = ereq('GET', $base . '/@rest/getArtists.view?' . $q);
 echeck(($r['json']['subsonic-response']['artists']['index'][0]['name'] ?? '') === '#', 'Subsonic getArtists returns index', $r['json'] ?? $r['body']);
@@ -182,6 +183,20 @@ $r = ereq('GET', $base . '/@rest/scrobble.view?' . $q . '&id=' . $songId . '&sub
 echeck(($r['json']['subsonic-response']['status'] ?? '') === 'ok', 'Subsonic scrobble recorded', $r['json'] ?? $r['body']);
 $r = ereq('GET', $base . '/@rest/getScanStatus.view?' . $q);
 echeck(($r['json']['subsonic-response']['scanStatus']['count'] ?? -1) === 1, 'Subsonic getScanStatus returns media count', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@rest/getRandomSongs.view?' . $q . '&limit=5&size=5');
+echeck(count($r['json']['subsonic-response']['randomSongs']['song'] ?? []) === 1 && ($r['json']['subsonic-response']['randomSongs']['song'][0]['title'] ?? '') === 'song', 'Subsonic getRandomSongs returns songs', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@rest/getMusicDirectory.view?' . $q . '&id=' . rawurlencode($albumId));
+echeck(($r['json']['subsonic-response']['directory']['name'] ?? '') === 'music' && count($r['json']['subsonic-response']['directory']['child'] ?? []) === 1, 'Subsonic getMusicDirectory lists album songs', $r['json'] ?? $r['body']);
+
+echo "== Emby resume / favorites ==\n";
+$r = ereq('POST', $base . '/@emby/Users/1/PlayingItems/' . $movieId . '?api_key=' . rawurlencode($embyToken), ['PositionTicks' => 1234]);
+echeck($r['status'] === 200, 'Emby PlayingItems saves playback position', $r['status']);
+$r = ereq('GET', $base . '/@emby/Users/1/Items/Resume?api_key=' . rawurlencode($embyToken));
+echeck($r['status'] === 200 && count($r['json']['Items'] ?? []) === 1 && ($r['json']['Items'][0]['Id'] ?? '') === $movieId, 'Emby Resume lists in-progress item', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Users/1/FavoriteItems/' . $movieId . '?api_key=' . rawurlencode($embyToken));
+echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? false) === true, 'Emby FavoriteItems marks item favorite', $r['json'] ?? $r['body']);
+$r = ereq('DELETE', $base . '/@emby/Users/1/FavoriteItems/' . $movieId . '?api_key=' . rawurlencode($embyToken));
+echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? true) === false, 'Emby DELETE FavoriteItems removes favorite', $r['json'] ?? $r['body']);
 
 // Cleanup
 eapi('POST', '/api/admin/media/scan_paths/clear');
