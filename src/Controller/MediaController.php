@@ -361,6 +361,33 @@ final class MediaController
         $this->app->fs->rawMakeDir($path);
     }
 
+    /** POST /api/admin/media/scrape/start */
+    public function scrapeStart(Request $request): Response
+    {
+        $type = $request->str('media_type');
+        $res = $this->service()->scrape($type !== '' ? $type : null, $request->int('scan_path_id', 0));
+        return Response::json($res);
+    }
+
+    /** GET /api/admin/media/scrape/stats */
+    public function scrapeStats(Request $request): Response
+    {
+        $raw = $this->app->settings->get('media_scrape_stats', '');
+        $d = $raw !== '' ? json_decode($raw, true) : null;
+        if (!is_array($d)) {
+            $d = ['total' => $this->service()->countItems(null), 'scraped' => 0];
+        }
+        return Response::json($d);
+    }
+
+    /** POST /api/admin/media/clear_scrape */
+    public function clearScrape(Request $request): Response
+    {
+        $type = $request->str('media_type');
+        $this->service()->clearScrape($type !== '' ? $type : null);
+        return Response::json(null);
+    }
+
     /** POST /api/admin/media/strm/generate */
     public function generateStrm(Request $request): Response
     {

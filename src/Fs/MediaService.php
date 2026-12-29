@@ -60,6 +60,9 @@ final class MediaService
             "mime_type" TEXT DEFAULT \'\',
             "hidden" INTEGER DEFAULT 0,
             "title" TEXT DEFAULT \'\',
+            "description" TEXT DEFAULT \'\',
+            "year" INTEGER DEFAULT 0,
+            "rating" REAL DEFAULT 0,
             "full_path" TEXT NOT NULL UNIQUE,
             "folder_path" TEXT NOT NULL,
             "modified" INTEGER DEFAULT 0,
@@ -67,6 +70,19 @@ final class MediaService
             "updated_at" INTEGER
         )');
         $this->pdo->exec('CREATE INDEX IF NOT EXISTS "idx_' . $p . 'media_items_type" ON "' . $p . 'media_items"("media_type", "folder_path")');
+        // Additive columns for databases created by earlier PHP builds.
+        $cols = [];
+        foreach ($this->pdo->query('PRAGMA table_info("' . $p . 'media_items")')->fetchAll() as $ci) {
+            $cols[(string) $ci['name']] = true;
+        }
+        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0'] as $col => $decl) {
+            if (!isset($cols[$col])) {
+                try {
+                    $this->pdo->exec('ALTER TABLE "' . $p . 'media_items" ADD COLUMN "' . $col . '" ' . $decl);
+                } catch (\Throwable) {
+                }
+            }
+        }
         $this->pdo->exec('CREATE TABLE IF NOT EXISTS "' . $p . 'media_user_data" (
             "user_id" INTEGER NOT NULL,
             "item_id" INTEGER NOT NULL,
@@ -114,6 +130,9 @@ final class MediaService
             'hidden' => (bool) $r['hidden'],
             'scraped_name' => (string) ($r['title'] ?? ''),
             'title' => (string) ($r['title'] ?? ''),
+            'description' => (string) ($r['description'] ?? ''),
+            'year' => (int) ($r['year'] ?? 0),
+            'rating' => (float) ($r['rating'] ?? 0),
             'full_path' => (string) $r['full_path'],
             'folder_path' => (string) $r['folder_path'],
             'modified' => Util::rfc3339((int) ($r['modified'] ?? 0)),
@@ -369,6 +388,105 @@ final class MediaService
         $st = $this->pdo->prepare($sql);
         $st->execute($params);
         return array_map(static fn (array $r): array => ['path' => (string) $r['folder_path'], 'count' => (int) $r['c']], $st->fetchAll());
+    }
+
+    private function readVirtualFile(string $path): ?string
+    {
+        try {
+            [$link] = $this->app->fs->rawLink($path, []);
+        } catch (\Throwable) {
+            return null;
+        }
+        $kind = (string) ($link['kind'] ?? '');
+        if ($kind === 'local' && isset($link['path']) && is_file((string) $link['path'])) {
+            return (string) @file_get_contents((string) $link['path']);
+        }
+        $url = (string) ($link['url'] ?? '');
+        if ($url === '' || !function_exists('curl_init')) {
+            return null;
+        }
+        $ch = curl_init($url);
+        $headers = [];
+        foreach ((array) ($link['headers'] ?? []) as $k => $v) {
+            $headers[] = $k . ': ' . $v;
+        }
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => true, CURLOPT_TIMEOUT => 20, CURLOPT_HTTPHEADER => $headers]);
+        $out = curl_exec($ch);
+        curl_close($ch);
+        return $out === false ? null : (string) $out;
+    }
+
+    /**
+     * Local NFO scraping: read sidecar <name>.nfo next to each media file and
+     * update title/description/year/rating. Online metadata providers are not used.
+     *
+     * @return array{total:int,scraped:int}
+     */
+    public function scrape(?string $mediaType = null, int $scanPathId = 0): array
+    {
+        $items = $this->items($mediaType !== null && $mediaType !== '' ? $mediaType : null, 1, 200, '', $scanPathId, '', true)['content'];
+        $scraped = 0;
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "updated_at" = ? WHERE "id" = ?');
+        foreach ($items as $item) {
+            $full = (string) $item['full_path'];
+            $nfoPath = Path::join(Path::dir($full), pathinfo((string) $item['file_name'], PATHINFO_FILENAME) . '.nfo');
+            $raw = $this->readVirtualFile($nfoPath);
+            if ($raw === null || trim($raw) === '') {
+                continue;
+            }
+            $title = $desc = '';
+            $year = 0;
+            $rating = 0.0;
+            $prev = libxml_use_internal_errors(true);
+            $dom = new \DOMDocument();
+            $ok = $dom->loadXML($raw, LIBXML_NONET);
+            libxml_clear_errors();
+            libxml_use_internal_errors($prev);
+            if ($ok) {
+                $xp = new \DOMXPath($dom);
+                $get = static function (string $name) use ($xp): string {
+                    $n = $xp->query('//*[local-name()="' . $name . '"]');
+                    return $n !== false && $n->length > 0 ? trim($n->item(0)->textContent) : '';
+                };
+                $title = $get('title');
+                $desc = $get('plot') !== '' ? $get('plot') : $get('outline');
+                $y = $get('year');
+                if ($y !== '' && is_numeric($y)) {
+                    $year = (int) $y;
+                }
+                $rt = $get('rating');
+                if ($rt !== '' && is_numeric($rt)) {
+                    $rating = (float) $rt;
+                }
+            }
+            if ($title === '' && $desc === '' && $year === 0 && $rating === 0.0) {
+                continue;
+            }
+            if ($title === '') {
+                $title = (string) $item['title'];
+            }
+            $upd->execute([$title, $desc, $year, $rating, time(), (int) $item['id']]);
+            $scraped++;
+        }
+        $res = ['total' => count($items), 'scraped' => $scraped];
+        $this->app->settings->set('media_scrape_stats', (string) json_encode($res + ['updated_at' => time()]));
+        return $res;
+    }
+
+    public function clearScrape(?string $mediaType = null): void
+    {
+        $type = $mediaType !== null && $mediaType !== '' ? $mediaType : null;
+        if ($type === null) {
+            $rows = $this->pdo->query('SELECT "id","file_name" FROM "' . $this->p . 'media_items"')->fetchAll();
+        } else {
+            $st = $this->pdo->prepare('SELECT "id","file_name" FROM "' . $this->p . 'media_items" WHERE "media_type" = ?');
+            $st->execute([$type]);
+            $rows = $st->fetchAll();
+        }
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = \'\', "year" = 0, "rating" = 0, "updated_at" = ? WHERE "id" = ?');
+        foreach ($rows as $r) {
+            $upd->execute([(string) preg_replace('/\.[^.]+$/', '', (string) $r['file_name']), time(), (int) $r['id']]);
+        }
     }
 
     // ------------------------------------------------------------------

@@ -259,6 +259,9 @@ final class App
             '/api/admin/media/items/delete' => [['POST'], 'admin', MediaController::class . '::deleteItem'],
             '/api/admin/media/clear' => [['POST'], 'admin', MediaController::class . '::clearItems'],
             '/api/admin/media/strm/generate' => [['POST'], 'admin', MediaController::class . '::generateStrm'],
+            '/api/admin/media/scrape/start' => [['POST'], 'admin', MediaController::class . '::scrapeStart'],
+            '/api/admin/media/scrape/stats' => [['GET', 'POST'], 'admin', MediaController::class . '::scrapeStats'],
+            '/api/admin/media/clear_scrape' => [['POST'], 'admin', MediaController::class . '::clearScrape'],
         ];
     }
 

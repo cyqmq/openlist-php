@@ -80,6 +80,7 @@ mkdir($fixture . '/books', 0777, true);
 file_put_contents($fixture . '/video/movie.mp4', 'fake mp4 video data');
 file_put_contents($fixture . '/video/sample.MKV', 'fake mkv video data');
 file_put_contents($fixture . '/video/notes.txt', 'not a video');
+file_put_contents($fixture . '/video/movie.nfo', '<?xml version="1.0" encoding="UTF-8"?><movie><title>Scraped Movie</title><plot>Plot here</plot><year>2024</year><rating>7.5</rating></movie>');
 file_put_contents($fixture . '/music/song.mp3', 'fake mp3 audio data');
 file_put_contents($fixture . '/music/cover.jpg', 'fake image inside music dir');
 file_put_contents($fixture . '/images/photo.png', 'fake png image');
@@ -176,6 +177,17 @@ mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['written'] ?? -1
 
 $r = mreq('GET', $base . '/api/public/media_status');
 mcheck(($r['json']['data']['strm_path'] ?? '') === '/media/strmout' && ($r['json']['data']['strm_same_dir'] ?? true) === false, 'media_status reflects STRM settings', $r['json'] ?? $r['body']);
+
+echo "== Local NFO scrape ==\n";
+$r = mapi('POST', '/api/admin/media/scrape/start', ['media_type' => 'video']);
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['total'] ?? -1) === 2 && ($r['json']['data']['scraped'] ?? -1) === 1, 'scrape reads sidecar .nfo and counts matched items', $r['json'] ?? $r['body']);
+$r = mapi('GET', '/api/fs/media/item/' . $videoId);
+mcheck(($r['json']['data']['title'] ?? '') === 'Scraped Movie' && ($r['json']['data']['scraped_name'] ?? '') === 'Scraped Movie' && ($r['json']['data']['description'] ?? '') === 'Plot here' && (int) ($r['json']['data']['year'] ?? 0) === 2024 && (float) ($r['json']['data']['rating'] ?? 0) === 7.5, 'scraped title/description/year/rating exposed by media item', $r['json'] ?? $r['body']);
+$r = mapi('GET', '/api/admin/media/scrape/stats');
+mcheck(($r['json']['data']['total'] ?? -1) === 2 && ($r['json']['data']['scraped'] ?? -1) === 1, 'scrape stats persisted', $r['json'] ?? $r['body']);
+$r = mapi('POST', '/api/admin/media/clear_scrape', ['media_type' => 'video']);
+$r2 = mapi('GET', '/api/fs/media/item/' . $videoId);
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r2['json']['data']['title'] ?? '') === 'movie' && ($r2['json']['data']['description'] ?? 'x') === '' && (int) ($r2['json']['data']['year'] ?? -1) === 0, 'clear_scrape resets scraped fields back to filename stem', $r2['json'] ?? $r2['body']);
 
 echo "== Progress / favorites / resume ==\n";
 $r = mapi('POST', '/api/fs/media/progress', ['item_id' => $videoId, 'playback_position_ticks' => 500]);
