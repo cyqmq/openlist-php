@@ -16,6 +16,7 @@ final class DriverRegistry
         'Local' => LocalDriver::class,
         'Alias' => AliasDriver::class,
         'WebDav' => WebDavDriver::class,
+        'AList V3' => AlistV3Driver::class,
     ];
 
     /** @return array<int,string> */
