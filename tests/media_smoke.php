@@ -230,6 +230,8 @@ $songId2 = (int) ($songItem['id'] ?? 0);
 $r = mapi('POST', '/api/admin/media/clear_scrape', ['media_type' => 'music']);
 $r2 = mapi('GET', '/api/fs/media/item/' . $songId2);
 mcheck(($r['json']['code'] ?? 0) === 200 && ($r2['json']['data']['title'] ?? '') === 'song' && ($r2['json']['data']['artist'] ?? 'x') === '' && ($r2['json']['data']['album'] ?? 'x') === '', 'clear_scrape resets music ID3 metadata', $r2['json'] ?? $r2['body']);
+$r = mapi('GET', '/api/admin/media/export');
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['version'] ?? 0) === 1 && count($r['json']['data']['scan_paths'] ?? []) === 2 && count($r['json']['data']['items'] ?? []) === 3, 'admin media export returns scan paths and items', $r['json'] ?? $r['body']);
 
 $r = mapi('POST', '/api/admin/media/items/update', ['id' => $videoId, 'hidden' => true, 'scraped_name' => 'Hidden Movie']);
 mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['hidden'] ?? false) === true && ($r['json']['data']['scraped_name'] ?? '') === 'Hidden Movie', 'admin item update sets hidden/title', $r['json'] ?? $r['body']);
@@ -245,6 +247,11 @@ mcheck(($r['json']['data']['total'] ?? -1) === 1 && ($r['json']['data']['content
 $r = mapi('POST', '/api/admin/media/scan_paths/delete', ['id' => $mPath]);
 $r = mapi('GET', '/api/fs/media/list?media_type=music');
 mcheck(($r['json']['data']['total'] ?? -1) === 0, 'deleting scan path deletes its items', $r['json'] ?? $r['body']);
+
+@unlink($fixture . '/video/sample.MKV');
+$r = mapi('POST', '/api/admin/media/delete_invalid');
+$r2 = mapi('GET', '/api/fs/media/list?media_type=video');
+mcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['deleted'] ?? -1) === 1 && ($r2['json']['data']['total'] ?? -1) === 0, 'delete_invalid removes items whose backing file disappeared', $r['json'] ?? $r['body']);
 
 mapi('POST', '/api/admin/media/scan_paths/clear');
 mapi('POST', '/api/admin/media/clear');

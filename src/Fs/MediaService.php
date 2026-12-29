@@ -381,6 +381,37 @@ final class MediaService
         $this->pdo->prepare('DELETE FROM "' . $this->p . 'media_user_data" WHERE "item_id" = ?')->execute([$id]);
     }
 
+    /** Remove media items whose backing file no longer exists. */
+    public function deleteInvalid(): int
+    {
+        $rows = $this->pdo->query('SELECT "id","full_path" FROM "' . $this->p . 'media_items"')->fetchAll();
+        $deleted = 0;
+        foreach ($rows as $row) {
+            $exists = false;
+            try {
+                $this->app->fs->rawGet((string) $row['full_path']);
+                $exists = true;
+            } catch (\Throwable) {
+            }
+            if (!$exists) {
+                $this->deleteItem((int) $row['id']);
+                $deleted++;
+            }
+        }
+        return $deleted;
+    }
+
+    /** @return array<string,mixed> */
+    public function exportData(): array
+    {
+        $rows = [];
+        $st = $this->pdo->query('SELECT * FROM "' . $this->p . 'media_items" ORDER BY "id" ASC');
+        foreach ($st->fetchAll() as $r) {
+            $rows[] = $this->formatItem($r);
+        }
+        return ['version' => 1, 'export_at' => Util::rfc3339(time()), 'scan_paths' => $this->scanPaths(), 'items' => $rows];
+    }
+
     /** @return array<int,array{path:string,count:int}> */
     public function folders(?string $mediaType = null): array
     {

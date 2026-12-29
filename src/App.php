@@ -262,6 +262,8 @@ final class App
             '/api/admin/media/scrape/start' => [['POST'], 'admin', MediaController::class . '::scrapeStart'],
             '/api/admin/media/scrape/stats' => [['GET', 'POST'], 'admin', MediaController::class . '::scrapeStats'],
             '/api/admin/media/clear_scrape' => [['POST'], 'admin', MediaController::class . '::clearScrape'],
+            '/api/admin/media/delete_invalid' => [['POST'], 'admin', MediaController::class . '::deleteInvalid'],
+            '/api/admin/media/export' => [['GET'], 'admin', MediaController::class . '::exportData'],
         ];
     }
 

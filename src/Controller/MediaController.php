@@ -388,6 +388,18 @@ final class MediaController
         return Response::json(null);
     }
 
+    /** POST /api/admin/media/delete_invalid */
+    public function deleteInvalid(Request $request): Response
+    {
+        return Response::json(['deleted' => $this->service()->deleteInvalid()]);
+    }
+
+    /** GET /api/admin/media/export */
+    public function exportData(Request $request): Response
+    {
+        return Response::json($this->service()->exportData());
+    }
+
     /** POST /api/admin/media/strm/generate */
     public function generateStrm(Request $request): Response
     {
