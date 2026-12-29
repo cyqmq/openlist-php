@@ -190,5 +190,22 @@ try {
 }
 ucheck($threw, 'multi-file share root has no unwrap path');
 
+echo "== TOTP & QR ==\n";
+ucheck(\OpenList\Auth\Totp::code('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 59) === '287082', 'TOTP matches RFC 6238 SHA1 test vector (t=59 -> 287082)');
+ucheck(\OpenList\Auth\Totp::validate('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', '287082', 0, 59) === true, 'TOTP validate accepts exact code');
+ucheck(\OpenList\Auth\Totp::validate('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', '287082', 1, 89) === true, 'TOTP validate accepts previous step within window');
+ucheck(\OpenList\Auth\Totp::validate('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', '287082', 0, 90) === false, 'TOTP validate rejects code outside window');
+$sec = \OpenList\Auth\Totp::generateSecret();
+ucheck(strlen($sec) === 32 && preg_match('/^[A-Z2-7]+$/', $sec) === 1, 'TOTP generateSecret returns 32-char base32 secret', $sec);
+ucheck(\OpenList\Auth\Totp::base32Decode(\OpenList\Auth\Totp::base32Encode('hello world!')) === 'hello world!', 'base32 roundtrip');
+$uri = \OpenList\Auth\Totp::otpauthUrl($sec, 'admin');
+ucheck(str_starts_with($uri, 'otpauth://totp/OpenList:admin?secret=' . $sec . '&issuer=OpenList'), 'otpauth URL format');
+$m1 = \OpenList\Support\QrCode::matrix('hello');
+ucheck(count($m1) === 21 && count($m1[0]) === 21 && $m1[0][0] === 1 && $m1[0][6] === 1 && $m1[1][0] === 1, 'QR short text uses version 1 (21x21) with finder pattern');
+$m2 = \OpenList\Support\QrCode::matrix($uri);
+ucheck(count($m2) >= 21 && count($m2) === count($m2[0]), 'QR otpauth URI matrix is square and fits version table');
+$svg = \OpenList\Support\QrCode::svgDataUrl($uri);
+ucheck(str_starts_with($svg, 'data:image/svg+xml;base64,') && str_contains((string) base64_decode(substr($svg, 26)), '<svg'), 'QR SVG data URL');
+
 echo "\nResult: $passed passed, $failed failed\n";
 exit($failed === 0 ? 0 : 1);

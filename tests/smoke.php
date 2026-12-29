@@ -12,6 +12,8 @@ declare(strict_types=1);
  * The target instance must have been started from a fresh data directory.
  */
 
+require __DIR__ . '/../src/autoload.php';
+
 $base = rtrim($argv[1] ?? 'http://127.0.0.1:5245', '/');
 $adminPassword = $argv[2] ?? 'admin123';
 $fixture = $argv[3] ?? (sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'openlist-php-fixture');
@@ -515,6 +517,37 @@ $r = req('POST', $base . '/api/auth/login/hash', ['username' => 'alice', 'passwo
 $aliceToken = (string) ($r['json']['data']['token'] ?? '');
 check($aliceToken !== '', 'alice can log in', $r['json'] ?? $r['body']);
 $adminToken = $token;
+
+echo "== 2FA (TOTP) ==\n";
+$token = $aliceToken;
+$r = api('GET', '/api/auth/2fa/generate');
+$gen = $r['json']['data'] ?? [];
+$secret = (string) ($gen['secret'] ?? '');
+check(($r['json']['code'] ?? 0) === 200 && strlen($secret) === 32 && str_starts_with((string) ($gen['qr'] ?? ''), 'data:image/svg+xml;base64,'), 'GET /api/auth/2fa/generate returns QR data URL + base32 secret', $r['json'] ?? $r['body']);
+$r = api('POST', '/api/auth/2fa/verify', ['code' => '000000', 'secret' => $secret]);
+check(($r['json']['code'] ?? 0) === 400 && ($r['json']['message'] ?? '') === 'Invalid 2FA code', 'POST /api/auth/2fa/verify rejects wrong code', $r['json'] ?? $r['body']);
+$code = \OpenList\Auth\Totp::code($secret);
+$r = api('POST', '/api/auth/2fa/verify', ['code' => $code, 'secret' => $secret]);
+check(($r['json']['code'] ?? 0) === 200, 'POST /api/auth/2fa/verify accepts current TOTP and saves secret', $r['json'] ?? $r['body']);
+$r = req('POST', $base . '/api/auth/login/hash', ['username' => 'alice', 'password' => staticHash('alice123')]);
+check(($r['json']['code'] ?? 0) === 402 && ($r['json']['message'] ?? '') === 'Invalid 2FA code', 'login of 2FA-enabled user without otp_code -> 402', $r['json'] ?? $r['body']);
+$r = req('POST', $base . '/api/auth/login/hash', ['username' => 'alice', 'password' => staticHash('alice123'), 'otp_code' => '000000']);
+check(($r['json']['code'] ?? 0) === 402, 'login with wrong otp_code -> 402', $r['json'] ?? $r['body']);
+$r = req('POST', $base . '/api/auth/login/hash', ['username' => 'alice', 'password' => staticHash('alice123'), 'otp_code' => \OpenList\Auth\Totp::code($secret)]);
+$aliceOtpToken = (string) ($r['json']['data']['token'] ?? '');
+check(($r['json']['code'] ?? 0) === 200 && $aliceOtpToken !== '', 'login with valid otp_code succeeds', $r['json'] ?? $r['body']);
+$token = $adminToken;
+$aliceId = 0;
+foreach (api('GET', '/api/admin/user/list?page=1&per_page=0')['json']['data']['content'] ?? [] as $u) {
+    if (($u['username'] ?? '') === 'alice') {
+        $aliceId = (int) $u['id'];
+    }
+}
+$r = api('POST', '/api/admin/user/cancel_2fa?id=' . $aliceId);
+check(($r['json']['code'] ?? 0) === 200, 'POST /api/admin/user/cancel_2fa clears alice otp_secret', $r['json'] ?? $r['body']);
+$r = req('POST', $base . '/api/auth/login/hash', ['username' => 'alice', 'password' => staticHash('alice123')]);
+check(($r['json']['code'] ?? 0) === 200, 'login without otp_code works again after cancel_2fa', $r['json'] ?? $r['body']);
+$token = $adminToken;
 
 echo "== Meta & permissions ==\n";
 $r = api('POST', '/api/admin/meta/create', ['path' => '/local', 'password' => '', 'p_sub' => false, 'write' => true, 'w_sub' => true, 'hide' => '', 'h_sub' => false, 'readme' => '# Readme', 'r_sub' => true, 'header' => 'header', 'header_sub' => false, 'read_users' => [], 'write_users' => [], 'read_users_sub' => false, 'write_users_sub' => false]);

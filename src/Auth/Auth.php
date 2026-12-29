@@ -147,13 +147,10 @@ final class Auth
             throw new ApiException(Users::INVALID_USERNAME_OR_PASSWORD, 401);
         }
         if (($user['otp_secret'] ?? '') !== '') {
-            // TOTP verification is not implemented in the PHP port.
-            if ($otpCode === '') {
+            if (!Totp::validate((string) $user['otp_secret'], $otpCode)) {
                 $fail();
                 throw new ApiException(Users::INVALID_2FA_CODE, 402);
             }
-            $fail();
-            throw new ApiException('2FA is not supported by the PHP port', 402);
         }
         $token = $this->generateToken($user);
         $this->clearAttempts($ip);

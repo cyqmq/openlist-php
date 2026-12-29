@@ -14,7 +14,7 @@
 
 | 模块 | 内容 |
 | --- | --- |
-| 认证 | `POST /api/auth/login`、`POST /api/auth/login/hash`、`GET /api/auth/logout`、`GET /api/me`、`POST /api/me/update`；兼容 OpenList 的密码哈希（static hash + salt）、HS256 JWT、管理员 `token` 直通；登录失败限流（5 次 / 5 分钟）；登出吊销（`data/revoked_tokens.json`） |
+| 认证 | `POST /api/auth/login`、`POST /api/auth/login/hash`、`GET /api/auth/logout`、`GET /api/me`、`POST /api/me/update`；兼容 OpenList 的密码哈希（static hash + salt）、HS256 JWT、管理员 `token` 直通；登录失败限流（5 次 / 5 分钟）；登出吊销（`data/revoked_tokens.json`）；**2FA（TOTP，RFC 6238）**：`GET /api/auth/2fa/generate`（返回 SVG 二维码 data URL + base32 secret）、`POST /api/auth/2fa/verify`、登录时校验 `otp_code`（缺失/错误返回 402），管理员 `cancel_2fa` 可重置 |
 | 文件读取 | `fs/list`、`fs/get`、`fs/dirs`、`fs/search`（实时遍历，非索引）、`fs/link`（管理员）、`fs/other`（未实现占位） |
 | 文件写入 | `fs/mkdir`、`fs/rename`、`fs/move`、`fs/copy`、`fs/remove`、`fs/batch_rename`、`fs/regex_rename`、`fs/recursive_move`、`fs/remove_empty_directory`、`fs/put`（原始 PUT 上传）、`fs/form`（`multipart/form-data`，含对 `PUT` 的流式解析，官方前端即用此方式上传） |
 | 后台任务 | 新增 `x_php_tasks` 表 + `bin/worker.php` CLI worker（创建任务时自动拉起）；`/api/task/{upload,copy,move,offline_download,...}/*` 全部兼容接口（`undone`、`done`、`info`、`cancel`、`delete`、`retry`、`cancel_some`、`delete_some`、`retry_some`、`clear_done`、`clear_succeeded`、`retry_failed`）；`fs/move`、`fs/copy` 现在返回任务并异步执行，上传支持 `As-Task: true` |
@@ -25,7 +25,8 @@
 | 管理后台 | `admin/storage/*`（增删改查、启停、load_all）、`admin/user/*`、`admin/driver/list|names|info`、`admin/setting/list|get|save|default|delete|reset_token` |
 | 公共接口 | `/ping`、`/robots.txt`、`/manifest.json`、`/favicon.ico`、`api/public/settings`、`init_status`、`init/setup`、`offline_download_tools`（空列表）、`archive_extensions`（空列表）、`media_status`（禁用）、`plugins`（空列表）等 |
 | 前端 | 官方 OpenList-Frontend v4.2.10 构建产物；`index.html` 按 OpenList 的规则注入站点标题、图标、主色、`base_path`、自定义 head/body |
-| 驱动 | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（简化版：多路径 key 映射，读 `first` 策略、写第一个目标）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传） |
+| 驱动 | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（多路径 key 映射 + 冲突策略：读 `first/random/all`；写/上传 `disabled/first/deterministic/deterministic_or_all/all/all_strict`，上传另支持 `random/quota/quota_strict`；`file_consistency_check`/下载并发等高级项仍未生效）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传） |
+| 缓存 | 目录缓存（对 `no_cache=false` 的驱动生效，如 WebDav）：按 `cache_expiration`（分钟）与 `custom_cache_policies`（`pattern:minutes`，支持 `*`/`**`/`?`）缓存到 `data/cache/dir_*.json`；写操作自动清除对应存储缓存；`fs/list` 带 `refresh=true` 跳过缓存。链接缓存、缩略图仍未实现 |
 
 ### 数据层兼容性
 
@@ -165,7 +166,7 @@ server {
 {"paths":"docs:/local/subdir\nmedia:/webdav/videos"}
 ```
 
-Alias 驱动在 PHP 版中为**简化实现**：仅支持 `first` 冲突策略（读第一个可用目标，写第一个目标）；`random`/`all`/配额均衡等策略未实现。只有一个 key 时根目录直接映射到目标；多个 key 时根目录显示为虚拟文件夹。
+Alias 驱动在 PHP 版中支持主要冲突策略：`read_conflict_policy` = `first`（按固定顺序回退）/ `random` / `all`（合并去重）；`write_conflict_policy` 与 `put_conflict_policy` = `disabled` / `first` / `deterministic` / `deterministic_or_all` / `all` / `all_strict`，上传另支持 `random` / `quota` / `quota_strict`（按目标存储 `free_space` 选择）；`file_consistency_check`、`download_concurrency`、`download_part_size`、`provider_pass_through`、`details_pass_through` 仅保存不生效。只有一个 key 时根目录直接映射到目标；多个 key 时根目录显示为虚拟文件夹。
 
 WebDav 驱动 `addition` 示例：
 
@@ -186,20 +187,26 @@ php tests/unit.php
 $env:OPENLIST_DATA="$env:TEMP\olphp-smoke"; $env:OPENLIST_ADMIN_PASSWORD="admin123"
 php -S 127.0.0.1:5245 -t public public/index.php
 
-# 3) 端到端冒烟测试（119 项断言：认证、存储、列表、类型、分页、签名、Range/HEAD、
+# 3) 端到端冒烟测试（127 项断言：认证、2FA TOTP、存储、列表、类型、分页、签名、Range/HEAD、
 #    原始上传、multipart PUT、重命名、复制/移动/删除、后台任务/worker、
 #    batch/regex rename、recursive move、remove empty dir、搜索、别名、分享、元信息权限等）
 php tests/smoke.php http://127.0.0.1:5245 admin123
 
+# 3.2) Alias 冲突策略测试（32 项断言：first/random/all 读，first/deterministic/all/all_strict/
+#      disabled 写，deterministic/quota 上传；复用 /local 与 fixture）
+php tests/alias_smoke.php http://127.0.0.1:5245 admin123
+
 # 3.5) WebDAV 服务端 /dav 端到端测试（50 项断言，复用 /local 存储与上一步的 fixture）
 php tests/webdav_server_test.php http://127.0.0.1:5245 admin123
 
-# 4) WebDav 存储驱动端到端测试（对 mock WebDAV 服务，31 项断言；
-#    复制/移动会走后台任务，脚本会等待 worker 完成）
+# 4) WebDav 存储驱动端到端测试（对 mock WebDAV 服务，35 项断言；复制/移动走后台任务、
+#    包含目录缓存 refresh=false/true 的验证）
 $env:MOCK_WEBDAV_ROOT="$env:TEMP\davroot"
 php -S 127.0.0.1:5248 tests/mock_webdav.php
 php tests/webdav_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5248/dav davuser davpass "$env:TEMP\openlist-php-fixture"
 ```
+
+> 2FA 说明：`GET /api/auth/2fa/generate` 返回 `qr`（`data:image/svg+xml;base64,...`）与 `secret`；`POST /api/auth/2fa/verify` 校验 6 位验证码后写入用户 `otp_secret`；之后登录必须带 `otp_code`。内置纯 PHP 二维码编码器（byte 模式、ECC L、版本 1-10、无 GD 依赖），已用 jsQR 验证可正确解码。
 
 > 后台任务说明：Web 进程创建任务后会用当前的 `PHP_BINARY`（以及已加载的 `-c php.ini`）拉起 `bin/worker.php --data=<数据目录>`。若运行环境禁用了 `popen`/`exec`，请用 cron / systemd timer / 计划任务定期执行 `php bin/worker.php --data=<数据目录>`。worker 之间通过 `data/worker.lock` 串行化。
 
@@ -221,14 +228,14 @@ openlist-php/
 │  └─ dist/              # 官方 OpenList-Frontend v4.2.10 构建产物
 ├─ src/
 │  ├─ App.php            # 容器 + 路由分发 + CORS（对应 server/router.go）
-│  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）
+│  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）、Totp（RFC 6238）
 │  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav
 │  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、DriverRegistry
 │  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制）、Policy、SharingService、TaskService
 │  ├─ Http/              # Request、Response、ApiException、MultipartParser
-│  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util
+│  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util、QrCode
 ├─ bin/worker.php        # 后台任务 worker（由 TaskService 自动拉起，或手动/cron 运行）
-├─ tests/                # unit.php、smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php
+├─ tests/                # unit.php、smoke.php、alias_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php
 ├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
 ├─ start.bat / start.sh
 └─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
@@ -267,9 +274,9 @@ PHP 版只移植了「核心文件服务 + 管理后台」这一层，以下功�
 - **协议服务端**：WebDAV 服务端 `/dav` 已实现常用方法（但 `LOCK` 只返回/记录锁令牌、不做严格锁冲突拦截，`PROPPATCH` 不持久化属性，未实现每用户 `webdav_policy` 的 302/proxy URL 分流）；S3 服务端 `/s3`、FTP/SFTP、Emby(`/@emby`)、Subsonic(`/@rest`)、MCP 均未实现；
 - **多媒体**：媒体库、海报刮削、转码、播放进度、种子/torrent/seed、离线下载均未实现；
 - **分片上传**：`/api/fs/multipart/*`、`get_direct_upload_info` 未实现（官方前端在文件较小时走 `fs/form`；大文件默认可能尝试分片上传，取决于前端设置）；
-- **认证增强**：2FA（若用户 `otp_secret` 非空，登录会返回 402 提示 PHP 版不支持，可由管理员 `cancel_2fa` 清除）、WebAuthn、SSO、LDAP 均未实现；SSH 公钥、媒体 AppKey 只返回空列表；WebDAV 服务端使用账号密码（Basic）或 admin token/JWT（Bearer），不校验 2FA/LDAP；
+- **认证增强**：2FA（TOTP）已实现（二维码为 SVG data URL，`otpauth://` 可被标准验证器扫描）；WebAuthn、SSO、LDAP 仍未实现；SSH 公钥、媒体 AppKey 只返回空列表；WebDAV 服务端 Basic 认证与 Go 版一样只校验账号密码，不校验 2FA；
 - **插件系统**：`/api/public/plugins` 返回空数组，`/api/admin/plugin/*` 未实现；
-- **缓存与负载均衡**：无目录缓存、链接缓存、缩略图；`.balance` 挂载仅按最长前缀取第一个，不做轮询均衡；
+- **缓存与负载均衡**：目录缓存已实现（见上）；链接缓存、缩略图仍未实现；`.balance` 挂载仅按最长前缀取第一个，不做轮询均衡；无下载/上传限速与并发连接限制；
 - **数据库**：仅 SQLite（通过 PDO SQLite）；`config.json` 的 MySQL/PostgreSQL 配置不支持；
 - **Token 生命周期**：JWT 为无状态校验 + `data/revoked_tokens.json` 吊销；服务重启后 token 仍然有效（Go 版重启后旧 token 因进程内白名单失效）。如需强制失效可在后台重置 `jwt_secret`/修改用户密码；
 - **`config.json` 的环境变量覆盖**：支持 `OPENLIST_DATA`、`OPENLIST_ADMIN_PASSWORD`、`OPENLIST_BASE_PATH`，未实现 Go 版完整的 `OPENLIST_*` 配置环境变量映射；

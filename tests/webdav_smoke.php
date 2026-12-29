@@ -175,6 +175,18 @@ foreach ($r['json']['data']['content'] ?? [] as $it) {
 }
 wcheck(($fileEntry['size'] ?? 0) === strlen($payload) && ($fileEntry['type'] ?? 0) === 4 && ($fileEntry['sign'] ?? '') !== '', 'WebDav PROPFIND size/mtime mapped to ObjResp', $fileEntry);
 
+// Directory cache: a file added directly on the WebDAV server is not visible until refresh=true
+$rDirect = wreq('PUT', rtrim($davUrl, '/') . '/docs/external.txt', 'added directly on webdav', ['Authorization: Basic ' . base64_encode($davUser . ':' . $davPass)]);
+wcheck($rDirect['status'] === 201, 'setup: direct PUT to mock WebDAV outside OpenList', $rDirect['status']);
+$r = wapi('POST', '/api/fs/list', ['path' => '/dav/docs', 'password' => '', 'refresh' => false, 'page' => 1, 'per_page' => 0]);
+$cachedNames = array_column($r['json']['data']['content'] ?? [], 'name');
+wcheck(($r['json']['code'] ?? 0) === 200 && !in_array('external.txt', $cachedNames, true) && in_array('hello.txt', $cachedNames, true), 'fs/list uses WebDav directory cache when refresh=false', $cachedNames);
+$r = wapi('POST', '/api/fs/list', ['path' => '/dav/docs', 'password' => '', 'refresh' => true, 'page' => 1, 'per_page' => 0]);
+$freshNames = array_column($r['json']['data']['content'] ?? [], 'name');
+wcheck(in_array('external.txt', $freshNames, true), 'fs/list refresh=true bypasses cache and sees direct change', $freshNames);
+$rDirect = wreq('DELETE', rtrim($davUrl, '/') . '/docs/external.txt', null, ['Authorization: Basic ' . base64_encode($davUser . ':' . $davPass)]);
+wcheck($rDirect['status'] === 204, 'cleanup: direct DELETE of external.txt on mock WebDAV', $rDirect['status']);
+
 // --- fs/get + proxy download + Range ---
 $r = wapi('POST', '/api/fs/get', ['path' => '/dav/docs/hello.txt', 'password' => '']);
 $g = $r['json']['data'] ?? [];

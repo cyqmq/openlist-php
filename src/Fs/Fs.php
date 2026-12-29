@@ -170,7 +170,7 @@ final class Fs
      *
      * @return array<int,Obj>
      */
-    public function rawList(string $path, bool $withDetails = false): array
+    public function rawList(string $path, bool $withDetails = false, bool $refresh = false): array
     {
         $path = Path::fixAndClean($path);
         $this->enter();
@@ -186,20 +186,38 @@ final class Fs
             }
             if ($resolved !== null) {
                 [$driver, $actual, $storage] = $resolved;
-                try {
-                    $objs = $driver->list($actual);
-                } catch (\Throwable $e) {
-                    if ($virtual === []) {
-                        throw $e;
+                $provider = self::providerName($storage);
+                $useCache = !$refresh && !self::driverNoCache((string) ($storage['driver'] ?? ''));
+                $cached = $useCache ? $this->dirCacheGet((int) $storage['id'], $actual) : null;
+                if ($cached !== null) {
+                    $objs = $cached;
+                } else {
+                    try {
+                        $objs = $driver->list($actual);
+                    } catch (\Throwable $e) {
+                        if ($virtual === []) {
+                            throw $e;
+                        }
+                        $objs = [];
+                    }
+                    foreach ($objs as $obj) {
+                        if ($obj->provider === '') {
+                            $obj->provider = $provider;
+                        }
+                    }
+                    $objs = $this->sortObjs($objs, $storage);
+                    if ($useCache && $objs !== []) {
+                        $ttl = $this->cacheTtl($storage, $actual);
+                        if ($ttl > 0) {
+                            $this->dirCacheSet((int) $storage['id'], $actual, $objs, $ttl);
+                        }
                     }
                 }
-                $provider = self::providerName($storage);
                 foreach ($objs as $obj) {
                     if ($obj->provider === '') {
                         $obj->provider = $provider;
                     }
                 }
-                $objs = $this->sortObjs($objs, $storage);
             } elseif ($virtual === []) {
                 throw $resolveError ?? new \RuntimeException('storage not found');
             }
@@ -215,6 +233,125 @@ final class Fs
             return array_values($objs);
         } finally {
             $this->leave();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Directory cache (for drivers whose config has no_cache=false), stored
+    // under <data>/cache/dir_<storageId>_<sha1(actualPath)>.json
+    // ------------------------------------------------------------------
+
+    /** @var array<string,bool> */
+    private static array $noCacheMap = [];
+
+    private static function driverNoCache(string $driverName): bool
+    {
+        if (!isset(self::$noCacheMap[$driverName])) {
+            $info = DriverRegistry::infoMap()[$driverName]['config'] ?? [];
+            // Unknown drivers default to "no cache" to stay safe.
+            self::$noCacheMap[$driverName] = array_key_exists('no_cache', $info) ? (bool) $info['no_cache'] : true;
+        }
+        return self::$noCacheMap[$driverName];
+    }
+
+    private function cacheDir(): string
+    {
+        $dir = $this->config->dataDir . DIRECTORY_SEPARATOR . 'cache';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0777, true);
+        }
+        return $dir;
+    }
+
+    private function cacheFile(int $storageId, string $actualPath): string
+    {
+        return $this->cacheDir() . DIRECTORY_SEPARATOR . 'dir_' . $storageId . '_' . sha1(Path::fixAndClean($actualPath)) . '.json';
+    }
+
+    /** @return array<int,Obj>|null */
+    private function dirCacheGet(int $storageId, string $actualPath): ?array
+    {
+        $file = $this->cacheFile($storageId, $actualPath);
+        if (!is_file($file)) {
+            return null;
+        }
+        $data = json_decode((string) @file_get_contents($file), true);
+        if (!is_array($data) || (int) ($data['expires'] ?? 0) <= time() || !is_array($data['objs'] ?? null)) {
+            return null;
+        }
+        $out = [];
+        foreach ($data['objs'] as $props) {
+            if (!is_array($props)) {
+                continue;
+            }
+            $obj = new Obj();
+            foreach ($props as $k => $v) {
+                if (property_exists($obj, (string) $k)) {
+                    $obj->{$k} = $v;
+                }
+            }
+            $out[] = $obj;
+        }
+        return $out;
+    }
+
+    /** @param array<int,Obj> $objs */
+    private function dirCacheSet(int $storageId, string $actualPath, array $objs, int $ttlSeconds): void
+    {
+        $file = $this->cacheFile($storageId, $actualPath);
+        $payload = ['expires' => time() + $ttlSeconds, 'objs' => array_map(static fn (Obj $o) => get_object_vars($o), $objs)];
+        @file_put_contents($file, json_encode($payload), LOCK_EX);
+    }
+
+    /** TTL in seconds from cache_expiration (minutes) and custom_cache_policies (pattern:minutes lines). */
+    private function cacheTtl(array $storage, string $actualPath): int
+    {
+        $minutes = (int) ($storage['cache_expiration'] ?? 0);
+        $custom = (string) ($storage['custom_cache_policies'] ?? '');
+        if ($custom !== '') {
+            foreach (preg_split('/\r?\n/', $custom) ?: [] as $line) {
+                $line = trim($line);
+                if ($line === '') {
+                    continue;
+                }
+                $pos = strrpos($line, ':');
+                if ($pos === false) {
+                    continue;
+                }
+                $pattern = trim(substr($line, 0, $pos));
+                $ttlStr = trim(substr($line, $pos + 1));
+                if ($pattern !== '' && is_numeric($ttlStr) && self::globMatch($pattern, $actualPath)) {
+                    $minutes = (int) $ttlStr;
+                    break;
+                }
+            }
+        }
+        return $minutes > 0 ? $minutes * 60 : 0;
+    }
+
+    /** doublestar-like glob (*, **, ?) matched against the actual path. */
+    private static function globMatch(string $pattern, string $path): bool
+    {
+        $quoted = preg_quote($pattern, '~');
+        $quoted = str_replace(['\*\*', '\*', '\?'], ['.*', '[^/]*', '[^/]'], $quoted);
+        return @preg_match('~^' . $quoted . '$~', $path) === 1;
+    }
+
+    private function clearDirCache(int $storageId): void
+    {
+        $dir = $this->config->dataDir . DIRECTORY_SEPARATOR . 'cache';
+        if (!is_dir($dir)) {
+            return;
+        }
+        foreach (glob($dir . DIRECTORY_SEPARATOR . 'dir_' . $storageId . '_*.json') ?: [] as $file) {
+            @unlink($file);
+        }
+    }
+
+    private function invalidateStorageCache(?array $storage): void
+    {
+        if ($storage !== null && isset($storage['id'])) {
+            $this->clearDirCache((int) $storage['id']);
         }
     }
 
@@ -311,6 +448,17 @@ final class Fs
         }
     }
 
+    /** Disk usage details of the storage behind a virtual path, if supported. */
+    public function rawDetails(string $path): ?array
+    {
+        try {
+            [$driver] = $this->resolve($path);
+            return $driver->details();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
     /**
      * @param array<string,mixed> $args
      * @return array{0:array<string,mixed>,1:Obj,2:array<string,mixed>} link, file obj, storage
@@ -335,15 +483,17 @@ final class Fs
         $name = Path::base($path);
         self::assertValidName($name);
         $parent = Path::dir($path);
-        [$driver, $actualParent] = $this->resolve($parent);
+        [$driver, $actualParent, $storage] = $this->resolve($parent);
         $driver->makeDir($actualParent, $name);
+        $this->invalidateStorageCache($storage);
     }
 
     public function rawPut(string $dirPath, string $name, string $sourceFile, int $mtime = 0): void
     {
         self::assertValidName($name);
-        [$driver, $actualDir] = $this->resolve($dirPath);
+        [$driver, $actualDir, $storage] = $this->resolve($dirPath);
         $driver->put($actualDir, $name, $sourceFile, $mtime);
+        $this->invalidateStorageCache($storage);
     }
 
     public function rawRemove(string $path): void
@@ -354,9 +504,10 @@ final class Fs
         }
         $this->enter();
         try {
-            [$driver, $actual] = $this->resolve($path);
+            [$driver, $actual, $storage] = $this->resolve($path);
             $obj = $driver->get($actual);
             $driver->remove($actual, $obj->isDir);
+            $this->invalidateStorageCache($storage);
         } finally {
             $this->leave();
         }
@@ -369,8 +520,9 @@ final class Fs
         if ($path === '/' || $this->isMountRoot($path)) {
             throw new \RuntimeException('cannot rename a storage mount point');
         }
-        [$driver, $actual] = $this->resolve($path);
+        [$driver, $actual, $storage] = $this->resolve($path);
         $driver->rename($actual, $newName);
+        $this->invalidateStorageCache($storage);
     }
 
     public function rawMove(string $srcPath, string $dstDirPath): void
@@ -407,6 +559,8 @@ final class Fs
                 $this->crossCopy($srcDriver, $srcActual, $srcObj, $dstDriver, $dstActualDir, $name);
                 $srcDriver->remove($srcActual, $srcObj->isDir);
             }
+            $this->invalidateStorageCache($srcStorage);
+            $this->invalidateStorageCache($dstStorage);
         } finally {
             $this->leave();
         }
@@ -423,8 +577,8 @@ final class Fs
             if ($srcPath === '/' || $this->isMountRoot($srcPath)) {
                 throw new \RuntimeException('cannot copy a storage mount point');
             }
-            [$srcDriver, $srcActual] = $this->resolve($srcPath);
-            [$dstDriver, $dstActualDir] = $this->resolve($dstDirPath);
+            [$srcDriver, $srcActual, $srcStorage] = $this->resolve($srcPath);
+            [$dstDriver, $dstActualDir, $dstStorage] = $this->resolve($dstDirPath);
             $srcObj = $srcDriver->get($srcActual);
             $dstPath = Path::join($dstDirPath, $name);
             if ($srcObj->isDir && Path::isSubPath($srcPath, $dstPath)) {
@@ -435,6 +589,7 @@ final class Fs
             } else {
                 $this->crossCopy($srcDriver, $srcActual, $srcObj, $dstDriver, $dstActualDir, $name);
             }
+            $this->invalidateStorageCache($dstStorage);
         } finally {
             $this->leave();
         }

@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace OpenList\Controller;
 
 use OpenList\App;
+use OpenList\Auth\Totp;
 use OpenList\Auth\Users;
 use OpenList\Http\ApiException;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
+use OpenList\Support\QrCode;
 
 final class AuthController
 {
@@ -62,6 +64,38 @@ final class AuthController
     {
         $user = $this->app->user;
         return Response::json(Users::toApi($user, true));
+    }
+
+    /** GET /api/auth/2fa/generate: returns a fresh TOTP secret + QR code (not saved yet). */
+    public function generate2fa(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (Users::isGuest($user)) {
+            return Response::error('Guest user can not generate 2FA code', 403);
+        }
+        $secret = Totp::generateSecret();
+        $url = Totp::otpauthUrl($secret, (string) $user['username']);
+        return Response::json(['qr' => QrCode::svgDataUrl($url), 'secret' => $secret]);
+    }
+
+    /** POST /api/auth/2fa/verify: validates a code and persists the secret on the user. */
+    public function verify2fa(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (Users::isGuest($user)) {
+            return Response::error('Guest user can not generate 2FA code', 403);
+        }
+        $code = $request->str('code');
+        $secret = $request->str('secret');
+        if ($code === '' || $secret === '') {
+            return Response::error('code and secret are required', 400);
+        }
+        if (!Totp::validate($secret, $code)) {
+            return Response::error(Users::INVALID_2FA_CODE, 400);
+        }
+        $user['otp_secret'] = $secret;
+        $this->app->store->updateUser($user);
+        return Response::json(null);
     }
 
     /** SSH public keys are not implemented in the PHP port; report an empty page. */

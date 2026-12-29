@@ -142,6 +142,8 @@ final class App
             '/api/auth/logout' => [['GET', 'POST'], 'auth', $auth . '::logout'],
             '/api/me' => [['GET'], 'auth', $auth . '::me'],
             '/api/me/update' => [['POST'], 'auth', $auth . '::updateMe'],
+            '/api/auth/2fa/generate' => [['GET'], 'auth', $auth . '::generate2fa'],
+            '/api/auth/2fa/verify' => [['POST'], 'auth', $auth . '::verify2fa'],
             // public
             '/api/public/settings' => [['GET', 'POST'], 'none', $pub . '::settings'],
             '/api/public/media_status' => [['GET', 'POST'], 'none', $pub . '::mediaStatus'],

@@ -171,12 +171,13 @@ if ($method === 'PUT') {
         echo 'parent missing';
         return true;
     }
+    $existed = file_exists($full);
     $in = fopen('php://input', 'rb');
     $out = fopen($full, 'wb');
     stream_copy_to_stream($in, $out);
     fclose($in);
     fclose($out);
-    http_response_code(file_exists($full) ? 204 : 201);
+    http_response_code($existed ? 204 : 201);
     return true;
 }
 

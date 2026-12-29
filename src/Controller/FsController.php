@@ -131,7 +131,7 @@ final class FsController
         $withDetails = !Users::isGuest($user) && !$this->app->settings->getBool('hide_storage_details');
 
         try {
-            $objs = $this->app->fs->rawList($reqPath, $withDetails);
+            $objs = $this->app->fs->rawList($reqPath, $withDetails, $request->bool('refresh'));
         } catch (\Throwable $e) {
             $this->fail('failed get objs: ' . $e->getMessage(), 500);
         }
