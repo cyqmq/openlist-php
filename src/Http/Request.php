@@ -202,6 +202,24 @@ final class Request
         return trim($this->header('authorization'));
     }
 
+    public function cookie(string $name, string $default = ''): string
+    {
+        $v = $_COOKIE[$name] ?? $default;
+        return is_string($v) ? $v : $default;
+    }
+
+    /** @return array<string,string> */
+    public function cookies(): array
+    {
+        $out = [];
+        foreach ($_COOKIE as $k => $v) {
+            if (is_string($v)) {
+                $out[(string) $k] = $v;
+            }
+        }
+        return $out;
+    }
+
     /** Client IP, preferring proxy headers when present (same as Gin's ClientIP for common setups). */
     public function clientIp(): string
     {

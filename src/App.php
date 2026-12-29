@@ -19,6 +19,8 @@ use OpenList\Controller\SubsonicController;
 use OpenList\Controller\ShareController;
 use OpenList\Controller\StaticController;
 use OpenList\Controller\TaskController;
+use OpenList\Controller\TranscodeController;
+use OpenList\Controller\WebAuthnController;
 use OpenList\Controller\WebDavController;
 use OpenList\Fs\Fs;
 use OpenList\Fs\TaskService;
@@ -146,6 +148,8 @@ final class App
             '/api/auth/login/ldap' => [['POST'], 'none', $auth . '::loginLdap'],
             '/api/auth/sso' => [['GET'], 'none', $auth . '::ssoRedirect'],
             '/api/auth/sso_callback' => [['GET'], 'none', $auth . '::ssoCallback'],
+            '/api/auth/get_sso_id' => [['GET'], 'none', $auth . '::ssoCallback'],
+            '/api/auth/sso_get_token' => [['GET'], 'none', $auth . '::ssoCallback'],
             '/api/auth/login/hash' => [['POST'], 'none', $auth . '::loginHash'],
             '/api/auth/logout' => [['GET', 'POST'], 'auth', $auth . '::logout'],
             '/api/me' => [['GET'], 'auth', $auth . '::me'],
@@ -186,6 +190,31 @@ final class App
             '/api/fs/archive/list' => [['GET', 'POST'], 'auth', ArchiveController::class . '::list'],
             '/api/fs/archive/decompress' => [['POST'], 'auth', ArchiveController::class . '::decompress'],
             '/api/fs/add_offline_download' => [['POST'], 'auth', $fs . '::addOfflineDownload'],
+            '/api/transcode/play' => [['POST'], 'auth', TranscodeController::class . '::play'],
+            '/api/fs/transcode' => [['POST'], 'auth', TranscodeController::class . '::play'],
+            '/api/transcode/worker/register' => [['POST'], 'none', TranscodeController::class . '::workerRegister'],
+            '/api/transcode/worker/heartbeat' => [['POST'], 'none', TranscodeController::class . '::workerHeartbeat'],
+            '/api/transcode/worker/claim' => [['POST'], 'none', TranscodeController::class . '::workerClaim'],
+            '/api/transcode/worker/segment' => [['PUT', 'POST'], 'none', TranscodeController::class . '::workerSegment'],
+            '/api/transcode/worker/job/finish' => [['POST'], 'none', TranscodeController::class . '::workerFinish'],
+            '/api/admin/transcode/workers' => [['GET'], 'admin', TranscodeController::class . '::listWorkers'],
+            '/api/admin/transcode/jobs' => [['GET'], 'admin', TranscodeController::class . '::listJobs'],
+            '/api/admin/transcode/cancel' => [['POST'], 'admin', TranscodeController::class . '::cancelJob'],
+            '/api/fs/torrent/parse' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::torrentParse'],
+            '/api/fs/torrent/upload_parse' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::torrentUploadParse'],
+            '/api/fs/torrent/rapid_upload' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::torrentRapidUpload'],
+            '/api/fs/torrent/generate' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::torrentGenerate'],
+            '/api/fs/seed/parse' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedParse'],
+            '/api/fs/seed/upload_parse' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedUploadParse'],
+            '/api/fs/seed/generate' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedGenerate'],
+            '/api/fs/seed/convert' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedConvert'],
+            '/api/fs/seed/diagnose' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedDiagnose'],
+            '/api/fs/seed/capabilities' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedCapabilities'],
+            '/api/fs/seed/rapid_upload' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedQuickSave'],
+            '/api/fs/seed/offline_download' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedQuickSave'],
+            '/api/fs/seed/update' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedUpdate'],
+            '/api/fs/seed/quick_save' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedQuickSave'],
+            '/api/fs/seed/update_channels' => [['POST'], 'auth', 'OpenList\\Controller\\TorrentController::seedUpdate'],
             // media library (public under /api/fs/media)
             '/api/fs/media/list' => [['GET', 'POST'], 'auth', MediaController::class . '::publicList'],
             '/api/fs/media/folders' => [['GET'], 'auth', MediaController::class . '::folders'],
@@ -316,6 +345,15 @@ final class App
             if (preg_match('#^/sd/([^/]+)(?:/(.*))?$#', $path, $m)) {
                 return (new DownController($this))->sharedDownload($request, $m[1], $m[2] ?? '');
             }
+            if (preg_match('#^/tc/([^/]+)/([^/]+)/master\.m3u8$#', $path, $m)) {
+                return (new TranscodeController($this))->tcMaster($request, $m[1], $m[2]);
+            }
+            if (preg_match('#^/tc/([^/]+)/([^/]+)/([^/]+)/playlist\.m3u8$#', $path, $m)) {
+                return (new TranscodeController($this))->tcPlaylist($request, $m[1], $m[2], $m[3]);
+            }
+            if (preg_match('#^/tc/([^/]+)/([^/]+)/([^/]+)/(seg-\d+\.ts)$#', $path, $m)) {
+                return (new TranscodeController($this))->tcSegment($request, $m[1], $m[2], $m[3], $m[4]);
+            }
             if ($path === '/dav' || str_starts_with($path, '/dav/')) {
                 return (new WebDavController($this))->handle($request);
             }
@@ -374,6 +412,9 @@ final class App
             return $method === 'GET'
                 ? (new MediaController($this))->getProgress($request)
                 : (new MediaController($this))->saveProgress($request);
+        }
+        if ($method === 'GET' && $path === '/api/auth/login' && $this->settings->getBool('sso_compatibility_mode')) {
+            return (new AuthController($this))->ssoCallback($request);
         }
         $route = $this->routes[$path] ?? null;
         if ($route === null) {

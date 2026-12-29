@@ -572,6 +572,18 @@ final class MediaService
                     $scrapedAny = true;
                 }
             }
+            if (!$scrapedAny && ($item['media_type'] ?? '') === 'book') {
+                $book = $this->fetchBook((string) $item['title']);
+                if ($book !== null) {
+                    $title = $book['title'];
+                    $desc = $book['description'];
+                    $year = $book['year'];
+                    $rating = $book['rating'];
+                    $poster = $book['poster'];
+                    $artist = $book['author'];
+                    $scrapedAny = $title !== '' || $desc !== '';
+                }
+            }
             if (!$scrapedAny) {
                 continue;
             }
@@ -679,6 +691,155 @@ final class MediaService
             'rating' => (float) ($first['vote_average'] ?? 0),
             'poster' => $poster,
         ];
+    }
+
+    /**
+     * Book metadata lookup via Google Books or Open Library (Douban online
+     * scraper is not implemented). media_book_api_url overrides the endpoint
+     * base for tests/proxies.
+     *
+     * @return array{title:string,description:string,year:int,rating:float,poster:string,author:string}|null
+     */
+    private function fetchBook(string $query): ?array
+    {
+        $source = strtolower(trim($this->app->settings->get('media_book_source', 'douban')));
+        $override = trim($this->app->settings->get('media_book_api_url', ''));
+        if ($source === 'douban') {
+            $base = rtrim($override !== '' ? $override : 'https://www.douban.com', '/');
+            $ch = curl_init();
+            $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+            curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20, CURLOPT_FOLLOWLOCATION => true, CURLOPT_USERAGENT => $ua, CURLOPT_HTTPHEADER => ['Accept-Language: zh-CN,zh;q=0.9']]);
+            $searchUrl = $base . '/search?' . http_build_query(['cat' => '1001', 'q' => $query], '', '&', PHP_QUERY_RFC3986);
+            curl_setopt($ch, CURLOPT_URL, $searchUrl);
+            $search = curl_exec($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            if ($search === false || $status >= 400) {
+                curl_close($ch);
+                return null;
+            }
+            $subject = '';
+            if (preg_match_all('#https?://book\.douban\.com/subject/(\d+)/?#i', (string) $search, $mm)) {
+                $id = $mm[1][0] ?? '';
+                if ($id !== '') {
+                    $subject = $base . '/subject/' . $id . '/';
+                }
+            }
+            if ($subject === '') {
+                // Also support relative mock links such as /subject/123/.
+                if (preg_match('#(?:https?://[^"\']+)?/subject/(\d+)/?#i', (string) $search, $mm)) {
+                    $subject = $base . '/subject/' . $mm[1] . '/';
+                }
+            }
+            if ($subject === '') {
+                curl_close($ch);
+                return null;
+            }
+            curl_setopt($ch, CURLOPT_URL, $subject);
+            $page = curl_exec($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            curl_close($ch);
+            if ($page === false || $status >= 400) {
+                return null;
+            }
+            $html = (string) $page;
+            $pick = static function (string $pattern, string $html, string $default = ''): string {
+                if (preg_match($pattern, $html, $m)) {
+                    return trim(html_entity_decode(strip_tags($m[1]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+                }
+                return $default;
+            };
+            $title = $pick('#<span[^>]*property=["\']v:itemreviewed["\'][^>]*>(.*?)</span>#is', $html);
+            if ($title === '') {
+                $title = $pick('#<meta[^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)#is', $html, $query);
+            }
+            $desc = $pick('#<div[^>]*class=["\'][^"\']*intro[^"\']*["\'][^>]*>(.*?)</div>#is', $html);
+            if ($desc === '') {
+                $desc = $pick('#<meta[^>]*property=["\']og:description["\'][^>]*content=["\']([^"\']*)#is', $html);
+            }
+            $year = 0;
+            if (preg_match('#<span[^>]*class=["\']year["\'][^>]*>\((\d{4})\)#i', $html, $ym)) {
+                $year = (int) $ym[1];
+            } elseif (preg_match('#出版年[:：]?\s*(?:<[^>]+>\s*)*(\d{4})#u', $html, $ym)) {
+                $year = (int) $ym[1];
+            }
+            $rating = 0.0;
+            if (preg_match('#<strong[^>]*class=["\'][^"\']*rating_num[^"\']*["\'][^>]*>([\d.]+)</strong>#i', $html, $rm)) {
+                $rating = (float) $rm[1];
+            }
+            $poster = $pick('#<meta[^>]*property=["\']og:image["\'][^>]*content=["\']([^"\']+)#is', $html);
+            if ($poster === '' && preg_match('#<img[^>]*src=["\']([^"\']*doubanio\.com[^"\']+)#i', $html, $im)) {
+                $poster = $im[1];
+            }
+            $author = $pick('#作者(?:</span>)?\s*[:：]?\s*(?:<a[^>]*>)?\s*([^<\n]+)#u', $html);
+            return [
+                'title' => $title !== '' ? $title : $query,
+                'description' => $desc,
+                'year' => $year,
+                'rating' => $rating,
+                'poster' => $poster,
+                'author' => trim($author),
+            ];
+        }
+        $ch = curl_init();
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_HTTPHEADER => ['Accept: application/json']]);
+        if ($source === 'google') {
+            $base = rtrim($override !== '' ? $override : 'https://www.googleapis.com', '/');
+            $q = ['q' => $query, 'maxResults' => 1];
+            $key = trim($this->app->settings->get('media_google_books_key', ''));
+            if ($key !== '') {
+                $q['key'] = $key;
+            }
+            curl_setopt($ch, CURLOPT_URL, $base . '/books/v1/volumes?' . http_build_query($q, '', '&', PHP_QUERY_RFC3986));
+            $out = curl_exec($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            curl_close($ch);
+            if ($out === false || $status >= 400) {
+                return null;
+            }
+            $json = json_decode((string) $out, true);
+            $v = $json['items'][0]['volumeInfo'] ?? null;
+            if (!is_array($v)) {
+                return null;
+            }
+            $year = 0;
+            if (preg_match('/^(\d{4})/', (string) ($v['publishedDate'] ?? ''), $m)) {
+                $year = (int) $m[1];
+            }
+            return [
+                'title' => (string) ($v['title'] ?? $query),
+                'description' => (string) ($v['description'] ?? ''),
+                'year' => $year,
+                'rating' => (float) ($v['averageRating'] ?? 0),
+                'poster' => (string) ($v['imageLinks']['thumbnail'] ?? ''),
+                'author' => (string) ($v['authors'][0] ?? ''),
+            ];
+        }
+        if ($source === 'openlibrary') {
+            $base = rtrim($override !== '' ? $override : 'https://openlibrary.org', '/');
+            curl_setopt($ch, CURLOPT_URL, $base . '/search.json?' . http_build_query(['q' => $query, 'limit' => 1], '', '&', PHP_QUERY_RFC3986));
+            $out = curl_exec($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            curl_close($ch);
+            if ($out === false || $status >= 400) {
+                return null;
+            }
+            $json = json_decode((string) $out, true);
+            $d = $json['docs'][0] ?? null;
+            if (!is_array($d)) {
+                return null;
+            }
+            $cover = (int) ($d['cover_i'] ?? 0);
+            return [
+                'title' => (string) ($d['title'] ?? $query),
+                'description' => '',
+                'year' => (int) ($d['first_publish_year'] ?? 0),
+                'rating' => 0.0,
+                'poster' => $cover > 0 ? 'https://covers.openlibrary.org/b/id/' . $cover . '-L.jpg' : '',
+                'author' => (string) ($d['author_name'][0] ?? ''),
+            ];
+        }
+        curl_close($ch);
+        return null;
     }
 
     public function clearScrape(?string $mediaType = null): void

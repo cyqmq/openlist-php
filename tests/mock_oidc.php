@@ -51,8 +51,8 @@ if ($path === '/userinfo') {
         oj(401, ['error' => 'invalid_token']);
     }
     if ($m[1] === 'good-code') {
-        oj(200, ['sub' => 'sub-123', 'preferred_username' => 'oidcuser', 'email' => 'oidcuser@example.com', 'name' => 'OIDC User']);
+        oj(200, ['sub' => 'sub-123', 'preferred_username' => 'oidcuser', 'email' => 'oidcuser@example.com', 'name' => 'oidcuser']);
     }
-    oj(200, ['sub' => 'sub-999', 'preferred_username' => 'newuser', 'email' => 'newuser@example.com', 'name' => 'New User']);
+    oj(200, ['sub' => 'sub-999', 'preferred_username' => 'newuser', 'email' => 'newuser@example.com', 'name' => 'newuser']);
 }
 oj(404, ['error' => 'not_found']);
