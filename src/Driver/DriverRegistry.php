@@ -25,6 +25,7 @@ final class DriverRegistry
         'GoogleDrive' => GoogleDriveDriver::class,
         '115 Open' => Open115Driver::class,
         'UrlTree' => UrlTreeDriver::class,
+        'OpenList' => OpenListDriver::class,
     ];
 
     /** @return array<int,string> */

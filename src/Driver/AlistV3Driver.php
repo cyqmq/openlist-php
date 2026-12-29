@@ -12,8 +12,9 @@ use OpenList\Support\Util;
  * Port of drivers/alist_v3: mounts a remote AList V3 / OpenList instance as a
  * storage through its HTTP API. Works against both Go OpenList and this PHP port.
  */
-final class AlistV3Driver extends AbstractDriver
+class AlistV3Driver extends AbstractDriver
 {
+    protected string $providerName = 'AList V3';
     private string $base = '';
     private string $rootFolder = '/';
     private string $username = '';
@@ -226,7 +227,7 @@ final class AlistV3Driver extends AbstractDriver
         $obj->created = Util::parseTime($data['created'] ?? ($data['modified'] ?? null));
         $obj->thumb = (string) ($data['thumb'] ?? '');
         $obj->hashInfo = self::parseHashInfo((string) ($data['hashinfo'] ?? ''));
-        $obj->provider = 'AList V3';
+        $obj->provider = $this->providerName;
         return $obj;
     }
 
@@ -254,7 +255,7 @@ final class AlistV3Driver extends AbstractDriver
         $path = Path::fixAndClean('/' . ltrim($path, '/'));
         if ($path === '/') {
             $obj = Obj::dir('root', (int) ($this->storage['modified_ts'] ?? 0));
-            $obj->provider = 'AList V3';
+            $obj->provider = $this->providerName;
             return $obj;
         }
         try {

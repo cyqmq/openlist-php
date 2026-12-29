@@ -211,6 +211,17 @@ if ($badId > 0) {
     aapi('POST', '/api/admin/storage/delete?id=' . $badId);
 }
 
+echo "== OpenList driver (same remote instance) ==\n";
+$r = aapi('POST', '/api/admin/storage/create', ['mount_path' => '/openlist', 'order' => 7, 'driver' => 'OpenList', 'addition' => json_encode(['url' => $baseB, 'username' => 'admin', 'password' => $adminPassword, 'token' => '', 'root_folder_path' => '/local', 'meta_password' => '', 'pass_ip_to_upsteam' => true, 'pass_ua_to_upsteam' => true, 'forward_archive_requests' => true, 'pass_refresh_flag_to_upsteam' => false]), 'disabled' => false]);
+$openId = (int) ($r['json']['data']['id'] ?? 0);
+vcheck(($r['json']['code'] ?? 0) === 200 && $openId > 0, 'create OpenList storage pointing at B', $r['json'] ?? $r['body']);
+$r = aapi('POST', '/api/fs/list', ['path' => '/openlist', 'password' => '', 'refresh' => true, 'page' => 1, 'per_page' => 0]);
+vcheck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['provider'] ?? '') === 'OpenList' && in_array('sub', array_column($r['json']['data']['content'] ?? [], 'name'), true), 'OpenList driver lists upstream files with provider OpenList', $r['json'] ?? $r['body']);
+$r = aapi('POST', '/api/fs/get', ['path' => '/openlist/sub/child.txt', 'password' => '']);
+$g = $r['json']['data'] ?? [];
+vcheck(($r['json']['code'] ?? 0) === 200 && ($g['provider'] ?? '') === 'OpenList' && str_contains((string) ($g['raw_url'] ?? ''), '/p/local/sub/child.txt'), 'OpenList driver fs/get resolves raw_url', $r['json'] ?? $r['body']);
+aapi('POST', '/api/admin/storage/delete?id=' . $openId);
+
 echo "== Cleanup ==\n";
 aapi('POST', '/api/admin/storage/delete?id=' . $aid);
 foreach (bapi('GET', '/api/admin/storage/list?page=1&per_page=0')['json']['data']['content'] ?? [] as $s) {
