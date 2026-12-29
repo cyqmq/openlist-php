@@ -200,6 +200,26 @@ final class AuthController
         if ($method === '') {
             return Response::error('no method provided', 400);
         }
+        $state = bin2hex(random_bytes(8));
+        $platform = strtolower($this->app->settings->get('sso_login_platform'));
+        $states = $this->ssoStates();
+        $states[$state] = ['expires' => time() + 300, 'client_id' => $this->app->settings->get('sso_client_id'), 'method' => $method, 'ip' => $request->clientIp(), 'platform' => $platform];
+        $this->ssoSaveStates($states);
+        $redirect = $this->app->apiUrl($request) . '/api/auth/sso_callback?method=' . rawurlencode($method);
+        if ($platform === 'github') {
+            $base = rtrim($this->app->settings->get('sso_endpoint_name'), '/');
+            if ($base === '') {
+                $base = 'https://github.com';
+            }
+            $query = http_build_query([
+                'response_type' => 'code',
+                'redirect_uri' => $redirect,
+                'client_id' => $this->app->settings->get('sso_client_id'),
+                'scope' => 'read:user',
+                'state' => $state,
+            ], '', '&', PHP_QUERY_RFC3986);
+            return Response::redirect($base . '/login/oauth/authorize?' . $query, 302);
+        }
         $platform = strtolower($this->app->settings->get('sso_login_platform'));
         if ($platform !== 'oidc') {
             return Response::error('SSO platform not supported by this PHP port: ' . $this->app->settings->get('sso_login_platform'), 400);
@@ -209,11 +229,6 @@ final class AuthController
         } catch (\Throwable $e) {
             return Response::error($e->getMessage(), 500);
         }
-        $state = bin2hex(random_bytes(8));
-        $states = $this->ssoStates();
-        $states[$state] = ['expires' => time() + 300, 'client_id' => $this->app->settings->get('sso_client_id'), 'method' => $method, 'ip' => $request->clientIp()];
-        $this->ssoSaveStates($states);
-        $redirect = $this->app->apiUrl($request) . '/api/auth/sso_callback?method=' . rawurlencode($method);
         $query = http_build_query([
             'response_type' => 'code',
             'redirect_uri' => $redirect,
@@ -243,25 +258,52 @@ final class AuthController
             return Response::error('invalid or expired state', 400);
         }
         try {
-            $disc = $this->ssoDiscovery();
             $redirect = $this->app->apiUrl($request) . '/api/auth/sso_callback?method=' . rawurlencode((string) $entry['method']);
-            $form = http_build_query([
-                'grant_type' => 'authorization_code',
-                'code' => $code,
-                'redirect_uri' => $redirect,
-                'client_id' => $this->app->settings->get('sso_client_id'),
-                'client_secret' => $this->app->settings->get('sso_client_secret'),
-            ], '', '&', PHP_QUERY_RFC3986);
-            $tok = $this->ssoHttp('POST', $disc['token_endpoint'], ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'], $form);
-            $access = (string) ($tok['json']['access_token'] ?? '');
-            if ($access === '') {
-                return Response::error('token exchange failed', 400);
-            }
-            $info = $this->ssoHttp('GET', $disc['userinfo_endpoint'], ['Authorization: Bearer ' . $access, 'Accept: application/json']);
-            $u = is_array($info['json']) ? $info['json'] : [];
-            $sub = trim((string) ($u['sub'] ?? ($u['id'] ?? '')));
-            if ($sub === '') {
-                return Response::error('userinfo missing sub', 400);
+            $platform = strtolower((string) ($entry['platform'] ?? 'oidc'));
+            if ($platform === 'github') {
+                $base = rtrim($this->app->settings->get('sso_endpoint_name'), '/');
+                if ($base === '') {
+                    $base = 'https://github.com';
+                }
+                $form = http_build_query([
+                    'client_id' => $this->app->settings->get('sso_client_id'),
+                    'client_secret' => $this->app->settings->get('sso_client_secret'),
+                    'code' => $code,
+                    'redirect_uri' => $redirect,
+                ], '', '&', PHP_QUERY_RFC3986);
+                $tok = $this->ssoHttp('POST', $base . '/login/oauth/access_token', ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'], $form);
+                $access = (string) ($tok['json']['access_token'] ?? '');
+                if ($access === '') {
+                    return Response::error('token exchange failed', 400);
+                }
+                $userUrl = rtrim($this->app->settings->get('sso_endpoint_name'), '/') !== '' ? $base . '/api/user' : 'https://api.github.com/user';
+                $info = $this->ssoHttp('GET', $userUrl, ['Authorization: Bearer ' . $access, 'Accept: application/json', 'User-Agent: OpenList-PHP']);
+                $u = is_array($info['json']) ? $info['json'] : [];
+                $sub = trim((string) ($u['id'] ?? ''));
+                if ($sub === '') {
+                    return Response::error('userinfo missing id', 400);
+                }
+                $u['preferred_username'] = $u['login'] ?? ($u['name'] ?? 'github_' . $sub);
+            } else {
+                $disc = $this->ssoDiscovery();
+                $form = http_build_query([
+                    'grant_type' => 'authorization_code',
+                    'code' => $code,
+                    'redirect_uri' => $redirect,
+                    'client_id' => $this->app->settings->get('sso_client_id'),
+                    'client_secret' => $this->app->settings->get('sso_client_secret'),
+                ], '', '&', PHP_QUERY_RFC3986);
+                $tok = $this->ssoHttp('POST', $disc['token_endpoint'], ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'], $form);
+                $access = (string) ($tok['json']['access_token'] ?? '');
+                if ($access === '') {
+                    return Response::error('token exchange failed', 400);
+                }
+                $info = $this->ssoHttp('GET', $disc['userinfo_endpoint'], ['Authorization: Bearer ' . $access, 'Accept: application/json']);
+                $u = is_array($info['json']) ? $info['json'] : [];
+                $sub = trim((string) ($u['sub'] ?? ($u['id'] ?? '')));
+                if ($sub === '') {
+                    return Response::error('userinfo missing sub', 400);
+                }
             }
         } catch (\Throwable $e) {
             return Response::error($e->getMessage(), 500);

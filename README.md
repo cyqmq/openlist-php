@@ -14,7 +14,7 @@
 
 | 模块 | 内容 |
 | --- | --- |
-| 认证 | `POST /api/auth/login`、`POST /api/auth/login/hash`、`GET /api/auth/logout`、`GET /api/me`、`POST /api/me/update`；兼容 OpenList 的密码哈希（static hash + salt）、HS256 JWT、管理员 `token` 直通；登录失败限流（5 次 / 5 分钟）；登出吊销（`data/revoked_tokens.json`）；**2FA（TOTP，RFC 6238）**：`GET /api/auth/2fa/generate`（返回 SVG 二维码 data URL + base32 secret）、`POST /api/auth/2fa/verify`、登录时校验 `otp_code`（缺失/错误返回 402），管理员 `cancel_2fa` 可重置；**LDAP 登录**：`POST /api/auth/login/ldap`（纯 PHP BER 客户端：ldap/ldaps、可选 manager 绑定、subtree 搜索 `(attr=%s)` 或 `(&(...)(...))`、用户 DN 简单绑定；首次登录按 `ldap_default_dir`/`ldap_default_permission` 自动注册，已有用户 `allow_ldap=false` 拒绝；失败计入 IP 限流）；**OIDC SSO 登录**：`GET /api/auth/sso?method=login` 读取 `sso_endpoint_name` 的 OIDC Discovery 并 302 到授权端点，`GET /api/auth/sso_callback` 校验 state（`data/sso_states.json`，5 分钟有效）→ 授权码换 token → userinfo；按 `sub` 复用用户、同用户名绑定 `sso_id`，`sso_auto_register=true` 时自动注册，返回带 `sso_postmessage_origin` 校验的 postMessage HTML（签发 OpenList JWT） |
+| 认证 | `POST /api/auth/login`、`POST /api/auth/login/hash`、`GET /api/auth/logout`、`GET /api/me`、`POST /api/me/update`；兼容 OpenList 的密码哈希（static hash + salt）、HS256 JWT、管理员 `token` 直通；登录失败限流（5 次 / 5 分钟）；登出吊销（`data/revoked_tokens.json`）；**2FA（TOTP，RFC 6238）**：`GET /api/auth/2fa/generate`（返回 SVG 二维码 data URL + base32 secret）、`POST /api/auth/2fa/verify`、登录时校验 `otp_code`（缺失/错误返回 402），管理员 `cancel_2fa` 可重置；**LDAP 登录**：`POST /api/auth/login/ldap`（纯 PHP BER 客户端：ldap/ldaps、可选 manager 绑定、subtree 搜索 `(attr=%s)` 或 `(&(...)(...))`、用户 DN 简单绑定；首次登录按 `ldap_default_dir`/`ldap_default_permission` 自动注册，已有用户 `allow_ldap=false` 拒绝；失败计入 IP 限流）；**OIDC SSO 登录**：`GET /api/auth/sso?method=login` 读取 `sso_endpoint_name` 的 OIDC Discovery 并 302 到授权端点，`GET /api/auth/sso_callback` 校验 state（`data/sso_states.json`，5 分钟有效）→ 授权码换 token → userinfo；按 `sub` 复用用户、同用户名绑定 `sso_id`，`sso_auto_register=true` 时自动注册，返回带 `sso_postmessage_origin` 校验的 postMessage HTML（签发 OpenList JWT）；平台 `Github` 支持 GitHub OAuth 授权码流程（`/login/oauth/authorize`、`/login/oauth/access_token`、`api/user`，`sso_endpoint_name` 可覆盖服务地址），其余直连平台未实现 |
 | 文件读取 | `fs/list`、`fs/get`、`fs/dirs`、`fs/search`（实时遍历，非索引）、`fs/link`（管理员）、`fs/other`（未实现占位） |
 | 文件写入 | `fs/mkdir`、`fs/rename`、`fs/move`、`fs/copy`、`fs/remove`、`fs/batch_rename`、`fs/regex_rename`、`fs/recursive_move`、`fs/remove_empty_directory`、`fs/put`（原始 PUT 上传）、`fs/form`（`multipart/form-data`，含对 `PUT` 的流式解析，官方前端即用此方式上传） |
 | 搜索索引 | SQLite FTS5 索引（附加表 `x_php_search_index`，trigram 分词 + `bin/indexer.php` 后台 worker）：`/api/admin/index/build|update|stop|clear|progress`；`search_index` 非 `none` 时 `fs/search` 走索引（含权限/meta/密码过滤、scope、分页），为 `none` 时回退实时遍历；短关键词（<3 字符）自动用 LIKE 回退（快照仍来自索引） |
@@ -309,6 +309,11 @@ php tests/ldap_smoke.php http://127.0.0.1:5245 admin123
 php -S 127.0.0.1:5256 tests/mock_oidc.php
 php tests/sso_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5256
 
+# 21) GitHub SSO 登录测试（6 项断言：需启动 php -S 127.0.0.1:5259 tests/mock_github.php；
+#     验证授权跳转、回调换 token+api/user、JWT 鉴权、错误 code 拒绝）
+php -S 127.0.0.1:5259 tests/mock_github.php
+php tests/github_sso_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5259
+
 # 18) TMDB 在线刮削测试（5 项断言：需启动 php -S 127.0.0.1:5257 tests/mock_tmdb.php；
 #     验证无 NFO 视频匹配 TMDB 首条结果并写入标题/简介/年份/评分/海报，坏 key 不写入）
 php -S 127.0.0.1:5257 tests/mock_tmdb.php
@@ -359,7 +364,7 @@ openlist-php/
 │  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util、QrCode、S3Auth
 ├─ bin/worker.php        # 后台任务 worker（由 TaskService 自动拉起，或手动/cron 运行）
 ├─ bin/indexer.php       # 搜索索引 worker（由 IndexService 自动拉起，或手动/cron 运行）
-├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php、mock_s3.php、priority2_s3_smoke.php、s3_server_smoke.php、mock_yandex.php、yandex_smoke.php、mock_onedrive.php、onedrive_smoke.php、mock_cloudreve.php、cloudreve_smoke.php、mock_123open.php、open123_smoke.php、mock_gdrive.php、google_smoke.php、offline_download_smoke.php、media_smoke.php、emby_subsonic_smoke.php、mock_ldap.php、ldap_smoke.php、mock_oidc.php、sso_smoke.php、mock_tmdb.php、tmdb_smoke.php、mock_115open.php、open115_smoke.php、urltree_smoke.php
+├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php、mock_s3.php、priority2_s3_smoke.php、s3_server_smoke.php、mock_yandex.php、yandex_smoke.php、mock_onedrive.php、onedrive_smoke.php、mock_cloudreve.php、cloudreve_smoke.php、mock_123open.php、open123_smoke.php、mock_gdrive.php、google_smoke.php、offline_download_smoke.php、media_smoke.php、emby_subsonic_smoke.php、mock_ldap.php、ldap_smoke.php、mock_oidc.php、sso_smoke.php、mock_tmdb.php、tmdb_smoke.php、mock_115open.php、open115_smoke.php、urltree_smoke.php、mock_github.php、github_sso_smoke.php
 ├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
 ├─ start.bat / start.sh
 └─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
@@ -409,7 +414,7 @@ PHP 版只移植了「核心文件服务 + 管理后台」这一层，以下功�
 - **协议服务端**：WebDAV 服务端 `/dav` 已实现常用方法（但 `LOCK` 只返回/记录锁令牌、不做严格锁冲突拦截，`PROPPATCH` 不持久化属性，未实现每用户 `webdav_policy` 的 302/proxy URL 分流）；S3 服务端 `/s3` 已实现（仅单端口挂载 `s3.port=-1`，不监听独立端口；不支持 `PUT/DELETE bucket`、版本控制、流式 SigV4 分块上传；自定义对象元数据/Content-Type 不跨请求持久化，GET 时按扩展名推断 MIME；单次 PUT/UploadPart 在内存缓冲）；FTP/SFTP、MCP 未实现；
 - **多媒体**：轻量媒体库核心已实现（扫描路径、同步扫描 video/music/image/book、公开列表/详情/文件夹/stream_url、播放进度/收藏/继续观看）；Emby `/@emby`、`/@mediabrowser` 与 Subsonic `/@rest` 已实现常用只读浏览/认证/播放重定向子集（见上）；STRM 生成、本地 NFO 刮削、音乐 ID3v2 标签读取与 TMDB 电影在线刮削已实现（见上）；**Douban/书籍在线刮削、在线转码、种子/torrent/seed 未实现**；离线下载已实现内置 Simple HTTP 工具（见上），云盘原生离线下载与外部下载器未实现；
 - **分片上传**：`/api/fs/multipart/*`、`get_direct_upload_info` 未实现（官方前端在文件较小时走 `fs/form`；大文件默认可能尝试分片上传，取决于前端设置）；
-- **认证增强**：2FA（TOTP）已实现（二维码为 SVG data URL，`otpauth://` 可被标准验证器扫描）；**LDAP 登录**已实现（`/api/auth/login/ldap`，纯 PHP BER 简单绑定 + 搜索 + 自动注册；不支持 StartTLS、`ldap_skip_tls_verify` 仅保存未生效、不支持 SASL/复杂过滤器）；**OIDC SSO 登录**已实现（仅 `sso_login_platform=OIDC`，Discovery + 授权码 + userinfo + postMessage；GitHub/Google/Microsoft/Dingtalk/Feishu/Casdoor/`get_sso_id` 绑定流程与兼容模式未实现）；WebAuthn 仍未实现；SSH 公钥、媒体 AppKey 只返回空列表；WebDAV 服务端 Basic 认证与 Go 版一样只校验账号密码，不校验 2FA；
+- **认证增强**：2FA（TOTP）已实现（二维码为 SVG data URL，`otpauth://` 可被标准验证器扫描）；**LDAP 登录**已实现（`/api/auth/login/ldap`，纯 PHP BER 简单绑定 + 搜索 + 自动注册；不支持 StartTLS、`ldap_skip_tls_verify` 仅保存未生效、不支持 SASL/复杂过滤器）；**OIDC SSO 登录**已实现（`sso_login_platform=OIDC` 或 `Github`；OIDC 使用 Discovery + 授权码 + userinfo + postMessage，Github 使用 OAuth 授权码 + api/user；Google/Microsoft/Dingtalk/Feishu/Casdoor/`get_sso_id` 绑定流程与兼容模式未实现）；WebAuthn 仍未实现；SSH 公钥、媒体 AppKey 只返回空列表；WebDAV 服务端 Basic 认证与 Go 版一样只校验账号密码，不校验 2FA；
 - **插件系统**：`/api/public/plugins` 返回空数组，`/api/admin/plugin/*` 未实现；
 - **缓存与负载均衡**：目录缓存已实现（见上）；链接缓存、缩略图仍未实现；`.balance` 挂载仅按最长前缀取第一个，不做轮询均衡；无下载/上传限速与并发连接限制；
 - **数据库**：仅 SQLite（通过 PDO SQLite）；`config.json` 的 MySQL/PostgreSQL 配置不支持；
