@@ -143,6 +143,7 @@ final class App
         return [
             // auth
             '/api/auth/login' => [['POST'], 'none', $auth . '::login'],
+            '/api/auth/login/ldap' => [['POST'], 'none', $auth . '::loginLdap'],
             '/api/auth/login/hash' => [['POST'], 'none', $auth . '::loginHash'],
             '/api/auth/logout' => [['GET', 'POST'], 'auth', $auth . '::logout'],
             '/api/me' => [['GET'], 'auth', $auth . '::me'],

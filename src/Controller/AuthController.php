@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OpenList\Controller;
 
 use OpenList\App;
+use OpenList\Auth\Ldap;
 use OpenList\Auth\Totp;
 use OpenList\Auth\Users;
 use OpenList\Http\ApiException;
@@ -52,6 +53,68 @@ final class AuthController
             return Response::error($e->getMessage(), $e->apiCode);
         }
         return Response::json($data);
+    }
+
+    /** POST /api/auth/login/ldap */
+    public function loginLdap(Request $request): Response
+    {
+        if (!$this->app->settings->getBool('ldap_login_enabled')) {
+            return Response::error('ldap is not enabled', 403);
+        }
+        $ip = $request->clientIp();
+        if ($this->app->auth->isLocked($ip)) {
+            return Response::error(Users::TOO_MANY_ATTEMPTS, 429);
+        }
+        $username = $request->str('username');
+        $password = $request->str('password');
+        if ($username === '' || $password === '') {
+            return Response::error('username and password are required', 400);
+        }
+        $user = $this->app->store->userByName($username);
+        if ($user !== null && empty($user['allow_ldap'])) {
+            return Response::error('login via ldap is not allowed', 403);
+        }
+        try {
+            $ok = Ldap::authenticate(
+                $this->app->settings->get('ldap_server'),
+                $username,
+                $password,
+                $this->app->settings->get('ldap_manager_dn'),
+                $this->app->settings->get('ldap_manager_password'),
+                $this->app->settings->get('ldap_user_search_base'),
+                $this->app->settings->get('ldap_user_search_filter', '(uid=%s)')
+            );
+        } catch (\Throwable $e) {
+            return Response::error('ldap error: ' . $e->getMessage(), 500);
+        }
+        if (!$ok) {
+            $this->app->auth->recordFailure($ip);
+            return Response::error(Users::INVALID_USERNAME_OR_PASSWORD, 400);
+        }
+        if ($user === null) {
+            $perm = (int) $this->app->settings->get('ldap_default_permission', '0');
+            $dir = $this->app->settings->get('ldap_default_dir', '/');
+            $newUser = [
+                'username' => $username,
+                'base_path' => $dir !== '' ? $dir : '/',
+                'role' => Users::ROLE_GENERAL,
+                'disabled' => false,
+                'permission' => $perm,
+                'otp_secret' => '',
+                'sso_id' => '',
+                'authn' => '[]',
+                'allow_ldap' => true,
+            ];
+            Users::setPassword($newUser, bin2hex(random_bytes(16)));
+            $this->app->store->createUser($newUser);
+            $user = $this->app->store->userByName($username);
+            if ($user === null) {
+                return Response::error('failed to register ldap user', 400);
+            }
+        }
+        $this->app->auth->clearFailures($ip);
+        $token = $this->app->auth->generateToken($user);
+        return Response::json(['token' => $token]);
     }
 
     public function logout(Request $request): Response
