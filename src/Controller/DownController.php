@@ -174,6 +174,16 @@ final class DownController
     /** @param array<string,mixed> $link */
     public function serveLink(Request $request, array $link, string $filename, bool $proxyRange = false): Response
     {
+        $maxConn = (int) $this->app->config->get('max_connections', 0);
+        $slot = \OpenList\Support\RateLimiter::acquire($maxConn, $this->app->config->dataDir);
+        if ($slot === false) {
+            return Response::htmlError('too many connections', 503);
+        }
+        if (is_resource($slot)) {
+            register_shutdown_function(static function () use ($slot): void {
+                \OpenList\Support\RateLimiter::release($slot);
+            });
+        }
         $kind = (string) ($link['kind'] ?? '');
         if ($kind === 'local' && isset($link['path']) && is_file((string) $link['path'])) {
             return $this->serveLocalFile((string) $link['path'], $filename, $request);
@@ -223,7 +233,8 @@ final class DownController
         if ($request->method === 'HEAD') {
             return $resp;
         }
-        $resp->stream = static function () use ($file, $start, $length): void {
+        $rate = (int) $this->app->settings->get('stream_max_client_download_speed', '-1');
+        $resp->stream = static function () use ($file, $start, $length, $rate): void {
             $fh = fopen($file, 'rb');
             if ($fh === false) {
                 return;
@@ -236,6 +247,7 @@ final class DownController
                     break;
                 }
                 echo $chunk;
+                \OpenList\Support\RateLimiter::throttle(strlen($chunk), $rate);
                 $remaining -= strlen($chunk);
                 if (ob_get_level() > 0) {
                     @ob_flush();
@@ -258,7 +270,8 @@ final class DownController
         $resp->headers['Accept-Ranges'] = 'bytes';
         $requestRange = $request->header('range');
         $isHead = $request->method === 'HEAD';
-        $resp->stream = static function () use ($url, $upHeaders, $requestRange, $isHead): void {
+        $rate = (int) $this->app->settings->get('stream_max_client_download_speed', '-1');
+        $resp->stream = static function () use ($url, $upHeaders, $requestRange, $isHead, $rate): void {
             if (function_exists('curl_init')) {
                 $ch = curl_init($url);
                 $reqHeaders = [];
@@ -304,8 +317,9 @@ final class DownController
                         }
                         return $len;
                     },
-                    CURLOPT_WRITEFUNCTION => static function ($ch, string $data): int {
+                    CURLOPT_WRITEFUNCTION => static function ($ch, string $data) use ($rate): int {
                         echo $data;
+                        \OpenList\Support\RateLimiter::throttle(strlen($data), $rate);
                         if (ob_get_level() > 0) {
                             @ob_flush();
                         }
@@ -331,7 +345,21 @@ final class DownController
                 return;
             }
             if (!$isHead) {
-                fpassthru($in);
+                while (!feof($in)) {
+                    $chunk = fread($in, 65536);
+                    if ($chunk === false || $chunk === '') {
+                        break;
+                    }
+                    echo $chunk;
+                    \OpenList\Support\RateLimiter::throttle(strlen($chunk), $rate);
+                    if (ob_get_level() > 0) {
+                        @ob_flush();
+                    }
+                    @flush();
+                    if (connection_aborted()) {
+                        break;
+                    }
+                }
             }
             fclose($in);
         };

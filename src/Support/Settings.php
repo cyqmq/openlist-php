@@ -154,6 +154,12 @@ final class Settings
             ['seed_auto_generate_policy', 'off', self::TYPE_SELECT, 'off,on', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
             ['seed_default_trackers', '', self::TYPE_TEXT, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
             ['seed_async_threshold_mb', '512', self::TYPE_NUMBER, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['aria2_uri', '', self::TYPE_STRING, '', self::GROUP_OFFLINE_DOWNLOAD, self::FLAG_PRIVATE],
+            ['aria2_secret', '', self::TYPE_STRING, '', self::GROUP_OFFLINE_DOWNLOAD, self::FLAG_PRIVATE],
+            ['qbittorrent_url', '', self::TYPE_STRING, '', self::GROUP_OFFLINE_DOWNLOAD, self::FLAG_PRIVATE],
+            ['qbittorrent_seedtime', '0', self::TYPE_NUMBER, '', self::GROUP_OFFLINE_DOWNLOAD, self::FLAG_PRIVATE],
+            ['transmission_uri', '', self::TYPE_STRING, '', self::GROUP_OFFLINE_DOWNLOAD, self::FLAG_PRIVATE],
+            ['transmission_seedtime', '0', self::TYPE_NUMBER, '', self::GROUP_OFFLINE_DOWNLOAD, self::FLAG_PRIVATE],
             ['transcode_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_TRANSCODE, self::FLAG_PRIVATE],
             ['transcode_run_mode', 'local', self::TYPE_SELECT, 'local,remote,hybrid', self::GROUP_TRANSCODE, self::FLAG_PRIVATE],
             ['transcode_min_size_gb', '5', self::TYPE_NUMBER, '', self::GROUP_TRANSCODE, self::FLAG_PRIVATE],
@@ -212,6 +218,7 @@ final class Settings
             ['ftp_public_host', '127.0.0.1', self::TYPE_STRING, '', self::GROUP_FTP, self::FLAG_PRIVATE],
             ['stream_max_client_download_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],
             ['stream_max_client_upload_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],
+            ['link_cache_ttl', '0', self::TYPE_NUMBER, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
         ];
         $out = [];
         foreach ($items as $i => $it) {

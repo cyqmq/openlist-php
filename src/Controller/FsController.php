@@ -9,6 +9,7 @@ use OpenList\Auth\Users;
 use OpenList\Driver\DriverRegistry;
 use OpenList\Fs\Fs;
 use OpenList\Fs\IndexService;
+use OpenList\Fs\MultipartService;
 use OpenList\Fs\Obj;
 use OpenList\Fs\OfflineDownloadService;
 use OpenList\Fs\Policy;
@@ -996,6 +997,135 @@ final class FsController
             $this->fail('no valid urls', 400);
         }
         return Response::json(['tasks' => $out]);
+    }
+
+    public function multipartInit(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('unauthorized', 401);
+        }
+        $raw = (string) $request->header('file-path');
+        if ($raw === '') {
+            return Response::error('File-Path header is required', 400);
+        }
+        $sizeHeader = trim((string) $request->header('x-file-size'));
+        if ($sizeHeader === '' || !preg_match('/^\d+$/', $sizeHeader)) {
+            return Response::error('multipart upload requires a valid X-File-Size header', 400);
+        }
+        $size = (int) $sizeHeader;
+        $requestedChunk = (int) $request->header('x-chunk-size', '0');
+        $overwrite = strtolower((string) $request->header('overwrite')) !== 'false';
+        try {
+            $snap = (new MultipartService($this->app))->init($user, $raw, $size, $requestedChunk, $overwrite);
+            return Response::json($snap);
+        } catch (\Throwable $e) {
+            $msg = $e->getMessage();
+            $code = (str_contains($msg, 'disabled') || str_contains($msg, 'file exists') || str_contains($msg, 'permission')) ? 403 : 400;
+            return Response::error($msg, $code);
+        }
+    }
+
+    public function multipartChunk(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('unauthorized', 401);
+        }
+        $id = (string) $request->header('x-upload-id');
+        $idxHeader = trim((string) $request->header('x-chunk-index'));
+        if ($id === '' || $idxHeader === '' || !preg_match('/^-?\d+$/', $idxHeader)) {
+            return Response::error('invalid X-Chunk-Index header', 400);
+        }
+        try {
+            $body = $request->rawBody();
+            \OpenList\Support\RateLimiter::throttle(strlen($body), $this->app->settings->getInt('stream_max_client_upload_speed', -1));
+            $snap = (new MultipartService($this->app))->chunk($user, $id, (int) $idxHeader, $body);
+            return Response::json($snap);
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+    }
+
+    public function multipartComplete(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('unauthorized', 401);
+        }
+        $id = (string) $request->header('x-upload-id');
+        if ($id === '') {
+            return Response::error('X-Upload-Id header is required', 400);
+        }
+        try {
+            return Response::json((new MultipartService($this->app))->complete($user, $id));
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+    }
+
+    public function multipartStatus(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('unauthorized', 401);
+        }
+        try {
+            $id = $request->str('upload_id');
+            $snap = (new MultipartService($this->app))->status($user, $id, $request->str('path'), $request->int('size', 0));
+            return Response::json($snap);
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+    }
+
+    public function multipartAbort(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('unauthorized', 401);
+        }
+        $id = (string) $request->header('x-upload-id');
+        if ($id === '') {
+            return Response::error('X-Upload-Id header is required', 400);
+        }
+        try {
+            (new MultipartService($this->app))->abort($user, $id);
+            return Response::json(null);
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+    }
+
+    /** POST /api/fs/get_direct_upload_info */
+    public function getDirectUploadInfo(Request $request): Response
+    {
+        $user = $this->app->user;
+        if ($user === null) {
+            return Response::error('unauthorized', 401);
+        }
+        $path = (string) $request->param('path', '');
+        $fileName = trim((string) $request->param('file_name', ''));
+        if ($fileName === '' || str_contains($fileName, '..') || str_starts_with($fileName, '/') || str_starts_with($fileName, '\\')) {
+            return Response::error('invalid file name', 403);
+        }
+        try {
+            $dir = $this->joinUserPath($user, rawurldecode($path));
+            $dst = Path::join($dir, $fileName);
+            $meta = $this->app->fs->nearestMeta($dir);
+            if (!Policy::canWrite($user, $meta, $dir)) {
+                return Response::error('permission denied', 403);
+            }
+            $overwrite = strtolower((string) $request->header('overwrite')) !== 'false';
+            if (!$overwrite && $this->app->fs->rawExists($dst)) {
+                return Response::error('file exists', 403);
+            }
+            return Response::json(null);
+        } catch (ApiException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
     }
 
     private static function isInvalidName(string $name): bool

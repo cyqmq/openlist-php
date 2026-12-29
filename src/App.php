@@ -240,6 +240,12 @@ final class App
             '/api/fs/media/resume' => [['GET'], 'auth', MediaController::class . '::resume'],
             '/api/fs/put' => [['PUT'], 'auth', $fs . '::put'],
             '/api/fs/form' => [['PUT', 'POST'], 'auth', $fs . '::form'],
+            '/api/fs/multipart/init' => [['POST'], 'auth', $fs . '::multipartInit'],
+            '/api/fs/multipart/chunk' => [['PUT'], 'auth', $fs . '::multipartChunk'],
+            '/api/fs/multipart/complete' => [['POST'], 'auth', $fs . '::multipartComplete'],
+            '/api/fs/multipart/status' => [['GET'], 'auth', $fs . '::multipartStatus'],
+            '/api/fs/multipart/abort' => [['POST'], 'auth', $fs . '::multipartAbort'],
+            '/api/fs/get_direct_upload_info' => [['POST'], 'auth', $fs . '::getDirectUploadInfo'],
             '/api/fs/link' => [['POST'], 'admin', $fs . '::link'],
             '/api/fs/other' => [['GET', 'POST'], 'auth', $fs . '::other'],
             // sharing (authenticated, not guest)
@@ -280,6 +286,9 @@ final class App
             '/api/admin/setting/default' => [['GET', 'POST'], 'admin', $admin . '::settingDefault'],
             '/api/admin/setting/delete' => [['POST'], 'admin', $admin . '::settingDelete'],
             '/api/admin/setting/reset_token' => [['POST'], 'admin', $admin . '::settingResetToken'],
+            '/api/admin/setting/set_aria2' => [['POST'], 'admin', $admin . '::setAria2'],
+            '/api/admin/setting/set_qbit' => [['POST'], 'admin', $admin . '::setQbittorrent'],
+            '/api/admin/setting/set_transmission' => [['POST'], 'admin', $admin . '::setTransmission'],
             // admin: meta
             '/api/admin/meta/list' => [['GET'], 'admin', $admin . '::metaList'],
             '/api/admin/meta/get' => [['GET'], 'admin', $admin . '::metaGet'],

@@ -415,6 +415,30 @@ final class AdminController
         return Response::json(null);
     }
 
+    /** POST /api/admin/setting/set_aria2 */
+    public function setAria2(Request $request): Response
+    {
+        $this->app->settings->set('aria2_uri', $request->str('uri'));
+        $this->app->settings->set('aria2_secret', $request->str('secret'));
+        return Response::json('ok');
+    }
+
+    /** POST /api/admin/setting/set_qbit */
+    public function setQbittorrent(Request $request): Response
+    {
+        $this->app->settings->set('qbittorrent_url', $request->str('url'));
+        $this->app->settings->set('qbittorrent_seedtime', (string) $request->int('seedtime', 0));
+        return Response::json('ok');
+    }
+
+    /** POST /api/admin/setting/set_transmission */
+    public function setTransmission(Request $request): Response
+    {
+        $this->app->settings->set('transmission_uri', $request->str('uri'));
+        $this->app->settings->set('transmission_seedtime', (string) $request->int('seedtime', 0));
+        return Response::json('ok');
+    }
+
     public function userSshkeyList(Request $request): Response
     {
         $uid = $request->int('uid', 0);

@@ -45,6 +45,7 @@ final class S3Auth
         $amzDate = '';
         $payloadHash = '';
         $canonicalQuery = '';
+        $streamingPayload = '';
 
         if ($presigned) {
             foreach (['X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires', 'X-Amz-SignedHeaders', 'X-Amz-Signature'] as $need) {
@@ -101,10 +102,10 @@ final class S3Auth
                         return self::fail('AccessDenied', 'Missing x-amz-content-sha256 header');
                     }
                 }
-                if ($payloadHash === 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD' || $payloadHash === 'STREAMING-UNSIGNED-PAYLOAD-TRAILER' || $payloadHash === 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER') {
-                    return self::fail('NotImplemented', 'Streaming SigV4 payloads are not supported by this S3 server; use a regular or unsigned payload');
-                }
-                if ($payloadHash !== 'UNSIGNED-PAYLOAD' && !hash_equals($payloadHash, hash('sha256', $body))) {
+                $streamingPayload = '';
+                if (in_array($payloadHash, ['STREAMING-AWS4-HMAC-SHA256-PAYLOAD', 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER', 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'], true)) {
+                    $streamingPayload = $payloadHash;
+                } elseif ($payloadHash !== 'UNSIGNED-PAYLOAD' && !hash_equals($payloadHash, hash('sha256', $body))) {
                     return self::fail('XAmzContentSHA256Mismatch', 'The provided x-amz-content-sha256 header does not match the payload');
                 }
                 $canonicalQuery = self::canonicalQuery($pairs);
@@ -165,7 +166,15 @@ final class S3Auth
             $stringToSign = "AWS4-HMAC-SHA256\n" . $amzDate . "\n" . $scope . "\n" . hash('sha256', $canonicalRequest);
             $expected = hash_hmac('sha256', $stringToSign, $signingKey);
             if (hash_equals($expected, $signature)) {
-                return ['ok' => true, 'code' => '', 'message' => '', 'presigned' => $presigned];
+                $res = ['ok' => true, 'code' => '', 'message' => '', 'presigned' => $presigned];
+                if ($streamingPayload !== '') {
+                    $res['streaming'] = $streamingPayload;
+                    $res['signing_key'] = bin2hex($signingKey);
+                    $res['amz_date'] = $amzDate;
+                    $res['scope'] = $scope;
+                    $res['signature'] = $signature;
+                }
+                return $res;
             }
         }
         return self::fail('SignatureDoesNotMatch', 'The request signature we calculated does not match the signature you provided.');

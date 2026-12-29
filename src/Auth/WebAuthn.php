@@ -131,6 +131,15 @@ final class WebAuthn
             $der = hex2bin($curves[$crv][1]) . "\x04" . $x . $y;
             return ["-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n", $alg];
         }
+        if ($kty === 1) {
+            $crv = $cose[-1] ?? null;
+            $x = $cose[-2] ?? null;
+            if ($crv !== 6 || !is_string($x) || strlen($x) !== 32) {
+                throw new \RuntimeException('only Ed25519 OKP keys are supported');
+            }
+            $der = hex2bin('302a300506032b6570032100') . $x;
+            return ["-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n", $alg];
+        }
         if ($kty === 3) {
             $n = $cose[-1] ?? null;
             $e = $cose[-2] ?? null;
@@ -178,6 +187,7 @@ final class WebAuthn
     public static function opensslAlgFor(int $coseAlg): int|string
     {
         return match ($coseAlg) {
+            -8 => 0,
             -7, -257, -37 => OPENSSL_ALGO_SHA256,
             -35, -258 => OPENSSL_ALGO_SHA384,
             -36, -259 => OPENSSL_ALGO_SHA512,
@@ -222,15 +232,68 @@ final class WebAuthn
                 throw new \RuntimeException('unsupported attestation format: ' . $fmt);
             }
             $stmt = is_array($cbor['attStmt'] ?? null) ? $cbor['attStmt'] : [];
-            if (!empty($stmt['x5c'])) {
-                throw new \RuntimeException('x5c attestation verification is not supported');
-            }
             $sig = $stmt['sig'] ?? null;
             if (!is_string($sig) || $sig === '' || $clientDataHash === null) {
                 throw new \RuntimeException('invalid packed attestation statement');
             }
             $stmtAlg = (int) ($stmt['alg'] ?? $alg);
-            $ok = @openssl_verify($authData . $clientDataHash, $sig, $pem, self::opensslAlgFor($stmtAlg));
+            $verifyKey = $pem;
+            if (!empty($stmt['x5c'])) {
+                if (!is_array($stmt['x5c'])) {
+                    throw new \RuntimeException('invalid x5c certificate list');
+                }
+                $certs = [];
+                foreach ($stmt['x5c'] as $b64) {
+                    if (!is_string($b64)) {
+                        continue;
+                    }
+                    $der = $b64;
+                    if (str_contains($der, 'BEGIN CERTIFICATE')) {
+                        $der = (string) preg_replace('/-----[^-]+-----|\s+/', '', $der);
+                    }
+                    $raw = base64_decode($der, true);
+                    if ($raw !== false && $raw !== '' && $raw[0] === "\x30") {
+                        $der = $raw;
+                    }
+                    if ($der === '' || $der[0] !== "\x30") {
+                        continue;
+                    }
+                    $x509 = @openssl_x509_read("-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END CERTIFICATE-----\n");
+                    if ($x509 === false) {
+                        throw new \RuntimeException('invalid x5c certificate');
+                    }
+                    $certs[] = $x509;
+                }
+                if ($certs === []) {
+                    throw new \RuntimeException('empty x5c certificate list');
+                }
+                $now = time();
+                foreach ($certs as $cert) {
+                    $info = openssl_x509_parse($cert);
+                    if (!is_array($info) || ($info['validFrom_time_t'] ?? 0) > $now + 60 || ($info['validTo_time_t'] ?? 0) < $now - 60) {
+                        throw new \RuntimeException('x5c certificate not valid');
+                    }
+                }
+                // Verify chain signatures (leaf -> ... -> root, root self-signed).
+                for ($i = 0, $n = count($certs); $i < $n; $i++) {
+                    $issuer = $i + 1 < $n ? $certs[$i + 1] : $certs[$i];
+                    if (@openssl_x509_verify($certs[$i], $issuer) !== 1) {
+                        throw new \RuntimeException('x5c certificate chain verification failed');
+                    }
+                }
+                $leafKey = @openssl_pkey_get_public($certs[0]);
+                if ($leafKey === false) {
+                    throw new \RuntimeException('invalid x5c leaf public key');
+                }
+                $leafPem = (string) (openssl_pkey_get_details($leafKey)['key'] ?? '');
+                $credKey = @openssl_pkey_get_public($pem);
+                $credPem = $credKey !== false ? (string) (openssl_pkey_get_details($credKey)['key'] ?? '') : '';
+                if ($leafPem === '' || $credPem === '' || trim($leafPem) !== trim($credPem)) {
+                    throw new \RuntimeException('x5c certificate key does not match credential key');
+                }
+                $verifyKey = $leafPem;
+            }
+            $ok = @openssl_verify($authData . $clientDataHash, $sig, $verifyKey, self::opensslAlgFor($stmtAlg));
             if ($ok !== 1) {
                 throw new \RuntimeException('attestation verification failed');
             }

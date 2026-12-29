@@ -58,6 +58,14 @@ final class S3ServerController
         if (!$auth['ok']) {
             return $this->errorXml(403, $auth['code'], $auth['message'], $request);
         }
+        if (!empty($auth['streaming']) && $body !== '') {
+            $decoded = $this->decodeStreamingBody($body, $auth);
+            if (is_string($decoded)) {
+                $body = $decoded;
+            } else {
+                return $this->errorXml(403, $decoded[0], $decoded[1], $request);
+            }
+        }
 
         $this->cleanupUploads();
 
@@ -84,6 +92,12 @@ final class S3ServerController
             $key = substr($trimmed, $slash + 1);
         }
         $bucket = $this->bucketByName($bucketName);
+        if ($key === '' && $method === 'PUT') {
+            return $this->withRequestId($this->createBucket($request, $bucketName, $bucket), $request);
+        }
+        if ($key === '' && $method === 'DELETE' && $bucket !== null) {
+            return $this->withRequestId($this->deleteBucket($bucket, $request), $request);
+        }
         if ($bucket === null) {
             return $this->errorXml(404, 'NoSuchBucket', 'The specified bucket does not exist', $request);
         }
@@ -162,6 +176,129 @@ final class S3ServerController
     // ------------------------------------------------------------------
 
     /** @return array<string,string> */
+    /** Decode aws-chunked streaming payload and verify chunk signatures when signed. */
+    private function decodeStreamingBody(string $body, array $auth): string|array
+    {
+        $mode = (string) ($auth['streaming'] ?? '');
+        $verify = $mode === 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD' || $mode === 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER';
+        $key = isset($auth['signing_key']) ? hex2bin((string) $auth['signing_key']) : '';
+        $amzDate = (string) ($auth['amz_date'] ?? '');
+        $scope = (string) ($auth['scope'] ?? '');
+        $prevSig = (string) ($auth['signature'] ?? '');
+        $out = '';
+        $pos = 0;
+        $len = strlen($body);
+        $guard = 0;
+        while ($pos < $len && $guard++ < 1000000) {
+            $crlf = strpos($body, "\r\n", $pos);
+            if ($crlf === false) {
+                return ['InvalidRequest', 'Malformed aws-chunked payload'];
+            }
+            $line = substr($body, $pos, $crlf - $pos);
+            $pos = $crlf + 2;
+            $parts = explode(';', $line);
+            $sizeHex = trim($parts[0]);
+            if ($sizeHex === '' || !ctype_xdigit($sizeHex)) {
+                return ['InvalidRequest', 'Invalid chunk size'];
+            }
+            $size = hexdec($sizeHex);
+            $chunkSig = '';
+            foreach (array_slice($parts, 1) as $p) {
+                if (str_starts_with($p, 'chunk-signature=')) {
+                    $chunkSig = strtolower(substr($p, 16));
+                }
+            }
+            $data = substr($body, $pos, (int) $size);
+            if (strlen($data) < $size) {
+                return ['InvalidRequest', 'Truncated aws-chunked chunk'];
+            }
+            $pos += (int) $size;
+            if (substr($body, $pos, 2) === "\r\n") {
+                $pos += 2;
+            }
+            if ($verify) {
+                if ($chunkSig === '' || $key === false) {
+                    return ['SignatureDoesNotMatch', 'Missing chunk signature'];
+                }
+                $sts = "AWS4-HMAC-SHA256-PAYLOAD\n" . $amzDate . "\n" . $scope . "\n" . $prevSig . "\n"
+                    . hash('sha256', '') . "\n" . hash('sha256', $data);
+                $expected = hash_hmac('sha256', $sts, $key);
+                if (!hash_equals($expected, $chunkSig)) {
+                    return ['SignatureDoesNotMatch', 'Chunk signature mismatch'];
+                }
+                $prevSig = $chunkSig;
+            }
+            if ($size === 0) {
+                // Consume optional trailing headers until empty line.
+                while ($pos < $len) {
+                    $next = strpos($body, "\r\n", $pos);
+                    if ($next === false) {
+                        break;
+                    }
+                    $tline = substr($body, $pos, $next - $pos);
+                    $pos = $next + 2;
+                    if ($tline === '') {
+                        break;
+                    }
+                }
+                break;
+            }
+            $out .= $data;
+        }
+        return $out;
+    }
+
+    private function createBucket(Request $request, string $name, ?array $existing): Response
+    {
+        if (!preg_match('/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/', $name)) {
+            return $this->errorXml(400, 'InvalidBucketName', 'The specified bucket is not valid.', $request);
+        }
+        if ($existing !== null) {
+            return $this->errorXml(409, 'BucketAlreadyOwnedByYou', 'Your previous request to create the named bucket succeeded and you already own it.', $request);
+        }
+        $path = trim((string) ($request->query['path'] ?? $request->header('x-openlist-bucket-path', '')));
+        if ($path === '') {
+            $path = '/' . $name;
+        }
+        if (!str_starts_with($path, '/')) {
+            $path = '/' . $path;
+        }
+        $path = \OpenList\Support\Path::fixAndClean($path);
+        try {
+            if (!$this->app->fs->rawExists($path)) {
+                // Try creating the virtual directory chain when writable storage backs its parent.
+                $segments = explode('/', trim($path, '/'));
+                $cur = '';
+                foreach ($segments as $seg) {
+                    $cur .= '/' . $seg;
+                    if (!$this->app->fs->rawExists($cur)) {
+                        $this->app->fs->rawMakeDir($cur);
+                    }
+                }
+            }
+            if (!$this->app->fs->rawGet($path)->isDir) {
+                return $this->errorXml(400, 'InvalidBucketPath', 'Bucket path is not a directory', $request);
+            }
+        } catch (\Throwable $e) {
+            return $this->errorXml(400, 'InvalidBucketPath', 'Bucket path is not available: ' . $e->getMessage(), $request);
+        }
+        $buckets = $this->buckets();
+        $buckets[] = ['name' => $name, 'path' => $path];
+        $this->app->settings->set('s3_buckets', (string) json_encode($buckets, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        return Response::raw('', 'application/xml', 200);
+    }
+
+    private function deleteBucket(array $bucket, Request $request): Response
+    {
+        $objects = array_filter($this->collectObjects($bucket), static fn ($o) => empty($o['synthetic']));
+        if ($objects !== []) {
+            return $this->errorXml(409, 'BucketNotEmpty', 'The bucket you tried to delete is not empty', $request);
+        }
+        $buckets = array_values(array_filter($this->buckets(), static fn ($b) => (string) ($b['name'] ?? '') !== (string) $bucket['name']));
+        $this->app->settings->set('s3_buckets', (string) json_encode($buckets, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        return Response::raw('', 'application/xml', 204);
+    }
+
     private function credentials(): array
     {
         $ak = $this->app->settings->get('s3_access_key_id', '');

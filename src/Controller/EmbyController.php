@@ -143,6 +143,27 @@ final class EmbyController
         return $this->app->apiUrl($request) . '/p' . Path::encodePath($path) . '?sign=' . rawurlencode($sign);
     }
 
+    private function webSocketHandshake(Request $request): Response
+    {
+        $key = trim($request->header('sec-websocket-key'));
+        $upgrade = strtolower(trim($request->header('upgrade')));
+        $version = trim($request->header('sec-websocket-version'));
+        if ($key === '' || $upgrade !== 'websocket' || ($version !== '' && $version !== '13')) {
+            $resp = $this->err(426, 'Upgrade Required');
+            return $resp->withHeader('Upgrade', 'websocket')->withHeader('Sec-WebSocket-Version', '13');
+        }
+        $accept = base64_encode(sha1($key . '258EAFA5-E914-47DA-95CA-C5AB0DC85B11', true));
+        $resp = new Response();
+        $resp->status = 101;
+        $resp->headers = [
+            'Upgrade' => 'websocket',
+            'Connection' => 'Upgrade',
+            'Sec-WebSocket-Accept' => $accept,
+        ];
+        $resp->body = '';
+        return $resp;
+    }
+
     public function handle(Request $request, string $prefix, string $sub): Response
     {
         if (!$this->enabled()) {
@@ -151,6 +172,9 @@ final class EmbyController
         $method = $request->method;
         $sub = '/' . trim($sub, '/');
         $lower = strtolower($sub);
+        if ($lower === '/embywebsocket') {
+            return $this->webSocketHandshake($request);
+        }
 
         if ($lower === '/system/info/public' && $method === 'GET') {
             return $this->json(200, [

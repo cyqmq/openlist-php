@@ -277,6 +277,7 @@ final class WebAuthnController
                 ['type' => 'public-key', 'alg' => -7], ['type' => 'public-key', 'alg' => -35],
                 ['type' => 'public-key', 'alg' => -36], ['type' => 'public-key', 'alg' => -257],
                 ['type' => 'public-key', 'alg' => -258], ['type' => 'public-key', 'alg' => -259],
+                ['type' => 'public-key', 'alg' => -8],
             ],
             'timeout' => 60000,
             'attestation' => 'none',

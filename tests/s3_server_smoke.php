@@ -386,6 +386,43 @@ s3check(@file_get_contents($fixture . '/copy-driver.txt') === 'written via S3 dr
 $driver->remove('/copy-driver.txt', false);
 s3check(!file_exists($fixture . '/copy-driver.txt'), 'S3Driver delete through built-in server');
 
+echo "== Streaming SigV4 / bucket create-delete ==\n";
+$host = (string) parse_url($base, PHP_URL_HOST);
+$port = parse_url($base, PHP_URL_PORT);
+if ($port !== null) {
+    $host .= ':' . $port;
+}
+$amzDate = gmdate('Ymd\THis\Z');
+$date = substr($amzDate, 0, 8);
+$scope = "$date/$region/s3/aws4_request";
+$payloadHash = 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD';
+$canonicalHeaders = "host:$host\nx-amz-content-sha256:$payloadHash\nx-amz-date:$amzDate\n";
+$signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+$canonicalRequest = "PUT\n/s3/$bucket/stream.txt\n\n" . $canonicalHeaders . "\n" . $signedHeaders . "\n" . $payloadHash;
+$sts = "AWS4-HMAC-SHA256\n$amzDate\n$scope\n" . hash('sha256', $canonicalRequest);
+$seedSig = hash_hmac('sha256', $sts, s3signingKey($SK, $date));
+$chunk1 = 'hello ';
+$chunk2 = 'stream';
+$s1sts = "AWS4-HMAC-SHA256-PAYLOAD\n$amzDate\n$scope\n$seedSig\n" . hash('sha256', '') . "\n" . hash('sha256', $chunk1);
+$sig1 = hash_hmac('sha256', $s1sts, s3signingKey($SK, $date));
+$s2sts = "AWS4-HMAC-SHA256-PAYLOAD\n$amzDate\n$scope\n$sig1\n" . hash('sha256', '') . "\n" . hash('sha256', $chunk2);
+$sig2 = hash_hmac('sha256', $s2sts, s3signingKey($SK, $date));
+$s0sts = "AWS4-HMAC-SHA256-PAYLOAD\n$amzDate\n$scope\n$sig2\n" . hash('sha256', '') . "\n" . hash('sha256', '');
+$sig0 = hash_hmac('sha256', $s0sts, s3signingKey($SK, $date));
+$streamBody = dechex(strlen($chunk1)) . ';chunk-signature=' . $sig1 . "\r\n" . $chunk1 . "\r\n"
+    . dechex(strlen($chunk2)) . ';chunk-signature=' . $sig2 . "\r\n" . $chunk2 . "\r\n"
+    . "0;chunk-signature=$sig0\r\n\r\n";
+$auth = 'AWS4-HMAC-SHA256 Credential=' . $AK . '/' . $scope . ', SignedHeaders=' . $signedHeaders . ', Signature=' . $seedSig;
+$r = s3http('PUT', $base . '/s3/' . $bucket . '/stream.txt', [
+    'Host' => $host, 'X-Amz-Date' => $amzDate, 'X-Amz-Content-Sha256' => $payloadHash,
+    'Authorization' => $auth, 'Content-Encoding' => 'aws-chunked', 'Content-Length' => (string) strlen($streamBody),
+], $streamBody);
+s3check($r['status'] === 200 && @file_get_contents($fixture . '/stream.txt') === 'hello stream', 'streaming SigV4 aws-chunked PUT verifies chunks and stores decoded object', $r);
+$r = s3signedRequest('PUT', '/s3/newbucket', [['path', '/s3data/newbucket']]);
+s3check($r['status'] === 200 && str_contains(s3signedRequest('GET', '/s3')['body'], '<Name>newbucket</Name>'), 'CreateBucket adds mapped bucket when path query provided', $r);
+$r = s3signedRequest('DELETE', '/s3/newbucket');
+s3check($r['status'] === 204 && !str_contains(s3signedRequest('GET', '/s3')['body'], '<Name>newbucket</Name>'), 'DeleteBucket removes empty bucket', $r);
+
 echo "== Cleanup ==\n";
 s3api('POST', '/api/admin/storage/delete?id=' . $s3dataId);
 s3api('POST', '/api/admin/setting/save', [

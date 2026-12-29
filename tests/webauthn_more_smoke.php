@@ -53,6 +53,20 @@ function wcbMap(array $pairs): string
     }
     return $out;
 }
+function wcbArray(array $items): string
+{
+    $out = wcbHead(4, count($items));
+    foreach ($items as $v) {
+        $out .= $v;
+    }
+    return $out;
+}
+function wcoseEd(OpenSSLAsymmetricKey $key, int $alg): string
+{
+    $d = openssl_pkey_get_details($key);
+    $x = (string) ($d['ed25519']['pub_key'] ?? '');
+    return wcbMap([[1, wcbUint(1)], [3, wcbUint($alg)], [-1, wcbUint(6)], [-2, wcbBytes($x)]]);
+}
 function wcoseEc(OpenSSLAsymmetricKey $key, int $alg, int $crv): string
 {
     $d = openssl_pkey_get_details($key);
@@ -65,7 +79,7 @@ function wcoseRsa(OpenSSLAsymmetricKey $key, int $alg): string
 }
 function wOpensslAlg(int $alg): int
 {
-    return match ($alg) { -35, -258 => OPENSSL_ALGO_SHA384, -36, -259 => OPENSSL_ALGO_SHA512, default => OPENSSL_ALGO_SHA256 };
+    return match ($alg) { -8 => 0, -35, -258 => OPENSSL_ALGO_SHA384, -36, -259 => OPENSSL_ALGO_SHA512, default => OPENSSL_ALGO_SHA256 };
 }
 $login = wr('POST', $base . '/api/auth/login/hash', ['username' => 'admin', 'password' => hash('sha256', $pw . '-https://github.com/alist-org/alist')]);
 $token = (string) ($login['json']['data']['token'] ?? '');
@@ -75,7 +89,7 @@ wa('POST', '/api/admin/setting/save', [['key' => 'webauthn_login_enabled', 'valu
 $rpId = '127.0.0.1';
 $origin = $base;
 
-function wregister(string $base, string $token, string $rpId, string $origin, string $cose, int $alg, ?OpenSSLAsymmetricKey $attKey = null, string $fmt = 'none', ?OpenSSLAsymmetricKey $badSigner = null): array
+function wregister(string $base, string $token, string $rpId, string $origin, string $cose, int $alg, ?OpenSSLAsymmetricKey $attKey = null, string $fmt = 'none', ?OpenSSLAsymmetricKey $badSigner = null, ?array $x5c = null): array
 {
     $r = wa('GET', '/api/authn/webauthn_begin_registration', null, $token);
     $opts = $r['json']['data']['options']['publicKey'] ?? [];
@@ -89,7 +103,11 @@ function wregister(string $base, string $token, string $rpId, string $origin, st
     if ($fmt === 'packed') {
         $signer = $badSigner ?? $attKey;
         openssl_sign($authData . hash('sha256', $clientJson, true), $sig, $signer, wOpensslAlg($alg));
-        $attStmt = wcbMap([['alg', wcbUint($alg)], ['sig', wcbBytes($sig)]]);
+        $pairs = [['alg', wcbUint($alg)], ['sig', wcbBytes($sig)]];
+        if ($x5c !== null) {
+            $pairs[] = ['x5c', wcbArray(array_map(static fn ($c) => wcbBytes((string) base64_decode($c, true)), $x5c))];
+        }
+        $attStmt = wcbMap($pairs);
     }
     $att = wcbMap([['fmt', wcbText($fmt)], ['attStmt', $attStmt], ['authData', wcbBytes($authData)]]);
     $body = ['id' => wb64u($credId), 'rawId' => wb64u($credId), 'type' => 'public-key', 'response' => ['clientDataJSON' => wb64u($clientJson), 'attestationObject' => wb64u($att)]];
@@ -124,6 +142,14 @@ $r = wlogin($base, $rpId, $origin, $cidRsa, $kRsa, -257);
 $wt = (string) ($r['json']['data']['token'] ?? '');
 wck(($r['json']['code'] ?? 0) === 200 && $wt !== '' && (wa('GET', '/api/me', null, $wt)['json']['data']['username'] ?? '') === 'admin', 'login with RS256 signature and authenticate JWT', $r['json'] ?? $r['body']);
 
+echo "== Ed25519 ==\n";
+$kEd = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_ED25519, 'config' => is_file($cnf) ? $cnf : null]);
+[$r, $cidEd] = wregister($base, $token, $rpId, $origin, wcoseEd($kEd, -8), -8);
+wck(($r['json']['code'] ?? 0) === 200, 'register Ed25519 credential', $r['json'] ?? $r['body']);
+$r = wlogin($base, $rpId, $origin, $cidEd, $kEd, -8);
+$wt = (string) ($r['json']['data']['token'] ?? '');
+wck(($r['json']['code'] ?? 0) === 200 && $wt !== '' && (wa('GET', '/api/me', null, $wt)['json']['data']['username'] ?? '') === 'admin', 'login with Ed25519 signature and authenticate JWT', $r['json'] ?? $r['body']);
+
 echo "== Packed self-attestation ==\n";
 $kP1 = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1', 'config' => is_file($cnf) ? $cnf : null]);
 [$r, $cidP1] = wregister($base, $token, $rpId, $origin, wcoseEc($kP1, -7, 1), -7, $kP1, 'packed');
@@ -136,8 +162,22 @@ $kOther = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_nam
 wck(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['message'] ?? ''), 'attestation'), 'packed attestation with wrong signer rejected', $r['json'] ?? $r['body']);
 [$r] = wregister($base, $token, $rpId, $origin, wcoseEc($kP2, -7, 1), -7, $kP2, 'tpm');
 wck(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['message'] ?? ''), 'unsupported attestation'), 'unsupported attestation format rejected', $r['json'] ?? $r['body']);
+
+echo "== Packed x5c attestation ==\n";
+$kX = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1', 'config' => is_file($cnf) ? $cnf : null]);
+$csr = openssl_csr_new(['commonName' => 'openlist-webauthn-test'], $kX, ['config' => $cnf]);
+$cert = openssl_csr_sign($csr, null, $kX, 30, ['config' => $cnf]);
+openssl_x509_export($cert, $certPem);
+$certB64 = preg_replace('/-----[^-]+-----|\s+/', '', (string) $certPem);
+[$r, $cidX] = wregister($base, $token, $rpId, $origin, wcoseEc($kX, -7, 1), -7, $kX, 'packed', null, [$certB64]);
+wck(($r['json']['code'] ?? 0) === 200, 'packed x5c attestation with valid certificate accepted', $r['json'] ?? $r['body']);
+$r = wlogin($base, $rpId, $origin, $cidX, $kX, -7);
+wck(($r['json']['code'] ?? 0) === 200 && ($r['json']['data']['token'] ?? '') !== '', 'x5c-attested credential can login', $r['json'] ?? $r['body']);
+$kY = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1', 'config' => is_file($cnf) ? $cnf : null]);
+[$r] = wregister($base, $token, $rpId, $origin, wcoseEc($kX, -7, 1), -7, $kY, 'packed', null, [$certB64]);
+wck(($r['json']['code'] ?? 0) === 400 && str_contains((string) ($r['json']['message'] ?? ''), 'attestation'), 'x5c attestation signed by wrong key rejected', $r['json'] ?? $r['body']);
 $r = wa('GET', '/api/authn/getcredentials');
-wck(count($r['json']['data'] ?? []) === 3, 'credential list contains all three registered keys', count($r['json']['data'] ?? []));
+wck(count($r['json']['data'] ?? []) === 5, 'credential list contains all five registered keys', count($r['json']['data'] ?? []));
 $del = [];
 foreach ($r['json']['data'] ?? [] as $c) {
     if (isset($c['id'])) {

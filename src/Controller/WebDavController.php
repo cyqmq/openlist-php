@@ -30,11 +30,13 @@ final class WebDavController
     private array $user = [];
     private string $metaPassword = '';
     private string $locksFile;
+    private string $propsFile;
 
     public function __construct(App $app)
     {
         $this->app = $app;
         $this->locksFile = $app->config->dataDir . DIRECTORY_SEPARATOR . 'webdav_locks.json';
+        $this->propsFile = $app->config->dataDir . DIRECTORY_SEPARATOR . 'webdav_props.json';
     }
 
     public function handle(Request $request): Response
@@ -66,14 +68,14 @@ final class WebDavController
             case 'HEAD':
                 return $this->get($request, $virtual);
             case 'PUT':
-                return $this->put($request, $virtual);
+                return $this->put($request, $virtual, $rel);
             case 'MKCOL':
-                return $this->mkcol($rel, $virtual);
+                return $this->mkcol($request, $rel, $virtual);
             case 'DELETE':
-                return $this->delete($rel, $virtual);
+                return $this->delete($request, $rel, $virtual);
             case 'COPY':
             case 'MOVE':
-                return $this->copyMove($request, $virtual, $method === 'MOVE');
+                return $this->copyMove($request, $virtual, $method === 'MOVE', $rel);
             case 'LOCK':
                 return $this->lock($request, $rel, $virtual);
             case 'UNLOCK':
@@ -276,6 +278,12 @@ final class WebDavController
             }
             $props .= '<D:getetag>"' . $o->size . '-' . $o->modified . '"</D:getetag>';
             $props .= '<D:resourcetype>' . ($o->isDir ? '<D:collection/>' : '') . '</D:resourcetype>';
+            $stored = $this->loadProps()[$entry['rel'] ?? $rel] ?? [];
+            foreach ($stored as $pname => $pvalue) {
+                if (preg_match('/^[A-Za-z_][A-Za-z0-9_.-]*$/', (string) $pname)) {
+                    $props .= '<D:' . $pname . '>' . $pvalue . '</D:' . $pname . '>';
+                }
+            }
             $xml .= '<D:response><D:href>' . $href . '</D:href><D:propstat><D:prop>' . $props
                 . '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>';
         }
@@ -320,16 +328,69 @@ final class WebDavController
         if (!$this->writeAllowed($virtual)) {
             return $this->status(403);
         }
+        if (!$this->lockAllows($request, $rel)) {
+            return $this->status(423);
+        }
         try {
             $obj = $this->app->fs->rawGet($virtual);
         } catch (\Throwable $e) {
             return $this->status($this->errorStatus($e));
         }
+        $body = $request->rawBody();
+        $props = $this->loadProps();
+        $current = is_array($props[$rel] ?? null) ? $props[$rel] : [];
+        $changed = [];
+        if (preg_match_all('#<(?:[A-Za-z0-9]+:)?(set|remove)\b[^>]*>(.*?)</(?:[A-Za-z0-9]+:)?\1>#si', $body, $ops, PREG_SET_ORDER)) {
+            foreach ($ops as $op) {
+                $isSet = strtolower($op[1]) === 'set';
+                $inner = $op[2];
+                if (preg_match('#<(?:[A-Za-z0-9]+:)?prop\b[^>]*>(.*?)</(?:[A-Za-z0-9]+:)?prop>#si', $op[2], $pmWrap)) {
+                    $inner = $pmWrap[1];
+                }
+                if (preg_match_all('#<(?:[A-Za-z0-9]+:)?([A-Za-z_][A-Za-z0-9_.-]*)\b[^>]*>(.*?)</(?:[A-Za-z0-9]+:)?\1>#si', $inner, $pm, PREG_SET_ORDER)) {
+                    foreach ($pm as $p) {
+                        $name = $p[1];
+                        if ($isSet) {
+                            $current[$name] = $p[2];
+                        } else {
+                            unset($current[$name]);
+                        }
+                        if (!isset($changed[$name]) || $isSet) {
+                            $changed[$name] = $isSet ? $p[2] : '';
+                        }
+                    }
+                }
+                if (preg_match_all('#<(?:[A-Za-z0-9]+:)?([A-Za-z_][A-Za-z0-9_.-]*)\b[^>]*/>#s', $inner, $sm)) {
+                    foreach ($sm[1] as $name) {
+                        if ($isSet) {
+                            $current[$name] = '';
+                        } else {
+                            unset($current[$name]);
+                        }
+                        if (!isset($changed[$name]) || $isSet) {
+                            $changed[$name] = '';
+                        }
+                    }
+                }
+            }
+        }
+        if ($current === []) {
+            unset($props[$rel]);
+        } else {
+            $props[$rel] = $current;
+        }
+        $this->saveProps($props);
         $href = htmlspecialchars($this->hrefFor($rel, $obj->isDir), ENT_QUOTES | ENT_XML1, 'UTF-8');
-        $body = '<?xml version="1.0" encoding="utf-8"?>' . "\n"
+        $ok = '';
+        foreach ($changed as $name => $value) {
+            if (preg_match('/^[A-Za-z_][A-Za-z0-9_.-]*$/', (string) $name)) {
+                $ok .= '<D:' . $name . '>' . $value . '</D:' . $name . '>';
+            }
+        }
+        $resp = '<?xml version="1.0" encoding="utf-8"?>' . "\n"
             . '<D:multistatus xmlns:D="DAV:"><D:response><D:href>' . $href . '</D:href>'
-            . '<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>';
-        return Response::raw($body, 'application/xml; charset=utf-8', 207);
+            . '<D:propstat><D:prop>' . $ok . '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>';
+        return Response::raw($resp, 'application/xml; charset=utf-8', 207);
     }
 
     // ------------------------------------------------------------------
@@ -350,6 +411,22 @@ final class WebDavController
             return $this->status(405);
         }
         try {
+            [, , $storage] = $this->app->fs->resolve($virtual);
+            $policy = (string) ($storage['webdav_policy'] ?? '');
+            if ($policy === '302_redirect') {
+                [$link] = $this->app->fs->rawLink($virtual, ['redirect' => true]);
+                if (($link['kind'] ?? '') === 'remote' && (string) ($link['url'] ?? '') !== '') {
+                    return Response::redirect((string) $link['url'], 302);
+                }
+            }
+            if ($policy === 'use_proxy_url') {
+                $sign = $this->app->sign->sign($virtual);
+                $url = $this->app->apiUrl($request) . '/p' . Path::encodePath($virtual) . '?sign=' . rawurlencode($sign);
+                return Response::redirect($url, 302)->withHeader('Cache-Control', 'max-age=0, no-cache, no-store, must-revalidate');
+            }
+        } catch (\Throwable) {
+        }
+        try {
             [$link] = $this->app->fs->rawLink($virtual, ['type' => '', 'header' => [], 'redirect' => false, 'ip' => $request->clientIp()]);
         } catch (\Throwable $e) {
             return $this->status($this->errorStatus($e));
@@ -366,7 +443,7 @@ final class WebDavController
     // PUT / MKCOL / DELETE
     // ------------------------------------------------------------------
 
-    private function put(Request $request, string $virtual): Response
+    private function put(Request $request, string $virtual, string $rel = ''): Response
     {
         $dir = Path::dir($virtual);
         $name = Path::base($virtual);
@@ -375,6 +452,9 @@ final class WebDavController
         }
         if (!$this->writeAllowed($virtual)) {
             return $this->status(403);
+        }
+        if ($rel !== '' && !$this->lockAllows($request, $rel)) {
+            return $this->status(423);
         }
         try {
             $parent = $this->app->fs->rawGet($dir);
@@ -419,13 +499,16 @@ final class WebDavController
         return $this->status($existed ? 204 : 201);
     }
 
-    private function mkcol(string $rel, string $virtual): Response
+    private function mkcol(Request $request, string $rel, string $virtual): Response
     {
         if ($rel === '/') {
             return $this->status(405);
         }
         if (!$this->writeAllowed($virtual)) {
             return $this->status(403);
+        }
+        if (!$this->lockAllows($request, $rel)) {
+            return $this->status(423);
         }
         if ($this->app->fs->rawExists($virtual)) {
             return $this->status(405);
@@ -447,13 +530,16 @@ final class WebDavController
         return $this->status(201);
     }
 
-    private function delete(string $rel, string $virtual): Response
+    private function delete(Request $request, string $rel, string $virtual): Response
     {
         if ($rel === '/' || $virtual === '/') {
             return $this->status(403);
         }
         if (!$this->writeAllowed($virtual)) {
             return $this->status(403);
+        }
+        if (!$this->lockAllows($request, $rel)) {
+            return $this->status(423);
         }
         try {
             $this->app->fs->rawGet($virtual);
@@ -472,7 +558,7 @@ final class WebDavController
     // COPY / MOVE
     // ------------------------------------------------------------------
 
-    private function copyMove(Request $request, string $srcVirtual, bool $isMove): Response
+    private function copyMove(Request $request, string $srcVirtual, bool $isMove, string $srcRel = ''): Response
     {
         $destHeader = trim($request->header('destination'));
         if ($destHeader === '') {
@@ -509,6 +595,9 @@ final class WebDavController
         }
         if (!$this->writeAllowed($destVirtual)) {
             return $this->status(403);
+        }
+        if (!$this->lockAllows($request, $destRel) || ($isMove && $srcRel !== '' && !$this->lockAllows($request, $srcRel))) {
+            return $this->status(423);
         }
         try {
             $this->app->fs->rawGet($srcVirtual);
@@ -561,7 +650,7 @@ final class WebDavController
     // LOCK / UNLOCK (minimal write-lock support so desktop/mobile clients work)
     // ------------------------------------------------------------------
 
-    /** @return array<string,array{token:string,expires:int}> */
+    /** @return array<string,array<string,mixed>> */
     private function loadLocks(): array
     {
         if (!is_file($this->locksFile)) {
@@ -575,16 +664,88 @@ final class WebDavController
         $out = [];
         foreach ($data as $path => $lock) {
             if (is_array($lock) && (int) ($lock['expires'] ?? 0) > $now) {
-                $out[(string) $path] = ['token' => (string) $lock['token'], 'expires' => (int) $lock['expires']];
+                $out[(string) $path] = [
+                    'token' => (string) ($lock['token'] ?? ''),
+                    'expires' => (int) $lock['expires'],
+                    'depth' => (string) ($lock['depth'] ?? 'infinity'),
+                    'scope' => (string) ($lock['scope'] ?? 'exclusive'),
+                    'owner' => (string) ($lock['owner'] ?? ''),
+                ];
             }
         }
         return $out;
     }
 
-    /** @param array<string,array{token:string,expires:int}> $locks */
+    /** @param array<string,array<string,mixed>> $locks */
     private function saveLocks(array $locks): void
     {
         @file_put_contents($this->locksFile, json_encode($locks), LOCK_EX);
+    }
+
+    /** @return array<string,array<string,string>> */
+    private function loadProps(): array
+    {
+        if (!is_file($this->propsFile)) {
+            return [];
+        }
+        $d = json_decode((string) @file_get_contents($this->propsFile), true);
+        return is_array($d) ? $d : [];
+    }
+
+    /** @param array<string,array<string,string>> $props */
+    private function saveProps(array $props): void
+    {
+        @file_put_contents($this->propsFile, json_encode($props, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    }
+
+    /** @return array<int,string> */
+    private function requestLockTokens(?Request $request): array
+    {
+        if ($request === null) {
+            return [];
+        }
+        $out = [];
+        $lt = trim($request->header('lock-token'), "<> \t");
+        if ($lt !== '') {
+            $out[] = strtolower($lt);
+        }
+        $if = $request->header('if');
+        if ($if !== '' && preg_match_all('/opaquelocktoken:[^>\s]+/i', $if, $m)) {
+            foreach ($m[0] as $t) {
+                $out[] = strtolower(trim($t, '<>'));
+            }
+        }
+        return array_values(array_unique($out));
+    }
+
+    /** @return array<string,array<string,mixed>> */
+    private function applicableLocks(string $rel): array
+    {
+        $out = [];
+        foreach ($this->loadLocks() as $path => $lock) {
+            $depth = (string) ($lock['depth'] ?? 'infinity');
+            if ($path === $rel
+                || ($depth === 'infinity' && Path::isSubPath($path, $rel))
+                || Path::isSubPath($rel, $path)) {
+                $out[$path] = $lock;
+            }
+        }
+        return $out;
+    }
+
+    private function lockAllows(?Request $request, string $rel): bool
+    {
+        $locks = $this->applicableLocks($rel);
+        if ($locks === []) {
+            return true;
+        }
+        $tokens = $this->requestLockTokens($request);
+        foreach ($locks as $lock) {
+            if (in_array(strtolower((string) $lock['token']), $tokens, true)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function lock(Request $request, string $rel, string $virtual): Response
@@ -596,9 +757,51 @@ final class WebDavController
         if (preg_match('/Second-(\d+)/i', $request->header('timeout'), $m)) {
             $timeout = max(60, (int) $m[1]);
         }
+        $tokens = $this->requestLockTokens($request);
+        $existing = $this->applicableLocks($rel);
         $token = 'opaquelocktoken:' . $this->uuid();
+        foreach ($existing as $path => $lock) {
+            if ($path === $rel && in_array(strtolower((string) $lock['token']), $tokens, true)) {
+                // Refresh existing lock owned by caller.
+                $token = (string) $lock['token'];
+                $locks = $this->loadLocks();
+                $locks[$rel]['expires'] = time() + $timeout;
+                $this->saveLocks($locks);
+                $timeout = max(60, $locks[$rel]['expires'] - time());
+                $isDir = false;
+                try {
+                    $isDir = $this->app->fs->rawGet($virtual)->isDir;
+                } catch (\Throwable) {
+                }
+                $lockRoot = htmlspecialchars($this->hrefFor($rel, $isDir), ENT_QUOTES | ENT_XML1, 'UTF-8');
+                $body = '<?xml version="1.0" encoding="utf-8"?>' . "\n"
+                    . '<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>'
+                    . '<D:locktype><D:write/></D:locktype><D:lockscope><D:' . ($lock['scope'] === 'shared' ? 'shared' : 'exclusive') . '/></D:lockscope>'
+                    . '<D:depth>' . htmlspecialchars((string) $lock['depth'], ENT_QUOTES | ENT_XML1, 'UTF-8') . '</D:depth><D:owner/>'
+                    . '<D:timeout>Second-' . $timeout . '</D:timeout>'
+                    . '<D:locktoken><D:href>' . $token . '</D:href></D:locktoken>'
+                    . '<D:lockroot><D:href>' . $lockRoot . '</D:href></D:lockroot>'
+                    . '</D:activelock></D:lockdiscovery></D:prop>';
+                return Response::raw($body, 'application/xml; charset=utf-8', 200)->withHeader('Lock-Token', '<' . $token . '>');
+            }
+            return $this->status(423);
+        }
+        $body = $request->rawBody();
+        $scope = preg_match('/<(?:[A-Za-z0-9]+:)?shared\b/i', $body) ? 'shared' : 'exclusive';
+        $depth = strtolower(trim($request->header('depth', 'infinity')));
+        if ($depth === '0') {
+            $depth = '0';
+        } elseif ($depth === 'infinity' || $depth === '') {
+            $depth = 'infinity';
+        } else {
+            return $this->status(400);
+        }
+        $owner = '';
+        if (preg_match('#<(?:[A-Za-z0-9]+:)?owner\b[^>]*>(.*?)</(?:[A-Za-z0-9]+:)?owner>#si', $body, $om)) {
+            $owner = trim(strip_tags($om[1]));
+        }
         $locks = $this->loadLocks();
-        $locks[$rel] = ['token' => $token, 'expires' => time() + $timeout];
+        $locks[$rel] = ['token' => $token, 'expires' => time() + $timeout, 'depth' => $depth, 'scope' => $scope, 'owner' => $owner];
         $this->saveLocks($locks);
         $isDir = false;
         try {
@@ -606,10 +809,11 @@ final class WebDavController
         } catch (\Throwable) {
         }
         $lockRoot = htmlspecialchars($this->hrefFor($rel, $isDir), ENT_QUOTES | ENT_XML1, 'UTF-8');
+        $ownerXml = $owner !== '' ? htmlspecialchars($owner, ENT_QUOTES | ENT_XML1, 'UTF-8') : '';
         $body = '<?xml version="1.0" encoding="utf-8"?>' . "\n"
             . '<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>'
-            . '<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>'
-            . '<D:depth>infinity</D:depth><D:owner/><D:timeout>Second-' . $timeout . '</D:timeout>'
+            . '<D:locktype><D:write/></D:locktype><D:lockscope><D:' . $scope . '/></D:lockscope>'
+            . '<D:depth>' . $depth . '</D:depth><D:owner>' . $ownerXml . '</D:owner><D:timeout>Second-' . $timeout . '</D:timeout>'
             . '<D:locktoken><D:href>' . $token . '</D:href></D:locktoken>'
             . '<D:lockroot><D:href>' . $lockRoot . '</D:href></D:lockroot>'
             . '</D:activelock></D:lockdiscovery></D:prop>';
@@ -623,7 +827,7 @@ final class WebDavController
         if ($token !== '') {
             $locks = $this->loadLocks();
             foreach ($locks as $path => $lock) {
-                if (hash_equals($lock['token'], $token)) {
+                if (hash_equals((string) $lock['token'], $token)) {
                     unset($locks[$path]);
                 }
             }

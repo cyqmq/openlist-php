@@ -352,6 +352,7 @@ final class Fs
     {
         if ($storage !== null && isset($storage['id'])) {
             $this->clearDirCache((int) $storage['id']);
+            \OpenList\Support\LinkCache::invalidateStorage($this->config->dataDir, (int) $storage['id']);
         }
     }
 
@@ -469,8 +470,31 @@ final class Fs
         $this->enter();
         try {
             [$driver, $actual, $storage] = $this->resolve($path);
+            $ttl = (int) $this->settings->getInt('link_cache_ttl', 0);
+            $cacheKey = null;
+            if ($ttl > 0 && empty($args['no_cache']) && empty($args['refresh'])) {
+                $keyArgs = $args;
+                $cacheKey = 'link|' . (int) $storage['id'] . '|' . $actual . '|' . json_encode($keyArgs);
+                $cached = \OpenList\Support\LinkCache::get($this->config->dataDir, $cacheKey);
+                if ($cached !== null && is_array($cached['link'] ?? null) && is_array($cached['obj'] ?? null)) {
+                    $obj = new Obj();
+                    foreach ($cached['obj'] as $k => $v) {
+                        if (property_exists($obj, (string) $k)) {
+                            $obj->{$k} = $v;
+                        }
+                    }
+                    return [$cached['link'], $obj, $storage];
+                }
+            }
             $obj = $driver->get($actual);
             $link = $driver->link($actual, $obj, $args);
+            if ($cacheKey !== null && (($link['kind'] ?? 'local') !== 'local')) {
+                \OpenList\Support\LinkCache::set($this->config->dataDir, $cacheKey, [
+                    'storage_id' => (int) $storage['id'],
+                    'link' => $link,
+                    'obj' => get_object_vars($obj),
+                ], $ttl);
+            }
             return [$link, $obj, $storage];
         } finally {
             $this->leave();

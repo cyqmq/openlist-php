@@ -95,7 +95,7 @@ final class PublicController
 
     public function offlineDownloadTools(Request $request): Response
     {
-        return Response::json(\OpenList\Fs\OfflineDownloadService::tools($request->str('path')));
+        return Response::json(\OpenList\Fs\OfflineDownloadService::tools($this->app, $request->str('path')));
     }
 
     public function archiveExtensions(Request $request): Response
