@@ -53,6 +53,7 @@ final class Config
             }
             $cfg->data = array_replace_recursive($cfg->defaults(), $decoded);
         }
+        $cfg->applyEnvOverrides();
         $cfg->resolvePaths();
         return $cfg;
     }
@@ -109,7 +110,24 @@ final class Config
             ],
             'last_launched_version' => '',
             'proxy_address' => '',
+            's3' => ['enable' => false, 'port' => 5246, 'ssl' => false, 'multipart_ttl' => '24h'],
         ];
+    }
+
+    private function applyEnvOverrides(): void
+    {
+        $enable = getenv('OPENLIST_S3_ENABLE');
+        if ($enable !== false && $enable !== '') {
+            $this->data['s3']['enable'] = in_array(strtolower(trim($enable)), ['1', 'true', 'yes', 'on'], true);
+        }
+        $port = getenv('OPENLIST_S3_PORT');
+        if ($port !== false && $port !== '' && is_numeric($port)) {
+            $this->data['s3']['port'] = (int) $port;
+        }
+        $ttl = getenv('OPENLIST_S3_MULTIPART_TTL');
+        if ($ttl !== false && $ttl !== '') {
+            $this->data['s3']['multipart_ttl'] = $ttl;
+        }
     }
 
     private function resolvePaths(): void

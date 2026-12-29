@@ -12,6 +12,7 @@ use OpenList\Controller\AuthController;
 use OpenList\Controller\DownController;
 use OpenList\Controller\FsController;
 use OpenList\Controller\PublicController;
+use OpenList\Controller\S3ServerController;
 use OpenList\Controller\ShareController;
 use OpenList\Controller\StaticController;
 use OpenList\Controller\TaskController;
@@ -272,6 +273,9 @@ final class App
             }
             if ($path === '/dav' || str_starts_with($path, '/dav/')) {
                 return (new WebDavController($this))->handle($request);
+            }
+            if ($path === '/s3' || str_starts_with($path, '/s3/')) {
+                return (new S3ServerController($this))->handle($request);
             }
             if (str_starts_with($path, '/api/')) {
                 return $this->dispatchApi($method, $path, $request);

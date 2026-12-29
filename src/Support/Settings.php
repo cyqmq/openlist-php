@@ -139,6 +139,7 @@ final class Settings
             ['share_summary_content', "@{{creator}} shared {{#each files}}{{#if @first}}\"{{filename this}}\"{{/if}}{{#if @last}}{{#unless (eq @index 0)}} and {{@index}} more files{{/unless}}{{/if}}{{/each}} from {{site_title}}: {{base_url}}/@s/{{id}}{{#if pwd}} , the share code is {{pwd}}{{/if}}{{#if expires}}, please access before {{dateLocaleString expires}}.{{/if}}", self::TYPE_TEXT, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
             ['s3_access_key_id', '', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
             ['s3_secret_access_key', '', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
+            ['s3_buckets', '[]', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
             ['ftp_public_host', '127.0.0.1', self::TYPE_STRING, '', self::GROUP_FTP, self::FLAG_PRIVATE],
             ['stream_max_client_download_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],
             ['stream_max_client_upload_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],
