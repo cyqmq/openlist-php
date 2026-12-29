@@ -18,6 +18,7 @@ final class DriverRegistry
         'WebDav' => WebDavDriver::class,
         'AList V3' => AlistV3Driver::class,
         'S3' => S3Driver::class,
+        'YandexDisk' => YandexDiskDriver::class,
     ];
 
     /** @return array<int,string> */
