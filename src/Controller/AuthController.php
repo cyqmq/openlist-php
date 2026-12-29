@@ -174,9 +174,9 @@ final class AuthController
     }
 
     /** @return array<string,mixed> */
-    private function ssoDiscovery(): array
+    private function ssoDiscovery(?string $endpoint = null): array
     {
-        $endpoint = rtrim($this->app->settings->get('sso_endpoint_name'), '/');
+        $endpoint = rtrim($endpoint ?? $this->app->settings->get('sso_endpoint_name'), '/');
         if ($endpoint === '') {
             throw new \RuntimeException('sso_endpoint_name is empty');
         }
@@ -221,11 +221,22 @@ final class AuthController
             return Response::redirect($base . '/login/oauth/authorize?' . $query, 302);
         }
         $platform = strtolower($this->app->settings->get('sso_login_platform'));
-        if ($platform !== 'oidc') {
+        $redirectPlatform = $platform;
+        $discoveryBase = rtrim($this->app->settings->get('sso_endpoint_name'), '/');
+        if ($platform === 'google' && $discoveryBase === '') {
+            $discoveryBase = 'https://accounts.google.com';
+        } elseif ($platform === 'microsoft' && $discoveryBase === '') {
+            $discoveryBase = 'https://login.microsoftonline.com/common/v2.0';
+        }
+        if (!in_array($platform, ['oidc', 'google', 'microsoft'], true)) {
             return Response::error('SSO platform not supported by this PHP port: ' . $this->app->settings->get('sso_login_platform'), 400);
         }
+        $states = $this->ssoStates();
+        $states[$state]['discovery_base'] = $discoveryBase;
+        $states[$state]['platform'] = 'oidc';
+        $this->ssoSaveStates($states);
         try {
-            $disc = $this->ssoDiscovery();
+            $disc = $this->ssoDiscovery($discoveryBase);
         } catch (\Throwable $e) {
             return Response::error($e->getMessage(), 500);
         }
@@ -285,7 +296,7 @@ final class AuthController
                 }
                 $u['preferred_username'] = $u['login'] ?? ($u['name'] ?? 'github_' . $sub);
             } else {
-                $disc = $this->ssoDiscovery();
+                $disc = $this->ssoDiscovery(isset($entry['discovery_base']) ? (string) $entry['discovery_base'] : null);
                 $form = http_build_query([
                     'grant_type' => 'authorization_code',
                     'code' => $code,

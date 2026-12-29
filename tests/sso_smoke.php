@@ -159,6 +159,13 @@ $r = sreq2('GET', $base . '/api/auth/sso?method=login');
 $r2 = sreq2('GET', $base . '/api/auth/sso_callback');
 scheck2(($r2['json']['code'] ?? 0) === 400, 'callback without state/code rejected', $r2['json'] ?? $r2['body']);
 
+echo "== Google/Microsoft platform -> OIDC discovery ==\n";
+sapi2('POST', '/api/admin/setting/save', [['key' => 'sso_login_platform', 'value' => 'Google'], ['key' => 'sso_endpoint_name', 'value' => $oidcBase]]);
+[$r, $q] = sstartState();
+$r2 = sreq2('GET', $base . '/api/auth/sso_callback?method=login&code=good-code&state=' . rawurlencode((string) ($q['state'] ?? '')));
+scheck2($r['status'] === 302 && str_starts_with((string) ($r['headers']['location'] ?? ''), $oidcBase . '/authorize?') && $r2['status'] === 200 && str_contains($r2['body'], '"username":"oidcuser"'), 'Google platform uses OIDC discovery/token/userinfo flow', ['loc' => $r['headers']['location'] ?? '', 'body' => $r2['body']]);
+sapi2('POST', '/api/admin/setting/save', [['key' => 'sso_login_platform', 'value' => 'OIDC']]);
+
 sapi2('POST', '/api/admin/setting/save', [['key' => 'sso_login_enabled', 'value' => 'false']]);
 sdelUsers();
 scheck2(true, 'cleanup complete');
