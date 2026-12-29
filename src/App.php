@@ -152,6 +152,12 @@ final class App
             '/api/me/update' => [['POST'], 'auth', $auth . '::updateMe'],
             '/api/auth/2fa/generate' => [['GET'], 'auth', $auth . '::generate2fa'],
             '/api/auth/2fa/verify' => [['POST'], 'auth', $auth . '::verify2fa'],
+            '/api/authn/webauthn_begin_login' => [['GET'], 'none', 'OpenList\\Controller\\WebAuthnController::beginLogin'],
+            '/api/authn/webauthn_finish_login' => [['POST'], 'none', 'OpenList\\Controller\\WebAuthnController::finishLogin'],
+            '/api/authn/webauthn_begin_registration' => [['GET'], 'auth', 'OpenList\\Controller\\WebAuthnController::beginRegistration'],
+            '/api/authn/webauthn_finish_registration' => [['POST'], 'auth', 'OpenList\\Controller\\WebAuthnController::finishRegistration'],
+            '/api/authn/delete_authn' => [['POST'], 'auth', 'OpenList\\Controller\\WebAuthnController::deleteAuthn'],
+            '/api/authn/getcredentials' => [['GET'], 'auth', 'OpenList\\Controller\\WebAuthnController::getCredentials'],
             // public
             '/api/public/settings' => [['GET', 'POST'], 'none', $pub . '::settings'],
             '/api/public/media_status' => [['GET', 'POST'], 'none', $pub . '::mediaStatus'],
