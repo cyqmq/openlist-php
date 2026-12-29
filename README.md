@@ -25,9 +25,9 @@
 | 分享 | `share/list|get|create|update|delete|enable|disable`，以及 `fs/list|get` 的 `/@s/{sid}/...` 公开访问路径、目录分享、密码分享、过期与最大访问次数 |
 | 元信息与权限 | `admin/meta/*`：路径密码、隐藏规则（正则）、readme/header、按用户/用户组读写限制、`write` / `w_sub` 内容写入绕过 |
 | 管理后台 | `admin/storage/*`（增删改查、启停、load_all）、`admin/user/*`、`admin/driver/list|names|info`、`admin/setting/list|get|save|default|delete|reset_token` |
-| 公共接口 | `/ping`、`/robots.txt`、`/manifest.json`、`/favicon.ico`、`api/public/settings`、`init_status`、`init/setup`、`offline_download_tools`（空列表）、`archive_extensions`（空列表）、`media_status`（禁用）、`plugins`（空列表）等 |
+| 公共接口 | `/ping`、`/robots.txt`、`/manifest.json`、`/favicon.ico`、`api/public/settings`、`init_status`、`init/setup`、`offline_download_tools`（空列表）、`archive_extensions`（`["zip","tar","tar.gz","tgz"]`）、`media_status`（禁用）、`plugins`（空列表）等 |
 | 前端 | 官方 OpenList-Frontend v4.2.10 构建产物；`index.html` 按 OpenList 的规则注入站点标题、图标、主色、`base_path`、自定义 head/body |
-| 驱动 | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（多路径 key 映射 + 冲突策略：读 `first/random/all`；写/上传 `disabled/first/deterministic/deterministic_or_all/all/all_strict`，上传另支持 `random/quota/quota_strict`；`file_consistency_check`/下载并发等高级项仍未生效）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传）、**AList V3**（按原版 `drivers/alist_v3` 移植：通过远端 `/api` 挂载 AList V3 / OpenList（Go 版与 PHP 版均可）；自动登录、令牌重试、meta_password、透传 IP/UA、上传/复制/移动/重命名/删除/建目录；`forward_archive_requests` 暂仅保存） |
+| 驱动 | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（多路径 key 映射 + 冲突策略：读 `first/random/all`；写/上传 `disabled/first/deterministic/deterministic_or_all/all/all_strict`，上传另支持 `random/quota/quota_strict`；`file_consistency_check`/下载并发等高级项仍未生效）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传）、**AList V3**（按原版 `drivers/alist_v3` 移植：通过远端 `/api` 挂载 AList V3 / OpenList（Go 版与 PHP 版均可）；自动登录、令牌重试、meta_password、透传 IP/UA、上传/复制/移动/重命名/删除/建目录；`forward_archive_requests` 暂仅保存）、**S3**（按原版 `drivers/s3` 移植：纯 curl + 自实现 AWS SigV4，支持 path-style/虚拟主机风格、ListObjects v1/v2、预签名下载链接、`custom_host`/`remove_bucket`/`add_filename_to_disposition`、session_token、目录占位 `.openlist`、CopyObject 实现文件/目录复制/移动/重命名、递归删除；大于 5GB 分片复制/上传与 Doge 临时凭证暂未实现） |
 | 缓存 | 目录缓存（对 `no_cache=false` 的驱动生效，如 WebDav）：按 `cache_expiration`（分钟）与 `custom_cache_policies`（`pattern:minutes`，支持 `*`/`**`/`?`）缓存到 `data/cache/dir_*.json`；写操作自动清除对应存储缓存；`fs/list` 带 `refresh=true` 跳过缓存。链接缓存、缩略图仍未实现 |
 
 ### 数据层兼容性
@@ -177,6 +177,14 @@ WebDav 驱动 `addition` 示例：
 {"vendor":"other","address":"https://dav.example.com/remote.php/dav/files/user","username":"u","password":"p","root_folder_path":"/","tls_insecure_skip_verify":false}
 ```
 
+S3 驱动 `addition` 示例（AWS S3 / MinIO / Cloudflare R2 等兼容服务通用）：
+
+```json
+{"root_folder_path":"/","bucket":"my-bucket","endpoint":"https://s3.us-east-1.amazonaws.com","region":"us-east-1","access_key_id":"AK...","secret_access_key":"...","session_token":"","custom_host":"","enable_custom_host_presign":false,"sign_url_expire":4,"placeholder":"","force_path_style":false,"list_object_version":"v1","remove_bucket":false,"add_filename_to_disposition":false,"enable_direct_upload":false,"direct_upload_host":"","user_agent":""}
+```
+
+> S3 协议说明：`force_path_style=true` 时访问 `endpoint/bucket/key`（MinIO、本地 mock 等通常需要）；`false` 时使用 `bucket.endpoint/key`。`region` 为空时默认 `openlist`（与原版一致）。目录通过空对象 `<dir>/.openlist` 占位（`placeholder` 可改）；列目录默认隐藏占位对象。`link` 返回带 `response-content-disposition` 的 SigV4 预签名 URL（有效期 `sign_url_expire` 小时，默认 4）；配置 `custom_host` 且 `enable_custom_host_presign=false` 时直接返回自定义域 URL（适用于 CDN/公开桶），`remove_bucket=true` 会从路径中去掉 bucket 段。
+
 ---
 
 ## 测试
@@ -215,9 +223,15 @@ php tests/webdav_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5248/
 $env:OPENLIST_DATA="$env:TEMP\olphp-smoke-b"; $env:OPENLIST_ADMIN_PASSWORD="admin123"
 php -S 127.0.0.1:5246 -t public public/index.php
 php tests/alist_v3_smoke.php http://127.0.0.1:5245 http://127.0.0.1:5246 admin123
+
+# 6) S3 存储驱动测试（48 项断言：对 mock S3 服务验证 SigV4、ListObjects v1/v2、
+#    预签名下载、上传/建目录/重命名/复制/移动/删除、root_folder_path、custom_host、错误密钥）
+$env:MOCK_S3_STATE="$env:TEMP\mock-s3-state"
+php -S 127.0.0.1:5249 tests/mock_s3.php
+php tests/priority2_s3_smoke.php http://127.0.0.1:5245 admin123
 ```
 
-> 云盘驱动参考原项目：`drivers/alist_v3` 是按上游 Go 源码（meta/config/接口路径/字段名/重试逻辑）1:1 移植的 PHP 版本；项目与原版同为 AGPL-3.0，后续驱动（S3、Cloudreve、123/115 Open 等）也会基于原版代码移植并在 README 标注来源。注意上游移动/复制接口不传 `overwrite` 时，目标已存在会报错（与原版驱动行为一致）。
+> 云盘驱动参考原项目：`drivers/alist_v3` 是按上游 Go 源码（meta/config/接口路径/字段名/重试逻辑）1:1 移植的 PHP 版本；`drivers/s3` 同样参考上游 `meta.go`/`driver.go`/`util.go`（字段名、路径/占位符/复制语义保持一致，签名改为纯 PHP 实现）。项目与原版同为 AGPL-3.0，后续驱动（Cloudreve、123/115 Open 等）也会基于原版代码移植并在 README 标注来源。注意上游移动/复制接口不传 `overwrite` 时，目标已存在会报错（与原版驱动行为一致）。
 
 > 2FA 说明：`GET /api/auth/2fa/generate` 返回 `qr`（`data:image/svg+xml;base64,...`）与 `secret`；`POST /api/auth/2fa/verify` 校验 6 位验证码后写入用户 `otp_secret`；之后登录必须带 `otp_code`。内置纯 PHP 二维码编码器（byte 模式、ECC L、版本 1-10、无 GD 依赖），已用 jsQR 验证可正确解码。
 
@@ -243,13 +257,13 @@ openlist-php/
 │  ├─ App.php            # 容器 + 路由分发 + CORS（对应 server/router.go）
 │  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）、Totp（RFC 6238）
 │  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav / Archive
-│  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、AlistV3、DriverRegistry
+│  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、AlistV3、S3、DriverRegistry
 │  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制/缓存）、Policy、SharingService、TaskService、ArchiveService、IndexService
 │  ├─ Http/              # Request、Response、ApiException、MultipartParser
 │  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util、QrCode
 ├─ bin/worker.php        # 后台任务 worker（由 TaskService 自动拉起，或手动/cron 运行）
 ├─ bin/indexer.php       # 搜索索引 worker（由 IndexService 自动拉起，或手动/cron 运行）
-├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php
+├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php、mock_s3.php、priority2_s3_smoke.php
 ├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
 ├─ start.bat / start.sh
 └─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
@@ -274,6 +288,8 @@ openlist-php/
 | `src/Driver/LocalDriver.php` | `drivers/local` |
 | `src/Driver/AliasDriver.php` | `drivers/alias`（简化） |
 | `src/Driver/WebDavDriver.php` | `drivers/webdav` |
+| `src/Driver/AlistV3Driver.php` | `drivers/alist_v3` |
+| `src/Driver/S3Driver.php` | `drivers/s3`（纯 PHP SigV4，未实现 >5GB 分片复制/上传与 Doge 凭证） |
 
 ---
 
@@ -281,8 +297,8 @@ openlist-php/
 
 PHP 版只移植了「核心文件服务 + 管理后台」这一层，以下功能**未实现**：
 
-- **驱动**：已移植 Local、Alias、WebDav，以及参考原项目 `drivers/alist_v3` 移植的 AList V3（可把远端 AList V3 / OpenList 挂载为存储）；其余 100+ 云存储/协议驱动（阿里云盘、115、百度网盘、S3、OneDrive、Google Drive、SFTP、FTP、SMB、Crypt、URLTree、OpenList 等）仍未移植；
-- **任务系统**：后台任务队列仅覆盖 `upload`、`copy`、`move`（`x_php_tasks` 表 + `bin/worker.php`，创建任务时通过 `popen`/`exec` 自动拉起；若 PHP 禁用了这些函数，可用 cron 定时执行 `php bin/worker.php`）。`fs/move`、`fs/copy` 返回 `{message, tasks}` 并异步执行；上传加 `As-Task: true` 会入队。`offline_download`、`decompress`、`seed_*` 任务组只提供空的列表/操作接口；取消是协作式的（排队中的任务立即取消，运行中的大目录复制/移动无法中途打断），进度只有 0→100 两档，失败后可 `retry`；
+- **驱动**：已移植 Local、Alias、WebDav，以及参考原项目移植的 AList V3（把远端 AList V3 / OpenList 挂载为存储）和 S3（AWS S3 兼容对象存储客户端）；其余云存储/协议驱动（阿里云盘、115、百度网盘、OneDrive、Google Drive、SFTP、FTP、SMB、Crypt、URLTree、OpenList 等）仍未移植；S3 驱动暂不支持大于 5GB 的分片复制/上传与 Doge 临时凭证；
+- **任务系统**：后台任务队列覆盖 `upload`、`copy`、`move`、`decompress`（`x_php_tasks` 表 + `bin/worker.php`，创建任务时通过 `popen`/`exec` 自动拉起；若 PHP 禁用了这些函数，可用 cron 定时执行 `php bin/worker.php`）。`fs/move`、`fs/copy`、`fs/archive/decompress` 返回任务并异步执行；上传加 `As-Task: true` 会入队。`offline_download`、`seed_*` 任务组只提供空的列表/操作接口；取消是协作式的（排队中的任务立即取消，运行中的大目录复制/移动无法中途打断），进度只有 0→100 两档，失败后可 `retry`；
 - **搜索**：SQLite FTS5 索引已实现（见上），但 `search_index` 的 `bleve`/`meilisearch` 选项在 PHP 版中同样使用内置 FTS；不会在写入时自动更新索引，需要在后台手动 `build`/`update`（或 cron 定时运行 `php bin/indexer.php --data=<数据目录> --mode=build`）；索引 worker 与其他 worker 一样依赖 `popen`/`exec` 自动拉起；
 - **压缩包**：支持 zip、tar、tar.gz、tgz 的预览与解压；**rar、7z 等格式不支持**（原生 `archive` 驱动提取、在线转码播放等也未实现）；加密 zip 只能依赖系统 libzip 能力（AES 加密通常不支持）；`/ad` 与 `/ae` 行为相同（内部解压提取）；
 - **协议服务端**：WebDAV 服务端 `/dav` 已实现常用方法（但 `LOCK` 只返回/记录锁令牌、不做严格锁冲突拦截，`PROPPATCH` 不持久化属性，未实现每用户 `webdav_policy` 的 302/proxy URL 分流）；S3 服务端 `/s3`、FTP/SFTP、Emby(`/@emby`)、Subsonic(`/@rest`)、MCP 均未实现；

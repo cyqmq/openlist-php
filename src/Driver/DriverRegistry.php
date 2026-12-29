@@ -17,6 +17,7 @@ final class DriverRegistry
         'Alias' => AliasDriver::class,
         'WebDav' => WebDavDriver::class,
         'AList V3' => AlistV3Driver::class,
+        'S3' => S3Driver::class,
     ];
 
     /** @return array<int,string> */
