@@ -19,6 +19,7 @@ final class DriverRegistry
         'AList V3' => AlistV3Driver::class,
         'S3' => S3Driver::class,
         'YandexDisk' => YandexDiskDriver::class,
+        'Onedrive' => OneDriveDriver::class,
     ];
 
     /** @return array<int,string> */
