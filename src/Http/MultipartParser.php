@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace OpenList\Http;
 
+use OpenList\Support\RateLimiter;
+
 /**
  * Extracts the uploaded file from a request.
  *
@@ -17,7 +19,7 @@ final class MultipartParser
     /**
      * @return array{tmpFile:string, name:string, type:string, size:int, uploaded:bool}|null
      */
-    public static function extractFile(Request $request, string $tmpDir): ?array
+    public static function extractFile(Request $request, string $tmpDir, int $bytesPerSecond = -1): ?array
     {
         // Native upload (POST multipart) or if PHP already parsed it.
         if (!empty($_FILES['file']) && is_array($_FILES['file'])) {
@@ -41,10 +43,10 @@ final class MultipartParser
             return null;
         }
         $boundary = $m[1] !== '' ? $m[1] : $m[2];
-        return self::parseSinglePart((string) $boundary, $tmpDir);
+        return self::parseSinglePart((string) $boundary, $tmpDir, $bytesPerSecond);
     }
 
-    private static function parseSinglePart(string $boundary, string $tmpDir): ?array
+    private static function parseSinglePart(string $boundary, string $tmpDir, int $bytesPerSecond = -1): ?array
     {
         $in = @fopen('php://input', 'rb');
         if ($in === false) {
@@ -134,11 +136,13 @@ final class MultipartParser
                     if (strlen($buf) > $keep) {
                         $writeLen = strlen($buf) - $keep;
                         fwrite($out, substr($buf, 0, $writeLen));
+                        RateLimiter::throttle($writeLen, $bytesPerSecond);
                         $total += $writeLen;
                         $buf = substr($buf, $writeLen);
                     }
                 } else {
                     fwrite($out, substr($buf, 0, $pos));
+                    RateLimiter::throttle($pos, $bytesPerSecond);
                     $total += $pos;
                     fclose($out);
                     fclose($in);

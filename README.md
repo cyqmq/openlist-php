@@ -22,7 +22,8 @@
 | 后台任务 | 新增 `x_php_tasks` 表 + `bin/worker.php` CLI worker（创建任务时自动拉起）；`/api/task/{upload,copy,move,offline_download,...}/*` 全部兼容接口（`undone`、`done`、`info`、`cancel`、`delete`、`retry`、`cancel_some`、`delete_some`、`retry_some`、`clear_done`、`clear_succeeded`、`retry_failed`）；`fs/move`、`fs/copy`、`fs/archive/decompress` 返回任务并异步执行，上传支持 `As-Task: true` |
 | 离线下载 | 内置纯 PHP **Simple HTTP** 工具：`/api/public/offline_download_tools` 按配置返回 `Simple HTTP` 及已启用的 `aria2`/`qBittorrent`/`Transmission`；`POST /api/fs/add_offline_download`（`urls`、`path`、`tool`、`delete_policy`，需权限位 bit2 且对目标目录可写）创建 `offline_download` 任务；Simple HTTP 用 curl（跟随重定向、流式写临时文件、进度/总字节上报）下载 http/https URL 后经 `Fs::rawPut` 写入任意存储驱动；外部工具通过 `/api/admin/setting/set_aria2`（`uri`/`secret`）、`set_qbit`（`url`/`seedtime`，支持 URL 内 userinfo Basic 登录）、`set_transmission`（`uri`/`seedtime`，自动处理 409 session id）配置，worker 通过各自 HTTP API 提交任务并把 Local 驱动目标目录解析为宿主机路径（非 Local 传虚拟路径）；失败任务可 `retry`；云盘原生离线下载未实现 |
 | WebDAV 服务端 | `/dav`：HTTP Basic（OpenList 用户名密码）或 Bearer token/JWT 认证；`OPTIONS`、`PROPFIND`（Depth 0/1/infinity）、`GET`/`HEAD`（Range/206）、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`、`LOCK`/`UNLOCK`、`PROPPATCH`；沿用用户 `base_path`、WebDAV 权限位（bit8 读 / bit9 写）、meta 密码/隐藏/读写权限；`LOCK`/`UNLOCK` 严格锁冲突（锁定路径/父目录深度 infinity/子路径冲突返回 423，写操作需 `If` 或 `Lock-Token` 匹配），`PROPPATCH` 死属性持久化到 `data/webdav_props.json` 并随 `PROPFIND` 返回，支持存储 `webdav_policy`=`native_proxy`/`302_redirect`/`use_proxy_url` |
-| S3 服务端 | `/s3`（需 `config.json` 中 `s3.enable=true` 且 `s3.port=-1`）：AWS SigV4（Authorization 头 + 预签名 URL）与 SigV2 头认证；`ListBuckets`、`HeadBucket`、`ListObjects` v1/v2（prefix/delimiter/marker/continuation-token/分页）、`HEAD/GET/PUT/DELETE` 对象（Range/206、Content-Disposition、Content-MD5 校验）、`CopyObject`、`DeleteMulti`、分片上传（Create/UploadPart/UploadPartCopy/Complete/Abort/ListParts/ListMultipartUploads，临时目录 `temp/s3-multipart-*`，`multipart_ttl` 过期清理）、`CreateBucket`/`DeleteBucket`（更新 `s3_buckets`，新建桶可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，默认 `/<bucket>`；非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`（逐块校验 chunk-signature 后解码 aws-chunked 请求体，支持 unsigned trailer 解码）；bucket 通过设置项 `s3_buckets`（`[{"name":"bucket","path":"/local"}]`）映射到虚拟文件系统路径，凭据来自 `s3_access_key_id` / `s3_secret_access_key`（两者都为空时允许匿名访问，与原版一致） |
+| S3 服务端 | `/s3`（需 `config.json` 中 `s3.enable=true` 且 `s3.port=-1`；`s3.port>0` 时使用独立入口 `public/s3.php` / `start-s3.bat|start-s3.sh` 监听专用端口）：AWS SigV4（Authorization 头 + 预签名 URL）与 SigV2 头认证；`ListBuckets`、`HeadBucket`、`ListObjects` v1/v2（prefix/delimiter/marker/continuation-token/分页）、`HEAD/GET/PUT/DELETE` 对象（Range/206、Content-Disposition、Content-MD5 校验）、`CopyObject`、`DeleteMulti`、分片上传（Create/UploadPart/UploadPartCopy/Complete/Abort/ListParts/ListMultipartUploads，临时目录 `temp/s3-multipart-*`，`multipart_ttl` 过期清理）、`CreateBucket`/`DeleteBucket`（更新 `s3_buckets`，新建桶可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，默认 `/<bucket>`；非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`（逐块校验 chunk-signature 后解码 aws-chunked 请求体，支持 unsigned trailer 解码）；bucket 通过设置项 `s3_buckets`（`[{"name":"bucket","path":"/local"}]`）映射到虚拟文件系统路径，凭据来自 `s3_access_key_id` / `s3_secret_access_key`（两者都为空时允许匿名访问，与原版一致） |
+| MCP 服务端 | `/mcp`（Streamable HTTP，需 `config.json` 的 `"mcp":{"enable":true}` 或 `OPENLIST_MCP_ENABLE=true`）：仅管理员（OpenList JWT 或管理员 token）；校验 Origin、`Accept`、1 MiB 请求体限制；JSON-RPC 2.0 方法 `initialize`（协议版本 `2025-11-25`/`2025-06-18`，返回 `MCP-Session-Id`）、`ping`、`notifications/initialized`（202）、`tools/list`、`tools/call`；会话持久化在 `data/mcp_sessions.json`（30 分钟 TTL、全局 128/每用户 16 上限、LRU 淘汰，`DELETE /mcp` 删除会话）；工具：`openlist.fs.list`、`openlist.fs.get`、`openlist.fs.link`（复用用户权限/meta 密码/隐藏规则/签名 URL/相关视频），返回标准 MCP `content` + `structuredContent`；不实现 SSE 流式响应（JSON 单响应） |
 | 下载 | `/d/{path}`、`/p/{path}`（签名校验、Range / 206、HEAD、本地流式输出、远程远程代理并转发 Range）、`/sd/{shareId}/{path}`（分享下载，支持密码、次数限制） |
 | 分享 | `share/list|get|create|update|delete|enable|disable`，以及 `fs/list|get` 的 `/@s/{sid}/...` 公开访问路径、目录分享、密码分享、过期与最大访问次数 |
 | 元信息与权限 | `admin/meta/*`：路径密码、隐藏规则（正则）、readme/header、按用户/用户组读写限制、`write` / `w_sub` 内容写入绕过 |
@@ -34,7 +35,7 @@
 | 前端 | 官方 OpenList-Frontend v4.2.10 构建产物；`index.html` 按 OpenList 的规则注入站点标题、图标、主色、`base_path`、自定义 head/body |
 | 驱动（基础 13 个） | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（多路径 key 映射 + 冲突策略：读 `first/random/all`；写/上传 `disabled/first/deterministic/deterministic_or_all/all/all_strict`，上传另支持 `random/quota/quota_strict`；`file_consistency_check`/下载并发等高级项仍未生效）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传）、**AList V3**（按原版 `drivers/alist_v3` 移植：通过远端 `/api` 挂载 AList V3 / OpenList（Go 版与 PHP 版均可）；自动登录、令牌重试、meta_password、透传 IP/UA、上传/复制/移动/重命名/删除/建目录；`forward_archive_requests` 暂仅保存）、**S3**（按原版 `drivers/s3` 移植：纯 curl + 自实现 AWS SigV4，支持 path-style/虚拟主机风格、ListObjects v1/v2、预签名下载链接、`custom_host`/`remove_bucket`/`add_filename_to_disposition`、session_token、目录占位 `.openlist`、CopyObject 实现文件/目录复制/移动/重命名、递归删除；大于 5GB 分片复制/上传与 Doge 临时凭证暂未实现）、**YandexDisk**（按原版 `drivers/yandex_disk` 移植：Yandex Disk REST API，在线 API / 本地 OAuth 刷新 refresh_token、遇到 UnauthorizedError 自动刷新并重试、分页列目录、排序、下载/上传链接、建目录/移动/重命名/复制/递归删除、`root_folder_path`；轮换后的 token 仅保存在当前存储实例内存中，未写回驱动存储表）、**Onedrive**（按原版 `drivers/onedrive` 移植：Microsoft Graph / OneDrive & SharePoint，在线 API / 本地 OAuth v2 刷新 refresh_token、InvalidAuthenticationToken 自动刷新重试、分页列目录、downloadUrl + custom_host、mkdir/move/rename/copy/delete、小文件 `/content` 上传 + 大于 4MB 的 `createUploadSession` 分块上传（chunk_size MB）、磁盘配额 details；轮换后的 token 同样仅保存在内存，直接上传工具仅保留开关）、**Cloudreve**（按原版 `drivers/cloudreve` 移植 Cloudreve V3 `/api/v3`：Cookie 会话登录与 401 自动重新登录、目录列表、缩略图与文件夹大小（`enable_thumb_and_folder_size`）、下载链接、建目录/移动/重命名/复制/删除、空文件创建、上传会话及 local/remote/onedrive/s3 四种上传策略（自动测试覆盖 local 分片）、存储用量 details；登录验证码（需外部 OCR）不支持）、**123 Open**（按原版 `drivers/123_open` 移植 123 云盘开放平台 API：在线 API / 开发者 ClientID+Secret 刷新 token、接口返回 401 时强制刷新并重试、`root_folder_id` 路径解析、分页列表、下载/直链（`DirectLink` 及 `auth_key` MD5 签名）、建目录/移动/重命名/秒传复制/回收站删除、SHA1/MD5 秒传 + 分片上传（multipart slice）+ upload_complete 轮询、配额 details；下载链接缓存与 token 持久化未实现）、**GoogleDrive**（按原版 `drivers/google_drive` 移植 Google Drive API v3：在线 API / 本地 OAuth v4 刷新 refresh_token、401 自动刷新重试、`root_folder_id` 路径解析、分页 files.list、快捷方式目标哈希补全、下载（Authorization 头代理）、mkdir/move/rename/delete、可恢复上传会话（小于 `chunk_size` MB 单次 PUT，否则 Content-Range 分块 308/200）、配额 details；复制与原版一致不支持，Service Account JSON 文件模式未实现，token 仅保存在内存）、**115 Open**（按原版 `drivers/115_open` 及 115-sdk-go v0.2.6 移植：纯 PHP BER/HTTP 客户端，无第三方 SDK 依赖；refresh_token 刷新与 code 99/401* 自动刷新重试、`root_folder_id` 路径解析、分页列表、User-Agent 透传下载链接、建目录/移动/重命名/复制/删除、SHA1+前 128KB 秒传与双向 `sign_check`（status 6/7/8）、Aliyun OSS 单次 PUT 上传（SigV1 + x-oss-callback/callback-var 头）、配额 details；token 轮换仅存内存，未实现 >5GB OSS 分片上传/断点续传、限速令牌桶为简单 sleep 节流、离线下载接口未接入）、**UrlTree**（按原版 `drivers/url_tree` 移植：从 `url_structure` 文本构建虚拟 URL 树，支持 `[FileName:][FileSize:][Modified:]Url`、嵌套文件夹、省略文件名取 URL 末段、可选 `head_size` HEAD 探测、`writable` 建目录/复制/移动/重命名/删除/put URL 节点；PHP 版 writable 修改仅在当前实例内存中生效，不持久化回 storage；`only_indices` 等配置仅元数据）、**OpenList**（按原版 `drivers/openlist` 移植：挂载远端 OpenList 实例的 `/api`，复用 AList V3 HTTP 协议实现，provider 为 `OpenList`；`pass_refresh_flag_to_upsteam` 仅保存未透传） |
 | 驱动（新增 75 个，共 88 个） | 按 Go 原版 v4.2.10 `drivers/*` 全部移植并由 `DriverRegistry` 注册，驱动元数据由 Go 结构体标签抽取到 `src/Driver/DriverMeta.php`（`/api/admin/driver/names` 返回 88 个、`driver/list` 返回完整 common/additional/config）。**虚拟/协议/加密**：**Virtual**（随机文件/目录 + 生成流下载）、**Template**（骨架）、**Crypt**（rclone 兼容：scrypt、XSalsa20-Poly1305 secretbox、EME/AES-256 文件名、base64/base32/base32768、off/standard/obfuscate、目录名加密、版本后缀、`remote_path` 依赖另一挂载）、**Chunk**（分片拼接、Range 跨片、hash sidecar、`remote_path`）、**Strm**（媒体映射 `.strm`、字幕透传、可选本地 `.strm` 写入）、**FTP**（纯 PHP 原始 FTP 客户端：EPSV/PASV、MLSD/LIST、REST 范围、STOR/CRUD；无 FTPS）、**SFTP**（纯 PHP SSH2/SFTP v3：DH group14-sha256/sha1、aes128-ctr、hmac-sha2-256/sha1、密码/私钥认证、Range 流；需 bcmath）、**SMB**（纯 PHP SMB 2.0.2/2.1 + NTLMv2 客户端：列表/读写/流/CRUD/statfs；无 SMB3 加密）、**IPFS API**、**USS**（又拍云 REST v3）；**网盘/对象存储/分享**：**139Yun**、**115 Cloud**、**115 Share**、**123Pan**、**123PanShare**、**123PanLink**、**189Cloud**、**189CloudTV**、**189CloudPC**、**AliyundriveOpen**、**Aliyundrive**、**AliyundriveShare**、**AliDoc**、**BaiduNetdisk**、**BaiduPhoto**、**CtFile**、**Quark**、**QuarkOpen**、**QuarkTV**、**ChaoXingGroupDrive**、**GuangYaPan**、**Lanzou**、**ILanZou**、**Thunder**、**ThunderBrowser**、**ThunderX**、**Doubao**、**DoubaoNew**、**DoubaoShare**、**WoPan**、**WeiYun**、**WPS**、**MoPan**、**NeteaseMusic**、**LenovoNasShare**、**PikPak**、**PikPakShare**、**Cloudreve V4**、**HalalCloud**、**HalalCloudOpen**、**cloudflare_imgbed**、**Bunny Storage**、**Azure Blob Storage**、**FebBox**、**Terabox**、**OpenListShare**、**ProtonDrive**、**Dropbox**、**Mega_nz**、**GooglePhoto**、**Teldrive**、**Teambition**、**Degoo**、**OnedriveAPP**、**Onedrive Sharelink**；**开发者/媒体/索引**：**GitHub API**（contents/git-data/commit/可选 OpenPGP 签名）、**GitHub Releases**、**CNB Releases**、**MediaFire**、**Emby**（服务端客户端）、**KodBox**、**MediaTrack**、**Misskey**、**Seafile**、**AutoIndex**（HTML 目录索引解析）。下载 `link` 新增 `kind=stream` 生成流（供 Virtual/Chunk/Crypt 等依赖 `Fs` 的驱动使用） |
-| 缓存与限速 | 目录缓存（对 `no_cache=false` 的驱动生效，如 WebDav）：按 `cache_expiration`（分钟）与 `custom_cache_policies`（`pattern:minutes`，支持 `*`/`**`/`?`）缓存到 `data/cache/dir_*.json`；写操作自动清除对应存储缓存；`fs/list` 带 `refresh=true` 跳过缓存。链接缓存：设置 `link_cache_ttl`（秒，默认 0 关闭）后 `Fs::rawLink` 缓存非 Local 的链接与对象元数据到 `data/cache/links/`，写操作按存储 ID 失效；下载限速 `stream_max_client_download_speed`（字节/秒，-1 关闭）对本地/远程流式响应按块节流；`max_connections` 用 `data/locks/conn-*.lock` 限制并发下载连接（超限 503）；`stream_max_client_upload_speed` 对分片上传 chunk 节流；刮削器自动生成缩略图仍未实现（支持上传自定义封面 + 本地缩略图访问） |
+| 缓存与限速 | 目录缓存（对 `no_cache=false` 的驱动生效，如 WebDav）：按 `cache_expiration`（分钟）与 `custom_cache_policies`（`pattern:minutes`，支持 `*`/`**`/`?`）缓存到 `data/cache/dir_*.json`；写操作自动清除对应存储缓存；`fs/list` 带 `refresh=true` 跳过缓存。链接缓存：设置 `link_cache_ttl`（秒，默认 0 关闭）后 `Fs::rawLink` 缓存非 Local 的链接与对象元数据到 `data/cache/links/`，写操作按存储 ID 失效；下载限速 `stream_max_client_download_speed`（字节/秒，-1 关闭）对本地/远程流式响应按块节流；`max_connections` 用 `data/locks/conn-*.lock` 限制并发下载连接（超限 503）；`stream_max_client_upload_speed` 对分片上传 chunk、`fs/put` 与 `fs/form` 流式上传逐块节流；刮削器自动生成缩略图仍未实现（支持上传自定义封面 + 本地缩略图访问） |
 
 ### 数据层兼容性
 
@@ -111,8 +112,9 @@ php -S 0.0.0.0:5244 -t public public/index.php
 | `OPENLIST_ADMIN_PASSWORD` | 首次创建管理员时使用的密码（仅当数据库中还没有管理员） |
 | `OPENLIST_BASE_PATH` | 反向代理子路径，例如 `/openlist`；未设置时从 `config.json` 的 `site_url` 路径部分推导 |
 | `OPENLIST_S3_ENABLE` | 覆盖 `config.json` 的 `s3.enable`（`true`/`false`） |
-| `OPENLIST_S3_PORT` | 覆盖 `s3.port`；设为 `-1` 表示挂载到单端口 `/s3`（原版默认 `5246` 表示绑定单独端口） |
+| `OPENLIST_S3_PORT` | 覆盖 `s3.port`；设为 `-1` 表示挂载到单端口 `/s3`，正数表示使用 `public/s3.php` 独立入口监听该端口 |
 | `OPENLIST_S3_MULTIPART_TTL` | 覆盖 `s3.multipart_ttl`（如 `24h`、`30m`） |
+| `OPENLIST_MCP_ENABLE` | 覆盖 `config.json` 的 `mcp.enable`（`true`/`false`），启用 `/mcp` MCP 服务端 |
 
 ### 生产部署
 
@@ -167,15 +169,21 @@ server {
 | `temp_dir` | 上传/跨存储复制临时目录，默认 `<数据目录>/temp` |
 | `dist_dir` | 前端构建目录，默认 `<项目>/public/dist` |
 | `cors.allow_origins/methods/headers` | CORS 响应头 |
-| `s3.enable` / `s3.port` / `s3.multipart_ttl` | 内置 S3 服务端开关、端口（`-1` 启用 `/s3` 单端口挂载，默认 `5246` 与原版一致）、分片临时文件过期时间（默认 `24h`） |
+| `s3.enable` / `s3.port` / `s3.multipart_ttl` | 内置 S3 服务端开关、端口（`-1` 启用 `/s3` 单端口挂载；正数表示 S3 独立端口，需用 `public/s3.php` 路由启动，默认 `5246` 与原版一致）、分片临时文件过期时间（默认 `24h`） |
+| `mcp.enable` | 启用 `/mcp` MCP 服务端（默认 `false`），仅管理员可访问 |
 
 > 启用 S3 服务端示例（随后在管理后台设置 `s3_access_key_id`、`s3_secret_access_key`、`s3_buckets`，或通过 `/api/admin/setting/save` 保存）：
 >
 > ```json
+> // 单端口挂载：S3 endpoint = http://host:5244/s3
 > "s3": {"enable": true, "port": -1, "ssl": false, "multipart_ttl": "24h"}
+> // 独立端口：另起 php -S 0.0.0.0:5246 -t public public/s3.php（或 start-s3.bat / start-s3.sh）
+> "s3": {"enable": true, "port": 5246, "ssl": false, "multipart_ttl": "24h"}
 > ```
 >
-> 或启动时设置环境变量 `OPENLIST_S3_ENABLE=true OPENLIST_S3_PORT=-1`。bucket 映射示例：`s3_buckets = [{"name":"bucket1","path":"/local"}]`；S3 客户端 endpoint 填 `http://host:5244/s3`（path-style）或使用专用端口（未实现单独端口监听，目前请用 `port=-1` 的 `/s3`）。
+> 或启动时设置环境变量 `OPENLIST_S3_ENABLE=true OPENLIST_S3_PORT=-1`（单端口）或 `OPENLIST_S3_PORT=5246` 并额外启动 `public/s3.php`（独立端口）。bucket 映射示例：`s3_buckets = [{"name":"bucket1","path":"/local"}]`；单端口 S3 客户端 endpoint 填 `http://host:5244/s3`（path-style）或使用专用端口 `http://host:5246`。
+>
+> 启用 MCP 服务端示例：`config.json` 加 `"mcp": {"enable": true}`（或 `OPENLIST_MCP_ENABLE=true`），MCP 客户端连接 `http://host:5244/mcp` 并带管理员 `Authorization: <JWT 或管理员 token>`。
 
 存储的 `addition` 字段直接复用 OpenList 驱动的 JSON 结构，例如：
 
@@ -391,11 +399,31 @@ php tests/open115_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5258
 # 20) UrlTree 驱动测试（17 项断言：文本树解析、嵌套目录、大小/时间/直链、非法结构拒绝、
 #     只读权限拒绝、writable 内存模式 mkdir/复制/移动/重命名/删除/put URL 节点）
 php tests/urltree_smoke.php http://127.0.0.1:5245 admin123
+
+# 31) MCP 服务端测试（50 项断言：以 OPENLIST_MCP_ENABLE=true 启动实例；管理员鉴权/非管理员拒绝、
+#     Origin/Accept/JSON-RPC 错误码、initialize 协议协商与会话复用、ping、notifications/initialized、
+#     tools/list、fs.list/get/link 调用（分页/刷新/权限/meta 签名/视频 related/代理 URL/失败场景）、
+#     tools/call 错误、DELETE 删除会话；未启用时返回 403 MCP server is not enabled）
+$env:OPENLIST_MCP_ENABLE="true"
+php tests/mcp_smoke.php http://127.0.0.1:5245 admin123
+
+# 32) S3 独立端口入口测试（14 项断言：主实例以 OPENLIST_S3_ENABLE=true OPENLIST_S3_PORT=5248 启动，
+#     另起 php -S 127.0.0.1:5248 -t public public/s3.php（同一 OPENLIST_DATA）；
+#     验证主端口 /s3 拒绝、独立端口签名 ListBuckets/错误密钥/PUT/HEAD/GET/Range/嵌套写入/
+#     ListObjects v2/DELETE，以及对象落盘到映射的虚拟存储路径）
+$env:OPENLIST_S3_ENABLE="true"; $env:OPENLIST_S3_PORT="5248"
+php -S 127.0.0.1:5245 -t public public/index.php
+php -S 127.0.0.1:5248 -t public public/s3.php
+php tests/s3_standalone_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5248
+
+# 33) 上传限速测试（7 项断言：stream_max_client_upload_speed=200000 时 256KB 的 fs/put 与
+#     fs/form 上传耗时 >=1.0s 且内容/大小正确，结束后恢复 -1）
+php tests/transfer_throttle_smoke.php http://127.0.0.1:5245 admin123
 ```
 
-> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 48、S3 服务端 55、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 15、UrlTree 17、驱动全量接入 24，累计约 **1108** 项。
+> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 48、S3 服务端 55、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 15、UrlTree 17、驱动全量接入 24、MCP 服务端 50、S3 独立端口 14、上传限速 7，累计约 **1179** 项。
 
-> S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked（支持 unsigned trailer 解码）。仍不支持单独端口监听（建议使用 `s3.port=-1` 的 `/s3`）、版本控制与签名 trailer 校验；单次 PUT 与 UploadPart 会在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
+> S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked（支持 unsigned trailer 解码）。独立端口通过 `public/s3.php`（`php -S 0.0.0.0:5246 -t public public/s3.php`，或 `start-s3.bat`/`start-s3.sh`；nginx/php-fpm 将 S3 端口 server block 全部交给该文件；主实例与独立入口需共用同一 `OPENLIST_DATA`）实现；仍不支持版本控制与签名 trailer 校验；单次 PUT 与 UploadPart 会在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
 
 > 云盘驱动参考原项目：`drivers/alist_v3` 是按上游 Go 源码（meta/config/接口路径/字段名/重试逻辑）1:1 移植的 PHP 版本；`drivers/s3` 同样参考上游 `meta.go`/`driver.go`/`util.go`（字段名、路径/占位符/复制语义保持一致，签名改为纯 PHP 实现）。项目与原版同为 AGPL-3.0，后续驱动（Cloudreve、123/115 Open 等）也会基于原版代码移植并在 README 标注来源。注意上游移动/复制接口不传 `overwrite` 时，目标已存在会报错（与原版驱动行为一致）。
 
@@ -418,21 +446,23 @@ openlist-php/
 ├─ public/
 │  ├─ index.php          # 前端控制器（所有请求入口）
 │  ├─ .htaccess          # Apache 重写
+│  ├─ s3.php             # 独立 S3 端口入口（全部路径交给 S3 服务端）
 │  └─ dist/              # 官方 OpenList-Frontend v4.2.10 构建产物
 ├─ src/
 │  ├─ App.php            # 容器 + 路由分发 + CORS（对应 server/router.go）
 │  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）、Totp（RFC 6238）、Ldap（纯 PHP BER + StartTLS/LDAPS）、WebAuthn、MediaAppKey
-│  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav / Archive / S3Server / Media / Emby / Subsonic / WebAuthn / Transcode / Torrent
+│  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static / Task / WebDav / Archive / S3Server / Mcp / Media / Emby / Subsonic / WebAuthn / Transcode / Torrent
 │  ├─ Driver/            # DriverInterface、AbstractDriver、DriverMeta（88 个驱动元数据）、DriverRegistry 及全部 88 个驱动实现（含协议辅助类）
 │  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制/缓存/链接缓存）、Policy、SharingService、TaskService、OfflineDownloadService、ArchiveService、IndexService、MediaService、MediaExtraService、MultipartService、TranscodeService、TorrentService
 │  ├─ Http/              # Request、Response、ApiException、MultipartParser
-│  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util、Http（curl 封装）、QrCode、S3Auth、Bencode、ExifReader、MediaCover、LinkCache、RateLimiter
+│  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util、Http（curl 封装）、QrCode、S3Auth、McpSessionStore、Bencode、ExifReader、MediaCover、LinkCache、RateLimiter
 ├─ bin/worker.php        # 后台任务 worker（由 TaskService 自动拉起，或手动/cron 运行）
 ├─ bin/indexer.php       # 搜索索引 worker（由 IndexService 自动拉起，或手动/cron 运行）
 ├─ bin/transcode_worker.php # 内置 FFmpeg 转码 worker（local/hybrid 模式自动拉起或手动运行）
-├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php、mock_s3.php、priority2_s3_smoke.php、s3_server_smoke.php、mock_yandex.php、yandex_smoke.php、mock_onedrive.php、onedrive_smoke.php、mock_cloudreve.php、cloudreve_smoke.php、mock_123open.php、open123_smoke.php、mock_gdrive.php、google_smoke.php、offline_download_smoke.php、media_smoke.php、emby_subsonic_smoke.php、mock_ldap.php、ldap_smoke.php、mock_oidc.php、sso_smoke.php、mock_tmdb.php、tmdb_smoke.php、mock_115open.php、open115_smoke.php、urltree_smoke.php、mock_github.php、github_sso_smoke.php、webauthn_smoke.php、mock_sso.php、sso_extra_smoke.php、mock_book.php、book_scrape_smoke.php、mock_source.php、transcode_smoke.php、torrent_seed_smoke.php、media_extra_smoke.php、webauthn_more_smoke.php、mock_clients.php、priority5_smoke.php、drivers_smoke.php
+├─ tests/                # unit.php、smoke.php、alias_smoke.php、alist_v3_smoke.php、mock_webdav.php、webdav_smoke.php、webdav_server_test.php、priority2_smoke.php、mock_s3.php、priority2_s3_smoke.php、s3_server_smoke.php、mock_yandex.php、yandex_smoke.php、mock_onedrive.php、onedrive_smoke.php、mock_cloudreve.php、cloudreve_smoke.php、mock_123open.php、open123_smoke.php、mock_gdrive.php、google_smoke.php、offline_download_smoke.php、media_smoke.php、emby_subsonic_smoke.php、mock_ldap.php、ldap_smoke.php、mock_oidc.php、sso_smoke.php、mock_tmdb.php、tmdb_smoke.php、mock_115open.php、open115_smoke.php、urltree_smoke.php、mock_github.php、github_sso_smoke.php、webauthn_smoke.php、mock_sso.php、sso_extra_smoke.php、mock_book.php、book_scrape_smoke.php、mock_source.php、transcode_smoke.php、torrent_seed_smoke.php、media_extra_smoke.php、webauthn_more_smoke.php、mock_clients.php、priority5_smoke.php、drivers_smoke.php、mcp_smoke.php、s3_standalone_smoke.php、transfer_throttle_smoke.php
 ├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
 ├─ start.bat / start.sh
+├─ start-s3.bat / start-s3.sh # 独立 S3 端口启动脚本（默认 5246）
 └─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
 ```
 
@@ -457,7 +487,8 @@ openlist-php/
 | `src/Driver/WebDavDriver.php` | `drivers/webdav` |
 | `src/Driver/AlistV3Driver.php` | `drivers/alist_v3` |
 | `src/Driver/S3Driver.php` | `drivers/s3`（纯 PHP SigV4，未实现 >5GB 分片复制/上传与 Doge 凭证） |
-| `src/Controller/S3ServerController.php` + `src/Support/S3Auth.php` | `server/s3`（仿 gofakes3：鉴权、List、对象、分片；未实现单独端口监听/版本控制） |
+| `src/Controller/S3ServerController.php` + `src/Support/S3Auth.php` + `public/s3.php` | `server/s3`、`server/s3.go`（仿 gofakes3：鉴权、List、对象、分片、bucket 创建删除、流式 SigV4；`/s3` 单端口 + `public/s3.php` 独立端口；未实现版本控制/签名 trailer） |
+| `src/Controller/McpController.php` + `src/Support/McpSessionStore.php` | `server/mcp.go`、`server/mcp/*`（Streamable HTTP MCP：会话/initialize/ping/tools list/call，工具 fs.list/get/link） |
 | `src/Driver/YandexDiskDriver.php` | `drivers/yandex_disk` |
 | `src/Driver/OneDriveDriver.php` | `drivers/onedrive`（未实现 direct upload 工具与 token 持久化） |
 | `src/Driver/CloudreveDriver.php` | `drivers/cloudreve`（V3 API；验证码登录暂不支持） |
@@ -510,15 +541,15 @@ PHP 版只移植了「核心文件服务 + 管理后台 + 常用媒体/认证增
 - **任务系统**：后台任务队列覆盖 `upload`、`copy`、`move`、`decompress`、`offline_download`、`seed_generate`、`seed_save`（`x_php_tasks` 表 + `bin/worker.php`，创建任务时通过 `popen`/`exec` 自动拉起；若 PHP 禁用了这些函数，可用 cron 定时执行 `php bin/worker.php`）。`fs/move`、`fs/copy`、`fs/archive/decompress` 返回任务并异步执行；上传加 `As-Task: true` 会入队；离线下载走内置 Simple HTTP 工具并上报进度/总字节；`seed/generate` 在大文件/`async=true` 时创建 `seed_generate` 任务并写入输出目录；转码任务不走 `x_php_tasks`，由独立转码调度器管理；取消是协作式的（排队中的任务立即取消，运行中的下载/大目录复制/移动无法中途打断），失败后可 `retry`；
 - **搜索**：SQLite FTS5 索引已实现（见上），但 `search_index` 的 `bleve`/`meilisearch` 选项在 PHP 版中同样使用内置 FTS；不会在写入时自动更新索引，需要在后台手动 `build`/`update`（或 cron 定时运行 `php bin/indexer.php --data=<数据目录> --mode=build`）；索引 worker 与其他 worker 一样依赖 `popen`/`exec` 自动拉起；
 - **压缩包**：支持 zip、tar、tar.gz、tgz 的预览与解压；**rar、7z 等格式不支持**（原生 `archive` 驱动提取未实现）；加密 zip 只能依赖系统 libzip 能力（AES 加密通常不支持）；`/ad` 与 `/ae` 行为相同（内部解压提取）；
-- **协议服务端**：WebDAV 服务端 `/dav` 已实现常用方法及 `LOCK` 严格冲突拦截/锁令牌写保护、`PROPPATCH` 死属性持久化、存储 `webdav_policy`（`native_proxy`/`302_redirect`/`use_proxy_url`）；S3 服务端 `/s3` 已实现（仅单端口挂载 `s3.port=-1`，不监听独立端口；支持 `PUT/DELETE bucket` 扩展（`?path=`/`x-openlist-bucket-path` 指定映射路径）；不支持版本控制；流式 SigV4 支持校验 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 及解码 unsigned trailer；自定义对象元数据/Content-Type 不跨请求持久化，GET 时按扩展名推断 MIME；单次 PUT/UploadPart 在内存缓冲）；独立 FTP/SFTP 服务端、MCP 未实现（FTP/SFTP/SMB 客户端驱动已实现）；
+- **协议服务端**：WebDAV 服务端 `/dav` 已实现常用方法及 `LOCK` 严格冲突拦截/锁令牌写保护、`PROPPATCH` 死属性持久化、存储 `webdav_policy`（`native_proxy`/`302_redirect`/`use_proxy_url`）；S3 服务端 `/s3` 已实现（`s3.port=-1` 时单端口挂载；`s3.port>0` 时通过独立入口 `public/s3.php` / `start-s3.*` 监听专用端口，需与主实例共用数据目录；支持 `PUT/DELETE bucket` 扩展（`?path=`/`x-openlist-bucket-path` 指定映射路径）；不支持版本控制；流式 SigV4 支持校验 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 及解码 unsigned trailer；自定义对象元数据/Content-Type 不跨请求持久化，GET 时按扩展名推断 MIME；单次 PUT/UploadPart 在内存缓冲）；MCP 服务端 `/mcp` 已实现（Streamable HTTP，管理员鉴权，initialize/ping/notifications/initialized/tools list/call，工具 `openlist.fs.list|get|link`；会话持久化在 `data/mcp_sessions.json`，30 分钟 TTL/全局 128/每用户 16 上限；只返回 JSON 单响应、不实现 SSE 流和 MCP resources/prompts；请求体 1 MiB 上限）；独立 FTP/SFTP 服务端、Emby WebSocket 持久帧/KeepAlive 会话循环未实现（FTP/SFTP/SMB 客户端驱动已实现）；
 - **多媒体**：轻量媒体库核心已实现（扫描路径、同步扫描 video/music/image/book、公开列表/详情/专辑与艺术家聚合/文件夹/EXIF/批注/stream_url、播放进度/收藏/继续观看）；Emby `/@emby`、`/@mediabrowser` 与 Subsonic `/@rest` 已实现常用兼容子集（含封面图、流派、歌词、播放列表、评分、用户、已播状态、Subsonic `t+s` 令牌认证；无 WebSocket 会话推送）；STRM 生成、本地 NFO 刮削、音乐 ID3v2 标签读取、TMDB 在线刮削、书籍在线刮削（Douban/Google Books/Open Library）已实现；媒体封面上传/本地缩略图/白名单封面代理、媒体应用密钥、SSH 公钥、专辑批量编辑与 zip（含封面）导出/导入已实现（见上）；**在线转码与 Worker 协议** 已实现（HLS/MP4/DASH 输出 + 远程 pull worker + 内置 `bin/transcode_worker.php` + ffprobe 探测 + 空闲回收；未实现多 chunk 并发转码/按切片索引触发的随机 seek 预取，HLS 采用边转边上传 + 缺失切片请求等待；本地模式需安装 ffmpeg/ffprobe）；**Torrent / 种子** 已实现（标准 `.torrent` 解析/生成、`x-cas`、OSS/torrent/CAS seed 解析/生成/转换/诊断/更新、同源公开 source 的 quick_save、`transit_path` 中转、`update_channel`、后台 `seed_generate`/`seed_save` 任务；云盘秒传/中转与云盘原生离线下载尚未接入驱动层（驱动已移植，未实现路径映射/磁力离线下载、外部 torrent 客户端、上传侧自动生成 sidecar）；离线下载已实现内置 Simple HTTP 工具及 aria2/qBittorrent/Transmission 外部工具（见上），云盘原生离线下载未实现；
 - **分片上传**：`/api/fs/multipart/init|chunk|complete|status|abort`（会话目录 `data/multipart/<upload_id>`，支持续传/状态/取消/完成组装）；`get_direct_upload_info` 已实现权限与覆盖校验，但当前驱动均不返回直传凭据（返回 `null`，客户端需走 `/fs/form` 或分片上传）；
 - **认证增强**：2FA（TOTP）已实现（二维码为 SVG data URL，`otpauth://` 可被标准验证器扫描）；**LDAP 登录**已实现（`/api/auth/login/ldap`，纯 PHP BER 简单绑定 + 搜索 + 自动注册；支持 `ldap://`/`ldaps://`、StartTLS (`ldap_start_tls`)、`ldap_skip_tls_verify` 证书跳过校验；不支持 SASL/复杂过滤器）；**OIDC SSO 登录**已实现（`sso_login_platform=OIDC`、`Github`、`Google`、`Microsoft`、`Dingtalk`、`Feishu`、`Casdoor`；OIDC/Google/Microsoft 走 Discovery + 授权码 + userinfo + `id_token` 验签（HS/RS/ES，支持 `sso_jwt_public_key` PEM/JWKS 与 `jwks_uri`），Github 走 OAuth 授权码 + api/user，Dingtalk/Feishu/Casdoor 走各自 token/userinfo 接口；`get_sso_id` 绑定 proof + Cookie、`sso_get_token`、`sso_compatibility_mode`、`sso_default_dir`/`sso_default_permission` 已实现；`sso_organization_name`/`sso_application_name` 仅保存未使用）；**WebAuthn** 已实现（ES256/ES384/ES512、RS256/RS384/RS512、Ed25519；支持 `none`/`packed` 自证明/`packed x5c` 证书链验签；不支持其他 attestation 格式；可发现登录按凭据 ID 扫描用户）；**SSH 公钥**（用户/管理员增删查）与**媒体应用密钥**（创建/列表/删除、AES-GCM 加密存储、Subsonic/Emby 认证）已实现；WebDAV 服务端 Basic 认证与 Go 版一样只校验账号密码，不校验 2FA；
 - **插件系统**：`/api/public/plugins` 返回空数组，`/api/admin/plugin/*` 未实现；
-- **缓存与负载均衡**：目录缓存、链接缓存（`link_cache_ttl`，默认关闭）、下载限速与 `max_connections` 并发槽已实现（见上）；分片上传 chunk 支持上传限速，`fs/put`/`fs/form` 流式上传限速未生效；自动缩略图生成仍未实现；`.balance` 挂载仅按最长前缀取第一个，不做轮询均衡；
+- **缓存与负载均衡**：目录缓存、链接缓存（`link_cache_ttl`，默认关闭）、下载限速、`max_connections` 并发槽与上传限速（`stream_max_client_upload_speed` 覆盖分片 chunk、`fs/put`、`fs/form` 流式上传）已实现（见上）；自动缩略图生成仍未实现；`.balance` 挂载仅按最长前缀取第一个，不做轮询均衡；
 - **数据库**：仅 SQLite（通过 PDO SQLite）；`config.json` 的 MySQL/PostgreSQL 配置不支持；
 - **Token 生命周期**：JWT 为无状态校验 + `data/revoked_tokens.json` 吊销；服务重启后 token 仍然有效（Go 版重启后旧 token 因进程内白名单失效）。如需强制失效可在后台重置 `jwt_secret`/修改用户密码；
-- **`config.json` 的环境变量覆盖**：支持 `OPENLIST_DATA`、`OPENLIST_ADMIN_PASSWORD`、`OPENLIST_BASE_PATH`，以及 `OPENLIST_S3_ENABLE`、`OPENLIST_S3_PORT`、`OPENLIST_S3_MULTIPART_TTL`；未实现 Go 版完整的 `OPENLIST_*` 配置环境变量映射；
+- **`config.json` 的环境变量覆盖**：支持 `OPENLIST_DATA`、`OPENLIST_ADMIN_PASSWORD`、`OPENLIST_BASE_PATH`，以及 `OPENLIST_S3_ENABLE`、`OPENLIST_S3_PORT`、`OPENLIST_S3_MULTIPART_TTL`、`OPENLIST_MCP_ENABLE`；未实现 Go 版完整的 `OPENLIST_*` 配置环境变量映射；
 - **初始化**：首次启动直接创建 `admin`（密码 `OPENLIST_ADMIN_PASSWORD` 或 `admin`），不走安装向导（`/api/public/init/setup` 已实现，但仅在无管理员时生效）。
 
 性能方面：PHP 版每个请求都会重新加载已启用存储并初始化驱动（Local/Alias 几乎无开销；WebDav 只在操作时发请求，但 `init` 仍会执行）。高并发/大流量场景建议使用 nginx + PHP-FPM，或继续使用 Go 原版。

@@ -627,7 +627,18 @@ final class FsController
         if ($in === false || $out === false) {
             $this->fail('failed to read upload stream', 500);
         }
-        stream_copy_to_stream($in, $out);
+        $rate = $this->app->settings->getInt('stream_max_client_upload_speed', -1);
+        while (!feof($in)) {
+            $chunk = fread($in, 65536);
+            if ($chunk === false) {
+                break;
+            }
+            if ($chunk === '') {
+                continue;
+            }
+            fwrite($out, $chunk);
+            \OpenList\Support\RateLimiter::throttle(strlen($chunk), $rate);
+        }
         fclose($in);
         fclose($out);
         if (strtolower($request->header('as-task')) === 'true') {
@@ -665,7 +676,8 @@ final class FsController
         if ($this->app->settings->getBool('ignore_system_files') && Path::isSystemFile($name)) {
             $this->fail('system file upload ignored', 403);
         }
-        $uploaded = MultipartParser::extractFile($request, $this->app->config->tempDir);
+        $uploadRate = $this->app->settings->getInt('stream_max_client_upload_speed', -1);
+        $uploaded = MultipartParser::extractFile($request, $this->app->config->tempDir, $uploadRate);
         if ($uploaded === null) {
             $this->fail('http: no such file', 500);
         }

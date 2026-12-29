@@ -34,7 +34,7 @@ final class S3ServerController
         $this->app = $app;
     }
 
-    public function handle(Request $request): Response
+    public function handle(Request $request, bool $standalone = false): Response
     {
         $s3cfg = $this->app->config->get('s3', []);
         if (!is_array($s3cfg)) {
@@ -44,7 +44,7 @@ final class S3ServerController
             return Response::error('S3 server is not enabled', 403);
         }
         $port = array_key_exists('port', $s3cfg) ? (int) $s3cfg['port'] : 5246;
-        if ($port !== -1) {
+        if (!$standalone && $port !== -1) {
             return Response::error('S3 server bound to single port', 403);
         }
 
@@ -54,7 +54,7 @@ final class S3ServerController
             $body = $request->rawBody();
         }
         $credentials = $this->credentials();
-        $auth = S3Auth::verify($request, $this->pathCandidates($request), $body, $credentials);
+        $auth = S3Auth::verify($request, $this->pathCandidates($request, $standalone), $body, $credentials);
         if (!$auth['ok']) {
             return $this->errorXml(403, $auth['code'], $auth['message'], $request);
         }
@@ -69,7 +69,7 @@ final class S3ServerController
 
         $this->cleanupUploads();
 
-        $rel = substr($request->path, 3);
+        $rel = $standalone ? $request->path : substr($request->path, 3);
         if ($rel === false || $rel === '') {
             $rel = '/';
         }
@@ -344,12 +344,27 @@ final class S3ServerController
     }
 
     /** @return array<int,string> */
-    private function pathCandidates(Request $request): array
+    private function pathCandidates(Request $request, bool $standalone = false): array
     {
         $uri = (string) ($_SERVER['REQUEST_URI'] ?? $request->rawPath);
         $origRaw = parse_url($uri, PHP_URL_PATH);
         $origRaw = is_string($origRaw) && $origRaw !== '' ? $origRaw : $request->rawPath;
         $reqRaw = $request->rawPath;
+        if ($standalone) {
+            $cands = [];
+            foreach ([$reqRaw, $origRaw] as $p) {
+                if ($p === '') {
+                    continue;
+                }
+                if (!str_starts_with($p, '/')) {
+                    $p = '/' . $p;
+                }
+                if (!in_array($p, $cands, true)) {
+                    $cands[] = $p;
+                }
+            }
+            return $cands === [] ? ['/'] : $cands;
+        }
         $adj = substr($reqRaw, 3);
         if ($adj === false || $adj === '') {
             $adj = '/';

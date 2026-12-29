@@ -12,6 +12,7 @@ use OpenList\Controller\AuthController;
 use OpenList\Controller\DownController;
 use OpenList\Controller\EmbyController;
 use OpenList\Controller\FsController;
+use OpenList\Controller\McpController;
 use OpenList\Controller\MediaController;
 use OpenList\Controller\PublicController;
 use OpenList\Controller\S3ServerController;
@@ -397,6 +398,9 @@ final class App
             }
             if ($path === '/s3' || str_starts_with($path, '/s3/')) {
                 return (new S3ServerController($this))->handle($request);
+            }
+            if ($path === '/mcp') {
+                return (new McpController($this))->handle($request);
             }
             if (preg_match('#^/@(emby|mediabrowser)(/.*)?$#i', $path, $m)) {
                 return (new EmbyController($this))->handle($request, $m[1], $m[2] ?? '/');

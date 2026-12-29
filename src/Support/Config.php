@@ -111,6 +111,7 @@ final class Config
             'last_launched_version' => '',
             'proxy_address' => '',
             's3' => ['enable' => false, 'port' => 5246, 'ssl' => false, 'multipart_ttl' => '24h'],
+            'mcp' => ['enable' => false],
         ];
     }
 
@@ -127,6 +128,10 @@ final class Config
         $ttl = getenv('OPENLIST_S3_MULTIPART_TTL');
         if ($ttl !== false && $ttl !== '') {
             $this->data['s3']['multipart_ttl'] = $ttl;
+        }
+        $mcpEnable = getenv('OPENLIST_MCP_ENABLE');
+        if ($mcpEnable !== false && $mcpEnable !== '') {
+            $this->data['mcp']['enable'] = in_array(strtolower(trim($mcpEnable)), ['1', 'true', 'yes', 'on'], true);
         }
     }
 
