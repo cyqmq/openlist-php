@@ -11,6 +11,7 @@ use OpenList\Controller\ArchiveController;
 use OpenList\Controller\AuthController;
 use OpenList\Controller\DownController;
 use OpenList\Controller\FsController;
+use OpenList\Controller\MediaController;
 use OpenList\Controller\PublicController;
 use OpenList\Controller\S3ServerController;
 use OpenList\Controller\ShareController;
@@ -174,6 +175,16 @@ final class App
             '/api/fs/archive/list' => [['GET', 'POST'], 'auth', ArchiveController::class . '::list'],
             '/api/fs/archive/decompress' => [['POST'], 'auth', ArchiveController::class . '::decompress'],
             '/api/fs/add_offline_download' => [['POST'], 'auth', $fs . '::addOfflineDownload'],
+            // media library (public under /api/fs/media)
+            '/api/fs/media/list' => [['GET', 'POST'], 'auth', MediaController::class . '::publicList'],
+            '/api/fs/media/folders' => [['GET'], 'auth', MediaController::class . '::folders'],
+            '/api/fs/media/scan_paths' => [['GET'], 'auth', MediaController::class . '::publicScanPaths'],
+            '/api/fs/media/stream_url' => [['GET'], 'auth', MediaController::class . '::streamUrl'],
+            '/api/fs/media/userdata' => [['GET'], 'auth', MediaController::class . '::userdata'],
+            '/api/fs/media/progress' => [['GET', 'POST'], 'auth', null], // GET/POST handled dynamically below
+            '/api/fs/media/favorite' => [['POST'], 'auth', MediaController::class . '::favorite'],
+            '/api/fs/media/favorites' => [['GET'], 'auth', MediaController::class . '::favorites'],
+            '/api/fs/media/resume' => [['GET'], 'auth', MediaController::class . '::resume'],
             '/api/fs/put' => [['PUT'], 'auth', $fs . '::put'],
             '/api/fs/form' => [['PUT', 'POST'], 'auth', $fs . '::form'],
             '/api/fs/link' => [['POST'], 'admin', $fs . '::link'],
@@ -227,6 +238,20 @@ final class App
             '/api/admin/index/stop' => [['POST'], 'admin', $admin . '::indexStop'],
             '/api/admin/index/clear' => [['POST'], 'admin', $admin . '::indexClear'],
             '/api/admin/index/progress' => [['GET', 'POST'], 'admin', $admin . '::indexProgress'],
+            // admin: media library
+            '/api/admin/media/config/list' => [['GET'], 'admin', MediaController::class . '::configList'],
+            '/api/admin/media/config/save' => [['POST'], 'admin', MediaController::class . '::configSave'],
+            '/api/admin/media/scan_paths' => [['GET'], 'admin', MediaController::class . '::scanPaths'],
+            '/api/admin/media/scan_paths/create' => [['POST'], 'admin', MediaController::class . '::createScanPath'],
+            '/api/admin/media/scan_paths/update' => [['POST'], 'admin', MediaController::class . '::updateScanPath'],
+            '/api/admin/media/scan_paths/delete' => [['POST'], 'admin', MediaController::class . '::deleteScanPath'],
+            '/api/admin/media/scan_paths/clear' => [['POST'], 'admin', MediaController::class . '::clearScanPaths'],
+            '/api/admin/media/scan/start' => [['POST'], 'admin', MediaController::class . '::scanStart'],
+            '/api/admin/media/scan/progress' => [['GET', 'POST'], 'admin', MediaController::class . '::scanProgress'],
+            '/api/admin/media/items' => [['GET'], 'admin', MediaController::class . '::adminItems'],
+            '/api/admin/media/items/update' => [['POST'], 'admin', MediaController::class . '::updateItem'],
+            '/api/admin/media/items/delete' => [['POST'], 'admin', MediaController::class . '::deleteItem'],
+            '/api/admin/media/clear' => [['POST'], 'admin', MediaController::class . '::clearItems'],
         ];
     }
 
@@ -297,6 +322,33 @@ final class App
     {
         if (preg_match('#^/api/task/([A-Za-z0-9_]+)/([A-Za-z0-9_]+)$#', $path, $m)) {
             return $this->dispatchTaskApi($method, $path, $m[1], $m[2], $request);
+        }
+        if (preg_match('#^/api/fs/media/item/(\d+)$#', $path, $m)) {
+            if ($method !== 'GET') {
+                return Response::raw('Method Not Allowed', 'text/plain', 405);
+            }
+            try {
+                $user = $this->auth->authenticate($request, false);
+            } catch (ApiException $e) {
+                return Response::error($e->getMessage(), $e->apiCode);
+            }
+            $this->user = $user;
+            $request->query['id'] = $m[1];
+            return (new MediaController($this))->item($request);
+        }
+        if ($path === '/api/fs/media/progress') {
+            if (!in_array($method, ['GET', 'POST'], true)) {
+                return Response::raw('Method Not Allowed', 'text/plain', 405);
+            }
+            try {
+                $user = $this->auth->authenticate($request, false);
+            } catch (ApiException $e) {
+                return Response::error($e->getMessage(), $e->apiCode);
+            }
+            $this->user = $user;
+            return $method === 'GET'
+                ? (new MediaController($this))->getProgress($request)
+                : (new MediaController($this))->saveProgress($request);
         }
         $route = $this->routes[$path] ?? null;
         if ($route === null) {

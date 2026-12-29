@@ -110,17 +110,19 @@ final class PublicController
 
     public function mediaStatus(Request $request): Response
     {
+        $enabled = $this->app->settings->getBool('media_enabled');
+        $thumb = $this->app->settings->get('media_thumbnail_path', '/imgs');
         return Response::json([
-            'enabled' => false,
-            'types' => [],
-            'strm_path' => '',
+            'enabled' => $enabled,
+            'types' => $enabled ? ['video', 'music', 'image', 'book'] : [],
+            'strm_path' => $thumb !== '' ? $thumb : '/imgs',
             'strm_on_scan' => false,
             'strm_same_dir' => false,
-            'thumb_path' => '/imgs',
+            'thumb_path' => $thumb !== '' ? $thumb : '/imgs',
             'version' => Settings::VERSION_STRING,
             'proxy_cover' => false,
-            'emby_enabled' => false,
-            'subsonic_enabled' => false,
+            'emby_enabled' => $this->app->settings->getBool('media_emby_enabled'),
+            'subsonic_enabled' => $this->app->settings->getBool('media_subsonic_enabled'),
         ]);
     }
 

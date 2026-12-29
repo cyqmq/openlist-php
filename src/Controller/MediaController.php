@@ -1,0 +1,323 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Controller;
+
+use OpenList\App;
+use OpenList\Fs\MediaService;
+use OpenList\Http\ApiException;
+use OpenList\Http\Request;
+use OpenList\Http\Response;
+use OpenList\Support\Path;
+
+/**
+ * Media library APIs: public /api/fs/media/* (requires media_enabled) and
+ * admin /api/admin/media/* (scan paths, synchronous scan, item management).
+ */
+final class MediaController
+{
+    private App $app;
+
+    public function __construct(App $app)
+    {
+        $this->app = $app;
+    }
+
+    private function service(): MediaService
+    {
+        return new MediaService($this->app);
+    }
+
+    private function requireEnabled(): void
+    {
+        if (!$this->app->settings->getBool('media_enabled')) {
+            throw new ApiException('media library is not enabled', 403);
+        }
+    }
+
+    private function uid(): int
+    {
+        return (int) ($this->app->user['id'] ?? 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Public media APIs
+    // ------------------------------------------------------------------
+
+    public function publicList(Request $request): Response
+    {
+        $this->requireEnabled();
+        $res = $this->service()->items(
+            $request->str('media_type'),
+            $request->int('page', 1),
+            $request->int('page_size', 40),
+            $request->str('keyword'),
+            $request->int('scan_path_id', 0),
+            $request->str('folder_path')
+        );
+        return Response::json($res);
+    }
+
+    public function item(Request $request): Response
+    {
+        $this->requireEnabled();
+        $item = $this->service()->item($request->int('id', 0));
+        if ($item === null || $item['hidden']) {
+            return Response::error('resource not found', 404);
+        }
+        return Response::json($item);
+    }
+
+    public function folders(Request $request): Response
+    {
+        $this->requireEnabled();
+        return Response::json($this->service()->folders($request->str('media_type')));
+    }
+
+    public function publicScanPaths(Request $request): Response
+    {
+        $this->requireEnabled();
+        return Response::json($this->service()->scanPaths($request->str('media_type')));
+    }
+
+    public function streamUrl(Request $request): Response
+    {
+        $this->requireEnabled();
+        $item = $this->service()->item($request->int('id', 0));
+        if ($item === null || $item['hidden']) {
+            return Response::error('resource not found', 404);
+        }
+        $path = (string) $item['full_path'];
+        $sign = $this->app->sign->sign($path);
+        $url = $this->app->apiUrl($request) . '/p' . Path::encodePath($path) . '?sign=' . rawurlencode($sign);
+        return Response::json(['url' => $url, 'path' => $path]);
+    }
+
+    public function userdata(Request $request): Response
+    {
+        $this->requireEnabled();
+        $raw = $request->param('ids', '');
+        if (is_string($raw)) {
+            $ids = array_filter(array_map('intval', preg_split('/[,;\s]+/', $raw) ?: []));
+        } elseif (is_array($raw)) {
+            $ids = array_map('intval', $raw);
+        } else {
+            $ids = [(int) $raw];
+        }
+        $out = [];
+        foreach ($ids as $id) {
+            if ($id > 0) {
+                $out[(string) $id] = $this->service()->getUserData($this->uid(), $id);
+            }
+        }
+        return Response::json((object) $out);
+    }
+
+    public function getProgress(Request $request): Response
+    {
+        $this->requireEnabled();
+        $id = $request->int('item_id', $request->int('id', 0));
+        return Response::json($this->service()->getUserData($this->uid(), $id));
+    }
+
+    public function saveProgress(Request $request): Response
+    {
+        $this->requireEnabled();
+        $item = $this->service()->item($request->int('item_id', $request->int('id', 0)));
+        if ($item === null) {
+            return Response::error('resource not found', 404);
+        }
+        $ticks = $request->int('playback_position_ticks', $request->int('positions', $request->int('position', 0)));
+        $playedParam = $request->param('played', null);
+        $played = $playedParam === null ? null : (bool) $playedParam;
+        return Response::json($this->service()->saveProgress($this->uid(), (int) $item['id'], $ticks, $played));
+    }
+
+    public function favorite(Request $request): Response
+    {
+        $this->requireEnabled();
+        $item = $this->service()->item($request->int('item_id', $request->int('id', 0)));
+        if ($item === null) {
+            return Response::error('resource not found', 404);
+        }
+        return Response::json($this->service()->setFavorite($this->uid(), (int) $item['id'], $request->bool('favorite', true)));
+    }
+
+    public function favorites(Request $request): Response
+    {
+        $this->requireEnabled();
+        return Response::json($this->service()->favoriteItems($this->uid()));
+    }
+
+    public function resume(Request $request): Response
+    {
+        $this->requireEnabled();
+        return Response::json($this->service()->resumeItems($this->uid()));
+    }
+
+    // ------------------------------------------------------------------
+    // Admin media APIs
+    // ------------------------------------------------------------------
+
+    public function configList(Request $request): Response
+    {
+        $enabled = $this->app->settings->getBool('media_enabled');
+        $out = [];
+        foreach (MediaService::TYPES as $type) {
+            $out[] = [
+                'id' => array_search($type, MediaService::TYPES, true) + 1,
+                'media_type' => $type,
+                'enabled' => $enabled,
+                'last_scan_at' => null,
+                'last_scrape_at' => null,
+                'scraper_config' => '',
+            ];
+        }
+        return Response::json($out);
+    }
+
+    public function configSave(Request $request): Response
+    {
+        $type = $request->str('media_type');
+        if (!in_array($type, MediaService::TYPES, true)) {
+            return Response::error('invalid media_type', 400);
+        }
+        $enabled = $request->bool('enabled', false);
+        $this->app->settings->set('media_enabled', $enabled ? 'true' : 'false');
+        return Response::json(null);
+    }
+
+    public function scanPaths(Request $request): Response
+    {
+        return Response::json($this->service()->scanPaths($request->str('media_type')));
+    }
+
+    public function createScanPath(Request $request): Response
+    {
+        try {
+            $row = $this->service()->createScanPath([
+                'media_type' => $request->str('media_type', 'video'),
+                'name' => $request->str('name'),
+                'path' => $request->str('path', '/'),
+                'path_merge' => $request->bool('path_merge', false),
+                'merge_depth' => $request->int('merge_depth', 0),
+                'type_tag' => $request->str('type_tag'),
+                'content_tags' => $request->str('content_tags'),
+                'enable_scrape' => $request->bool('enable_scrape', true),
+            ]);
+            return Response::json($row);
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+    }
+
+    public function updateScanPath(Request $request): Response
+    {
+        $id = $request->int('id', 0);
+        $old = $this->service()->scanPathById($id);
+        if ($old === null) {
+            return Response::error('record not found', 404);
+        }
+        $row = $this->service()->updateScanPath($id, [
+            'name' => $request->str('name', $old['name']),
+            'path' => $request->str('path', $old['path']),
+            'path_merge' => $request->bool('path_merge', (bool) $old['path_merge']),
+            'merge_depth' => $request->int('merge_depth', (int) $old['merge_depth']),
+            'type_tag' => $request->str('type_tag', (string) $old['type_tag']),
+            'content_tags' => $request->str('content_tags', (string) $old['content_tags']),
+            'enable_scrape' => $request->bool('enable_scrape', (bool) $old['enable_scrape']),
+        ]);
+        return Response::json($row);
+    }
+
+    public function deleteScanPath(Request $request): Response
+    {
+        $id = $request->int('id', 0);
+        if ($this->service()->scanPathById($id) === null) {
+            return Response::error('record not found', 404);
+        }
+        $this->service()->deleteScanPath($id);
+        return Response::json(null);
+    }
+
+    public function clearScanPaths(Request $request): Response
+    {
+        $this->service()->clearScanPaths();
+        return Response::json(null);
+    }
+
+    public function scanStart(Request $request): Response
+    {
+        $type = $request->str('media_type');
+        if ($type !== '' && !in_array($type, MediaService::TYPES, true)) {
+            return Response::error('invalid media_type', 400);
+        }
+        $start = microtime(true);
+        $res = $this->service()->scan($type !== '' ? $type : null);
+        $progress = [
+            'scanning' => false,
+            'media_type' => $type,
+            'total' => $res['total'],
+            'scanned' => $res['scanned'],
+            'paths' => $res['paths'],
+            'duration_ms' => (int) ((microtime(true) - $start) * 1000),
+            'updated_at' => time(),
+        ];
+        $this->app->settings->set('media_scan_progress', (string) json_encode($progress, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        return Response::json($res);
+    }
+
+    public function scanProgress(Request $request): Response
+    {
+        $raw = $this->app->settings->get('media_scan_progress', '');
+        $decoded = $raw !== '' ? json_decode($raw, true) : null;
+        if (!is_array($decoded)) {
+            $decoded = ['scanning' => false, 'total' => $this->service()->countItems(null), 'scanned' => 0, 'paths' => 0];
+        }
+        return Response::json($decoded);
+    }
+
+    public function adminItems(Request $request): Response
+    {
+        $res = $this->service()->items(
+            $request->str('media_type'),
+            $request->int('page', 1),
+            $request->int('page_size', 40),
+            $request->str('keyword'),
+            $request->int('scan_path_id', 0),
+            $request->str('folder_path'),
+            true
+        );
+        return Response::json($res);
+    }
+
+    public function updateItem(Request $request): Response
+    {
+        $id = $request->int('id', 0);
+        $d = [];
+        if ($request->param('hidden', null) !== null) {
+            $d['hidden'] = $request->bool('hidden');
+        }
+        if ($request->param('scraped_name', $request->param('title', null)) !== null) {
+            $d['scraped_name'] = $request->str('scraped_name', $request->str('title'));
+        }
+        $item = $this->service()->updateItem($id, $d);
+        if ($item === null) {
+            return Response::error('record not found', 404);
+        }
+        return Response::json($item);
+    }
+
+    public function deleteItem(Request $request): Response
+    {
+        $this->service()->deleteItem($request->int('id', 0));
+        return Response::json(null);
+    }
+
+    public function clearItems(Request $request): Response
+    {
+        $this->service()->clearItems();
+        return Response::json(null);
+    }
+}

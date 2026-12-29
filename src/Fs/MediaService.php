@@ -1,0 +1,443 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Fs;
+
+use OpenList\App;
+use OpenList\Controller\StaticController;
+use OpenList\Support\Path;
+use OpenList\Support\Util;
+
+/**
+ * Lightweight media library for the PHP port.
+ *
+ * Additive SQLite tables ({prefix}media_scan_paths / media_items / media_user_data)
+ * store configured scan paths, scanned media files and per-user playback state.
+ * Scraping, transcoding and STRM generation are not implemented; the scan uses
+ * the same virtual filesystem as the rest of the port.
+ */
+final class MediaService
+{
+    public const TYPES = ['video', 'music', 'image', 'book'];
+    public const EXTENSIONS = [
+        'video' => ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'ts', 'mpg', 'mpeg', 'rmvb', '3gp'],
+        'music' => ['mp3', 'flac', 'wav', 'aac', 'm4a', 'ogg', 'opus', 'wma', 'ape', 'alac'],
+        'image' => ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif', 'tiff'],
+        'book' => ['epub', 'pdf', 'mobi', 'azw3', 'txt', 'cbz', 'cbr', 'djvu'],
+    ];
+
+    private App $app;
+    private \PDO $pdo;
+    private string $p;
+
+    public function __construct(App $app)
+    {
+        $this->app = $app;
+        $this->pdo = $app->store->pdo();
+        $this->p = $app->store->prefix();
+        $p = $this->p;
+        $this->pdo->exec('CREATE TABLE IF NOT EXISTS "' . $p . 'media_scan_paths" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "media_type" TEXT NOT NULL,
+            "name" TEXT,
+            "path" TEXT NOT NULL,
+            "path_merge" INTEGER DEFAULT 0,
+            "merge_depth" INTEGER DEFAULT 0,
+            "type_tag" TEXT DEFAULT \'\',
+            "content_tags" TEXT DEFAULT \'\',
+            "enable_scrape" INTEGER DEFAULT 1,
+            "last_scan_at" INTEGER,
+            "created_at" INTEGER,
+            "updated_at" INTEGER
+        )');
+        $this->pdo->exec('CREATE TABLE IF NOT EXISTS "' . $p . 'media_items" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "media_type" TEXT NOT NULL,
+            "scan_path_id" INTEGER NOT NULL,
+            "file_name" TEXT NOT NULL,
+            "file_size" INTEGER DEFAULT 0,
+            "mime_type" TEXT DEFAULT \'\',
+            "hidden" INTEGER DEFAULT 0,
+            "title" TEXT DEFAULT \'\',
+            "full_path" TEXT NOT NULL UNIQUE,
+            "folder_path" TEXT NOT NULL,
+            "modified" INTEGER DEFAULT 0,
+            "created_at" INTEGER,
+            "updated_at" INTEGER
+        )');
+        $this->pdo->exec('CREATE INDEX IF NOT EXISTS "idx_' . $p . 'media_items_type" ON "' . $p . 'media_items"("media_type", "folder_path")');
+        $this->pdo->exec('CREATE TABLE IF NOT EXISTS "' . $p . 'media_user_data" (
+            "user_id" INTEGER NOT NULL,
+            "item_id" INTEGER NOT NULL,
+            "playback_position_ticks" INTEGER DEFAULT 0,
+            "play_count" INTEGER DEFAULT 0,
+            "is_favorite" INTEGER DEFAULT 0,
+            "played" INTEGER DEFAULT 0,
+            "updated_at" INTEGER,
+            PRIMARY KEY ("user_id", "item_id")
+        )');
+    }
+
+    private static function normalizeType(string $type): string
+    {
+        return in_array($type, self::TYPES, true) ? $type : '';
+    }
+
+    private function formatPath(array $r): array
+    {
+        return [
+            'id' => (int) $r['id'],
+            'media_type' => (string) $r['media_type'],
+            'name' => (string) $r['name'],
+            'path' => (string) $r['path'],
+            'path_merge' => (bool) ($r['path_merge'] ?? false),
+            'merge_depth' => (int) ($r['merge_depth'] ?? 0),
+            'type_tag' => (string) ($r['type_tag'] ?? ''),
+            'content_tags' => (string) ($r['content_tags'] ?? ''),
+            'enable_scrape' => (bool) ($r['enable_scrape'] ?? true),
+            'last_scan_at' => !empty($r['last_scan_at']) ? Util::rfc3339((int) $r['last_scan_at']) : null,
+            'created_at' => Util::rfc3339((int) ($r['created_at'] ?? 0)),
+            'updated_at' => Util::rfc3339((int) ($r['updated_at'] ?? 0)),
+        ];
+    }
+
+    private function formatItem(array $r): array
+    {
+        return [
+            'id' => (int) $r['id'],
+            'media_type' => (string) $r['media_type'],
+            'scan_path_id' => (int) $r['scan_path_id'],
+            'file_name' => (string) $r['file_name'],
+            'file_size' => (int) $r['file_size'],
+            'mime_type' => (string) $r['mime_type'],
+            'hidden' => (bool) $r['hidden'],
+            'scraped_name' => (string) ($r['title'] ?? ''),
+            'title' => (string) ($r['title'] ?? ''),
+            'full_path' => (string) $r['full_path'],
+            'folder_path' => (string) $r['folder_path'],
+            'modified' => Util::rfc3339((int) ($r['modified'] ?? 0)),
+            'created_at' => Util::rfc3339((int) ($r['created_at'] ?? 0)),
+            'updated_at' => Util::rfc3339((int) ($r['updated_at'] ?? 0)),
+            'is_folder' => false,
+        ];
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    public function scanPaths(?string $mediaType = null): array
+    {
+        $sql = 'SELECT * FROM "' . $this->p . 'media_scan_paths"';
+        $params = [];
+        if ($mediaType !== null && $mediaType !== '') {
+            $sql .= ' WHERE "media_type" = ?';
+            $params[] = $mediaType;
+        }
+        $sql .= ' ORDER BY "id" ASC';
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        return array_map(fn (array $r): array => $this->formatPath($r), $st->fetchAll());
+    }
+
+    public function scanPathById(int $id): ?array
+    {
+        $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_scan_paths" WHERE "id" = ?');
+        $st->execute([$id]);
+        $r = $st->fetch();
+        return $r === false ? null : $this->formatPath($r);
+    }
+
+    /** @param array<string,mixed> $d */
+    public function createScanPath(array $d): array
+    {
+        $type = self::normalizeType((string) ($d['media_type'] ?? ''));
+        if ($type === '') {
+            throw new \InvalidArgumentException('invalid media_type');
+        }
+        $path = Path::fixAndClean((string) ($d['path'] ?? '/'));
+        $name = trim((string) ($d['name'] ?? ''));
+        if ($name === '') {
+            $name = $path;
+        }
+        $now = time();
+        $st = $this->pdo->prepare('INSERT INTO "' . $this->p . 'media_scan_paths" ("media_type","name","path","path_merge","merge_depth","type_tag","content_tags","enable_scrape","created_at","updated_at") VALUES (?,?,?,?,?,?,?,?,?,?)');
+        $st->execute([
+            $type, $name, $path,
+            !empty($d['path_merge']) ? 1 : 0,
+            max(0, min(16, (int) ($d['merge_depth'] ?? 0))),
+            (string) ($d['type_tag'] ?? ''),
+            (string) ($d['content_tags'] ?? ''),
+            array_key_exists('enable_scrape', $d) && !$d['enable_scrape'] ? 0 : 1,
+            $now, $now,
+        ]);
+        return $this->scanPathById((int) $this->pdo->lastInsertId()) ?? [];
+    }
+
+    /** @param array<string,mixed> $d */
+    public function updateScanPath(int $id, array $d): ?array
+    {
+        if ($this->scanPathById($id) === null) {
+            return null;
+        }
+        $st = $this->pdo->prepare('UPDATE "' . $this->p . 'media_scan_paths" SET "name" = ?, "path" = ?, "path_merge" = ?, "merge_depth" = ?, "type_tag" = ?, "content_tags" = ?, "enable_scrape" = ?, "updated_at" = ? WHERE "id" = ?');
+        $st->execute([
+            trim((string) ($d['name'] ?? '')),
+            Path::fixAndClean((string) ($d['path'] ?? '/')),
+            !empty($d['path_merge']) ? 1 : 0,
+            max(0, min(16, (int) ($d['merge_depth'] ?? 0))),
+            (string) ($d['type_tag'] ?? ''),
+            (string) ($d['content_tags'] ?? ''),
+            array_key_exists('enable_scrape', $d) && !$d['enable_scrape'] ? 0 : 1,
+            time(), $id,
+        ]);
+        return $this->scanPathById($id);
+    }
+
+    public function deleteScanPath(int $id, bool $deleteItems = true): void
+    {
+        if ($deleteItems) {
+            $this->pdo->prepare('DELETE FROM "' . $this->p . 'media_items" WHERE "scan_path_id" = ?')->execute([$id]);
+        }
+        $this->pdo->prepare('DELETE FROM "' . $this->p . 'media_scan_paths" WHERE "id" = ?')->execute([$id]);
+    }
+
+    public function clearScanPaths(): void
+    {
+        $this->pdo->exec('DELETE FROM "' . $this->p . 'media_items"');
+        $this->pdo->exec('DELETE FROM "' . $this->p . 'media_scan_paths"');
+    }
+
+    public function clearItems(): void
+    {
+        $this->pdo->exec('DELETE FROM "' . $this->p . 'media_items"');
+    }
+
+    /**
+     * Recursively scan configured paths synchronously.
+     *
+     * @return array{total:int,paths:int,scanned:int}
+     */
+    public function scan(?string $mediaType = null): array
+    {
+        $paths = $this->scanPaths($mediaType);
+        $totalScanned = 0;
+        foreach ($paths as $sp) {
+            $id = (int) $sp['id'];
+            $type = (string) $sp['media_type'];
+            $allowed = array_flip(self::EXTENSIONS[$type] ?? []);
+            $found = [];
+            $walk = function (string $dir) use (&$walk, $allowed, &$found): void {
+                try {
+                    $objs = $this->app->fs->rawList($dir);
+                } catch (\Throwable) {
+                    return;
+                }
+                foreach ($objs as $obj) {
+                    $child = Path::join($dir, $obj->name);
+                    if ($obj->isDir) {
+                        $walk($child);
+                        continue;
+                    }
+                    $ext = Path::ext($obj->name);
+                    if (isset($allowed[$ext])) {
+                        $found[$child] = ['name' => $obj->name, 'size' => (int) $obj->size, 'modified' => (int) $obj->modified];
+                    }
+                }
+            };
+            $walk((string) $sp['path']);
+            $now = time();
+            $upsert = $this->pdo->prepare('INSERT INTO "' . $this->p . 'media_items" ("media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,0,?,?,?,?,?,?)
+                ON CONFLICT("full_path") DO UPDATE SET "media_type"=excluded."media_type","scan_path_id"=excluded."scan_path_id","file_name"=excluded."file_name","file_size"=excluded."file_size","mime_type"=excluded."mime_type","title"=excluded."title","folder_path"=excluded."folder_path","modified"=excluded."modified","updated_at"=excluded."updated_at"');
+            foreach ($found as $full => $f) {
+                $title = (string) preg_replace('/\.[^.]+$/', '', $f['name']);
+                $upsert->execute([$type, $id, $f['name'], $f['size'], StaticController::mimeType($f['name']), $title, $full, Path::dir($full), $f['modified'], $now, $now]);
+            }
+            // Remove items under this scan path that no longer exist.
+            $existing = $this->pdo->prepare('SELECT "id","full_path" FROM "' . $this->p . 'media_items" WHERE "scan_path_id" = ?');
+            $existing->execute([$id]);
+            $del = $this->pdo->prepare('DELETE FROM "' . $this->p . 'media_items" WHERE "id" = ?');
+            foreach ($existing->fetchAll() as $row) {
+                if (!isset($found[(string) $row['full_path']])) {
+                    $del->execute([(int) $row['id']]);
+                }
+            }
+            $this->pdo->prepare('UPDATE "' . $this->p . 'media_scan_paths" SET "last_scan_at" = ?, "updated_at" = ? WHERE "id" = ?')->execute([$now, $now, $id]);
+            $totalScanned += count($found);
+        }
+        return ['total' => $this->countItems(null), 'paths' => count($paths), 'scanned' => $totalScanned];
+    }
+
+    public function countItems(?string $mediaType): int
+    {
+        $sql = 'SELECT COUNT(*) FROM "' . $this->p . 'media_items" WHERE "hidden" = 0';
+        $params = [];
+        if ($mediaType !== null && $mediaType !== '') {
+            $sql .= ' AND "media_type" = ?';
+            $params[] = $mediaType;
+        }
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        return (int) $st->fetchColumn();
+    }
+
+    /**
+     * @return array{content:array<int,array<string,mixed>>,total:int}
+     */
+    public function items(?string $mediaType = null, int $page = 1, int $pageSize = 40, string $keyword = '', int $scanPathId = 0, string $folderPath = '', bool $includeHidden = false): array
+    {
+        $page = max(1, $page);
+        $pageSize = max(1, min(200, $pageSize));
+        $where = [];
+        $params = [];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        if ($mediaType !== null && $mediaType !== '') {
+            $where[] = '"media_type" = ?';
+            $params[] = $mediaType;
+        }
+        if ($scanPathId > 0) {
+            $where[] = '"scan_path_id" = ?';
+            $params[] = $scanPathId;
+        }
+        if ($folderPath !== '') {
+            $where[] = '"folder_path" = ?';
+            $params[] = $folderPath;
+        }
+        if ($keyword !== '') {
+            $where[] = '("file_name" LIKE ? OR "title" LIKE ?)';
+            $params[] = '%' . $keyword . '%';
+            $params[] = '%' . $keyword . '%';
+        }
+        $w = $where === [] ? '' : ' WHERE ' . implode(' AND ', $where);
+        $countSt = $this->pdo->prepare('SELECT COUNT(*) FROM "' . $this->p . 'media_items"' . $w);
+        $countSt->execute($params);
+        $total = (int) $countSt->fetchColumn();
+        $offset = ($page - 1) * $pageSize;
+        $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_items"' . $w . ' ORDER BY "title" COLLATE NOCASE ASC, "id" ASC LIMIT ' . $pageSize . ' OFFSET ' . $offset);
+        $st->execute($params);
+        return ['content' => array_map(fn (array $r): array => $this->formatItem($r), $st->fetchAll()), 'total' => $total];
+    }
+
+    public function item(int $id): ?array
+    {
+        $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_items" WHERE "id" = ?');
+        $st->execute([$id]);
+        $r = $st->fetch();
+        return $r === false ? null : $this->formatItem($r);
+    }
+
+    public function updateItem(int $id, array $d): ?array
+    {
+        if ($this->item($id) === null) {
+            return null;
+        }
+        $sets = [];
+        $params = [];
+        if (array_key_exists('hidden', $d)) {
+            $sets[] = '"hidden" = ?';
+            $params[] = !empty($d['hidden']) ? 1 : 0;
+        }
+        if (array_key_exists('scraped_name', $d) || array_key_exists('title', $d)) {
+            $sets[] = '"title" = ?';
+            $params[] = (string) ($d['scraped_name'] ?? ($d['title'] ?? ''));
+        }
+        if ($sets !== []) {
+            $sets[] = '"updated_at" = ?';
+            $params[] = time();
+            $params[] = $id;
+            $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET ' . implode(', ', $sets) . ' WHERE "id" = ?')->execute($params);
+        }
+        return $this->item($id);
+    }
+
+    public function deleteItem(int $id): void
+    {
+        $this->pdo->prepare('DELETE FROM "' . $this->p . 'media_items" WHERE "id" = ?')->execute([$id]);
+        $this->pdo->prepare('DELETE FROM "' . $this->p . 'media_user_data" WHERE "item_id" = ?')->execute([$id]);
+    }
+
+    /** @return array<int,array{path:string,count:int}> */
+    public function folders(?string $mediaType = null): array
+    {
+        $sql = 'SELECT "folder_path", COUNT(*) AS c FROM "' . $this->p . 'media_items" WHERE "hidden" = 0';
+        $params = [];
+        if ($mediaType !== null && $mediaType !== '') {
+            $sql .= ' AND "media_type" = ?';
+            $params[] = $mediaType;
+        }
+        $sql .= ' GROUP BY "folder_path" ORDER BY "folder_path" ASC';
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        return array_map(static fn (array $r): array => ['path' => (string) $r['folder_path'], 'count' => (int) $r['c']], $st->fetchAll());
+    }
+
+    // ------------------------------------------------------------------
+    // User data (progress / favorites)
+    // ------------------------------------------------------------------
+
+    public function getUserData(int $userId, int $itemId): array
+    {
+        $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_user_data" WHERE "user_id" = ? AND "item_id" = ?');
+        $st->execute([$userId, $itemId]);
+        $r = $st->fetch();
+        return [
+            'playback_position_ticks' => (int) ($r['playback_position_ticks'] ?? 0),
+            'play_count' => (int) ($r['play_count'] ?? 0),
+            'is_favorite' => (bool) ($r['is_favorite'] ?? false),
+            'played' => (bool) ($r['played'] ?? false),
+            'updated_at' => !empty($r['updated_at']) ? Util::rfc3339((int) $r['updated_at']) : null,
+        ];
+    }
+
+    public function saveProgress(int $userId, int $itemId, int $ticks, ?bool $played = null): array
+    {
+        $cur = $this->getUserData($userId, $itemId);
+        $playedVal = $played ?? (bool) $cur['played'];
+        $playCount = (int) $cur['play_count'];
+        if ($played === true && !$cur['played']) {
+            $playCount++;
+        }
+        $st = $this->pdo->prepare('INSERT INTO "' . $this->p . 'media_user_data" ("user_id","item_id","playback_position_ticks","play_count","is_favorite","played","updated_at") VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT("user_id","item_id") DO UPDATE SET "playback_position_ticks"=excluded."playback_position_ticks","play_count"=excluded."play_count","played"=excluded."played","updated_at"=excluded."updated_at"');
+        $st->execute([$userId, $itemId, max(0, $ticks), $playCount, $cur['is_favorite'] ? 1 : 0, $playedVal ? 1 : 0, time()]);
+        return $this->getUserData($userId, $itemId);
+    }
+
+    public function setFavorite(int $userId, int $itemId, bool $favorite): array
+    {
+        $cur = $this->getUserData($userId, $itemId);
+        $st = $this->pdo->prepare('INSERT INTO "' . $this->p . 'media_user_data" ("user_id","item_id","playback_position_ticks","play_count","is_favorite","played","updated_at") VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT("user_id","item_id") DO UPDATE SET "is_favorite"=excluded."is_favorite","updated_at"=excluded."updated_at"');
+        $st->execute([$userId, $itemId, $cur['playback_position_ticks'], $cur['play_count'], $favorite ? 1 : 0, $cur['played'] ? 1 : 0, time()]);
+        return $this->getUserData($userId, $itemId);
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    public function favoriteItems(int $userId): array
+    {
+        return $this->userDataItems($userId, '"is_favorite" = 1');
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    public function resumeItems(int $userId): array
+    {
+        return $this->userDataItems($userId, '"playback_position_ticks" > 0 AND "played" = 0');
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    private function userDataItems(int $userId, string $condition): array
+    {
+        $sql = 'SELECT i.*, u."playback_position_ticks", u."is_favorite", u."played", u."play_count" FROM "' . $this->p . 'media_user_data" u JOIN "' . $this->p . 'media_items" i ON i."id" = u."item_id" WHERE u."user_id" = ? AND ' . $condition . ' AND i."hidden" = 0 ORDER BY u."updated_at" DESC';
+        $st = $this->pdo->prepare($sql);
+        $st->execute([$userId]);
+        $out = [];
+        foreach ($st->fetchAll() as $r) {
+            $item = $this->formatItem($r);
+            $item['playback_position_ticks'] = (int) $r['playback_position_ticks'];
+            $item['is_favorite'] = (bool) $r['is_favorite'];
+            $item['played'] = (bool) $r['played'];
+            $out[] = $item;
+        }
+        return $out;
+    }
+}
