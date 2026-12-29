@@ -1,0 +1,6 @@
+/data/
+/vendor/
+*.log
+.phpunit.result.cache
+.DS_Store
+Thumbs.db

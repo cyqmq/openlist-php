@@ -1,0 +1,697 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Controller;
+
+use OpenList\App;
+use OpenList\Auth\Users;
+use OpenList\Driver\DriverRegistry;
+use OpenList\Fs\Fs;
+use OpenList\Fs\Obj;
+use OpenList\Fs\Policy;
+use OpenList\Fs\Types;
+use OpenList\Http\ApiException;
+use OpenList\Http\MultipartParser;
+use OpenList\Http\Request;
+use OpenList\Http\Response;
+use OpenList\Support\Path;
+use OpenList\Support\Util;
+
+/**
+ * Port of server/handles/fsread.go, fsmanage.go, fsup.go and search.go.
+ */
+final class FsController
+{
+    private App $app;
+
+    public function __construct(App $app)
+    {
+        $this->app = $app;
+    }
+
+    private function fail(string $message, int $code = 500): never
+    {
+        throw new ApiException($message, $code);
+    }
+
+    private function joinUserPath(array $user, string $path): string
+    {
+        try {
+            return Path::joinBasePath((string) $user['base_path'], $path);
+        } catch (\InvalidArgumentException $e) {
+            $this->fail($e->getMessage(), 403);
+        }
+    }
+
+    private function requireAccess(array $user, ?array $meta, string $path, string $password): void
+    {
+        if (!Policy::canAccess($user, $meta, $path, $password)) {
+            $this->fail('password is incorrect or you have no permission', 403);
+        }
+    }
+
+    private function isEncrypt(?array $meta, string $path): bool
+    {
+        if (Policy::isStorageSignEnabled($this->app->fs, $path)) {
+            return true;
+        }
+        if ($meta === null || (string) $meta['password'] === '') {
+            return false;
+        }
+        return Fs::metaCoversPath((string) $meta['path'], $path, (bool) $meta['p_sub']);
+    }
+
+    private function objToResp(Obj $obj, string $parent, bool $encrypt, bool $withDetails = false): array
+    {
+        $sign = '';
+        if (!$obj->isDir && ($encrypt || $this->app->settings->getBool('sign_all'))) {
+            $sign = $this->app->sign->sign(Path::join($parent, $obj->name));
+        }
+        return $obj->toResp($parent, $sign, $withDetails);
+    }
+
+    /**
+     * @param array<int,Obj> $objs
+     * @return array{0:int,1:array<int,Obj>}
+     */
+    private static function paginateObjs(array $objs, int $page, int $perPage): array
+    {
+        $total = count($objs);
+        if ($page < 1) {
+            $page = 1;
+        }
+        if ($perPage < 1 || $perPage > $total) {
+            $perPage = max(1, $total);
+        }
+        $start = ($page - 1) * $perPage;
+        if ($start >= $total) {
+            return [$total, []];
+        }
+        return [$total, array_slice($objs, $start, $perPage)];
+    }
+
+    private function mustProxy(array $storage): bool
+    {
+        $map = DriverRegistry::infoMap();
+        $cfg = $map[$storage['driver']]['config'] ?? [];
+        return !empty($cfg['only_proxy']) || !empty($cfg['no_link_url']);
+    }
+
+    // ------------------------------------------------------------------
+    // Read APIs
+    // ------------------------------------------------------------------
+
+    public function list(Request $request): Response
+    {
+        $path = $request->str('path');
+        if (str_starts_with($path, '/@s')) {
+            return (new ShareController($this->app))->sharingList(
+                $request,
+                substr($path, 3),
+                $request->str('password'),
+                $request->int('page', 0),
+                $request->int('per_page', 0)
+            );
+        }
+        $user = $this->app->user;
+        if (Users::isGuest($user) && !empty($user['disabled'])) {
+            $this->fail('Guest user is disabled, login please', 401);
+        }
+        $reqPath = $this->joinUserPath($user, $path);
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        $this->app->meta = $meta;
+        $this->requireAccess($user, $meta, $reqPath, $request->str('password'));
+
+        $canWriteContentAtPath = Policy::canWrite($user, $meta, $reqPath)
+            && (Users::canWriteContent($user) || Policy::canWriteContentBypassUserPerms($meta, $reqPath));
+        if ($request->bool('refresh') && !$canWriteContentAtPath) {
+            $this->fail('Refresh without permission', 403);
+        }
+        $withDetails = !Users::isGuest($user) && !$this->app->settings->getBool('hide_storage_details');
+
+        try {
+            $objs = $this->app->fs->rawList($reqPath, $withDetails);
+        } catch (\Throwable $e) {
+            $this->fail('failed get objs: ' . $e->getMessage(), 500);
+        }
+
+        if (Policy::shouldHideByMeta($user, $meta, $reqPath)) {
+            $hide = (string) $meta['hide'];
+            $objs = array_values(array_filter($objs, static fn (Obj $o) => !Policy::matchesHide($o->name, $hide)));
+        }
+        $readable = [];
+        foreach ($objs as $obj) {
+            $objPath = Path::join($reqPath, $obj->name);
+            $objMeta = $obj->isDir ? $this->app->fs->nearestMeta($objPath) : $meta;
+            if (Policy::canRead($user, $objMeta, $objPath)) {
+                $readable[] = $obj;
+            }
+        }
+
+        [$total, $slice] = self::paginateObjs($readable, $request->int('page', 0), $request->int('per_page', 0));
+        $provider = 'unknown';
+        try {
+            [, , $storage] = $this->app->fs->resolve($reqPath);
+            $provider = Fs::providerName($storage);
+        } catch (\Throwable) {
+        }
+        $encrypt = $this->isEncrypt($meta, $reqPath);
+        $content = [];
+        foreach ($slice as $obj) {
+            $content[] = $this->objToResp($obj, $reqPath, $encrypt, $withDetails);
+        }
+        $readme = '';
+        $header = '';
+        if ($meta !== null) {
+            if (Fs::metaCoversPath((string) $meta['path'], $reqPath, (bool) $meta['r_sub'])) {
+                $readme = (string) $meta['readme'];
+            }
+            if (Fs::metaCoversPath((string) $meta['path'], $reqPath, (bool) $meta['header_sub'])) {
+                $header = (string) $meta['header'];
+            }
+        }
+        return Response::json([
+            'content' => $content,
+            'total' => $total,
+            'readme' => $readme,
+            'header' => $header,
+            'write' => Policy::canWrite($user, $meta, $reqPath),
+            'write_content_bypass' => Policy::canWriteContentBypassUserPerms($meta, $reqPath),
+            'provider' => $provider,
+        ]);
+    }
+
+    public function get(Request $request): Response
+    {
+        $path = $request->str('path');
+        if (str_starts_with($path, '/@s')) {
+            return (new ShareController($this->app))->sharingGet($request, substr($path, 3), $request->str('password'));
+        }
+        $user = $this->app->user;
+        if (Users::isGuest($user) && !empty($user['disabled'])) {
+            $this->fail('Guest user is disabled, login please', 401);
+        }
+        $reqPath = $this->joinUserPath($user, $path);
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        $this->app->meta = $meta;
+        $this->requireAccess($user, $meta, $reqPath, $request->str('password'));
+
+        $withDetails = !Users::isGuest($user) && !$this->app->settings->getBool('hide_storage_details');
+        try {
+            $obj = $this->app->fs->rawGet($reqPath, $withDetails);
+        } catch (\Throwable $e) {
+            $msg = $e->getMessage();
+            $this->fail((str_contains($msg, 'storage not found') ? 'failed get storage: ' : 'failed get obj: ') . $msg, 500);
+        }
+        $provider = $obj->provider;
+        $storage = null;
+        try {
+            [, , $storage] = $this->app->fs->resolve($reqPath);
+            if ($provider === '') {
+                $provider = Fs::providerName($storage);
+            }
+        } catch (\Throwable) {
+            if ($provider === '') {
+                $provider = 'unknown';
+            }
+        }
+        $rawUrl = '';
+        if (!$obj->isDir && $storage !== null) {
+            $link = null;
+            try {
+                [$link] = $this->app->fs->rawLink($reqPath, ['redirect' => true]);
+            } catch (\Throwable $e) {
+                $this->fail($e->getMessage(), 500);
+            }
+            $kind = (string) ($link['kind'] ?? '');
+            $hasHeaders = !empty($link['headers']);
+            if ($this->mustProxy($storage) || !empty($storage['web_proxy']) || $kind === 'local' || ($kind === 'remote' && $hasHeaders) || (string) ($link['url'] ?? '') === '') {
+                $query = '';
+                if ($this->isEncrypt($meta, $reqPath) || $this->app->settings->getBool('sign_all')) {
+                    $query = '?sign=' . rawurlencode($this->app->sign->sign($reqPath));
+                }
+                $rawUrl = $this->app->apiUrl($request) . '/p' . Path::encodePath($reqPath) . $query;
+            } else {
+                $rawUrl = (string) ($link['url'] ?? '');
+            }
+        }
+        $parentPath = Path::dir($reqPath);
+        $related = [];
+        if (!$obj->isDir && Types::fileType($obj->name) === Types::VIDEO) {
+            try {
+                $sameLevel = $this->app->fs->rawList($parentPath);
+                $nameWithoutExt = (string) preg_replace('/\.[^.]+$/', '', $obj->name);
+                foreach ($sameLevel as $o) {
+                    if ($o->name === $obj->name) {
+                        continue;
+                    }
+                    if (str_starts_with($o->name, $nameWithoutExt)) {
+                        $related[] = $o;
+                    }
+                }
+            } catch (\Throwable) {
+            }
+        }
+        $parentMeta = $this->app->fs->nearestMeta($parentPath);
+        $relatedEncrypt = $this->isEncrypt($parentMeta, $parentPath);
+        $relatedResp = [];
+        foreach ($related as $o) {
+            $relatedResp[] = $this->objToResp($o, $parentPath, $relatedEncrypt, false);
+        }
+        $resp = $this->objToResp($obj, $parentPath, $this->isEncrypt($meta, $reqPath), $withDetails);
+        $resp['raw_url'] = $rawUrl;
+        $readme = '';
+        $header = '';
+        if ($meta !== null) {
+            if (Fs::metaCoversPath((string) $meta['path'], $reqPath, (bool) $meta['r_sub'])) {
+                $readme = (string) $meta['readme'];
+            }
+            if (Fs::metaCoversPath((string) $meta['path'], $reqPath, (bool) $meta['header_sub'])) {
+                $header = (string) $meta['header'];
+            }
+        }
+        $resp['readme'] = $readme;
+        $resp['header'] = $header;
+        $resp['provider'] = $provider;
+        $resp['related'] = $relatedResp;
+        return Response::json($resp);
+    }
+
+    public function dirs(Request $request): Response
+    {
+        $path = $request->str('path');
+        $forceRoot = $request->bool('force_root');
+        $user = $this->app->user;
+        if ($forceRoot) {
+            if (!Users::isAdmin($user)) {
+                $this->fail('Permission denied', 403);
+            }
+            $reqPath = Path::fixAndClean($path);
+        } else {
+            $reqPath = $this->joinUserPath($user, $path);
+        }
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        $this->requireAccess($user, $meta, $reqPath, $request->str('password'));
+        try {
+            $objs = $this->app->fs->rawList($reqPath);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        $dirs = [];
+        foreach ($objs as $obj) {
+            if ($obj->isDir) {
+                $dirs[] = ['name' => $obj->name, 'modified' => Util::rfc3339($obj->modified)];
+            }
+        }
+        return Response::json($dirs);
+    }
+
+    public function search(Request $request): Response
+    {
+        $parent = $request->str('parent', '/');
+        $keywords = trim($request->str('keywords'));
+        $scope = $request->int('scope', 0);
+        $page = $request->int('page', 0);
+        $perPage = $request->int('per_page', 0);
+        if ($page < 1) {
+            $this->fail("page can't < 1", 400);
+        }
+        if ($perPage < 1) {
+            $this->fail("per_page can't < 1", 400);
+        }
+        $user = $this->app->user;
+        $reqParent = $this->joinUserPath($user, $parent);
+        $this->requireAccess($user, $this->app->fs->nearestMeta($reqParent), $reqParent, $request->str('password'));
+        $terms = preg_split('/\s+/u', strtolower($keywords), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $queue = [[$reqParent, 0]];
+        $found = [];
+        $visited = 0;
+        $maxNodes = 3000;
+        $maxDepth = 10;
+        while ($queue !== [] && $visited < $maxNodes) {
+            [$dir, $depth] = array_shift($queue);
+            $dirMeta = $this->app->fs->nearestMeta($dir);
+            $hide = ($dirMeta !== null && Policy::shouldHideByMeta($user, $dirMeta, $dir)) ? (string) $dirMeta['hide'] : '';
+            try {
+                $objs = $this->app->fs->rawList($dir);
+            } catch (\Throwable) {
+                continue;
+            }
+            foreach ($objs as $obj) {
+                $visited++;
+                if ($hide !== '' && Policy::matchesHide($obj->name, $hide)) {
+                    continue;
+                }
+                $objPath = Path::join($dir, $obj->name);
+                $objMeta = $obj->isDir ? $this->app->fs->nearestMeta($objPath) : $dirMeta;
+                if (!Policy::canRead($user, $objMeta, $objPath)) {
+                    continue;
+                }
+                $scopeOk = $scope === 0 || ($scope === 1 && $obj->isDir) || ($scope === 2 && !$obj->isDir);
+                if ($scopeOk && self::nameMatches($obj->name, $terms)) {
+                    $found[] = [
+                        'parent' => $dir,
+                        'name' => $obj->name,
+                        'is_dir' => $obj->isDir,
+                        'size' => $obj->size,
+                        'type' => Types::objType($obj->name, $obj->isDir),
+                    ];
+                }
+                if ($obj->isDir && $depth < $maxDepth) {
+                    $queue[] = [$objPath, $depth + 1];
+                }
+            }
+        }
+        $total = count($found);
+        $start = ($page - 1) * $perPage;
+        $slice = $start >= $total ? [] : array_slice($found, $start, $perPage);
+        return Response::json(['content' => $slice, 'total' => $total]);
+    }
+
+    /** @param array<int,string> $terms */
+    private static function nameMatches(string $name, array $terms): bool
+    {
+        if ($terms === []) {
+            return true;
+        }
+        $lower = function_exists('mb_strtolower') ? mb_strtolower($name) : strtolower($name);
+        foreach ($terms as $term) {
+            if (!str_contains($lower, $term)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Write APIs
+    // ------------------------------------------------------------------
+
+    public function mkdir(Request $request): Response
+    {
+        $user = $this->app->user;
+        $reqPath = $this->joinUserPath($user, $request->str('path'));
+        $parentPath = Path::dir($reqPath);
+        $parentMeta = $this->app->fs->nearestMeta($parentPath);
+        if (!Users::canWriteContent($user) && !Policy::canWriteContentBypassUserPerms($parentMeta, $parentPath)) {
+            $this->fail('permission denied', 403);
+        }
+        if (!Policy::canWrite($user, $parentMeta, $parentPath)) {
+            $this->fail('permission denied', 403);
+        }
+        try {
+            $this->app->fs->rawMakeDir($reqPath);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        return Response::json(null);
+    }
+
+    public function rename(Request $request): Response
+    {
+        $user = $this->app->user;
+        if (!Users::canRename($user)) {
+            $this->fail('permission denied', 403);
+        }
+        $reqPath = $this->joinUserPath($user, $request->str('path'));
+        $name = $request->str('name');
+        if (self::isInvalidName($name)) {
+            $this->fail('using relative path is not allowed', 403);
+        }
+        $parentPath = Path::dir($reqPath);
+        $parentMeta = $this->app->fs->nearestMeta($parentPath);
+        if (!Policy::canWrite($user, $parentMeta, $parentPath)) {
+            $this->fail('permission denied', 403);
+        }
+        if (!$request->bool('overwrite')) {
+            $dstPath = Path::join($parentPath, $name);
+            if ($dstPath !== $reqPath && $this->app->fs->rawExists($dstPath)) {
+                $this->fail('file [' . $name . '] exists', 403);
+            }
+        }
+        try {
+            $this->app->fs->rawRename($reqPath, $name);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        return Response::json(null);
+    }
+
+    public function move(Request $request): Response
+    {
+        return $this->transfer($request, true);
+    }
+
+    public function copy(Request $request): Response
+    {
+        return $this->transfer($request, false);
+    }
+
+    private function transfer(Request $request, bool $isMove): Response
+    {
+        $names = $request->strList('names');
+        if ($names === []) {
+            $this->fail('Empty file names', 400);
+        }
+        $user = $this->app->user;
+        if ($isMove ? !Users::canMove($user) : !Users::canCopy($user)) {
+            $this->fail('permission denied', 403);
+        }
+        $srcDir = $this->joinUserPath($user, $request->str('src_dir'));
+        $srcMeta = $this->app->fs->nearestMeta($srcDir);
+        if ($isMove ? !Policy::canWrite($user, $srcMeta, $srcDir) : !Policy::canRead($user, $srcMeta, $srcDir)) {
+            $this->fail('permission denied', 403);
+        }
+        $dstDir = $this->joinUserPath($user, $request->str('dst_dir'));
+        $dstMeta = $this->app->fs->nearestMeta($dstDir);
+        if (!Policy::canWrite($user, $dstMeta, $dstDir)) {
+            $this->fail('permission denied', 403);
+        }
+        $overwrite = $request->bool('overwrite');
+        $skipExisting = $request->bool('skip_existing');
+        $merge = !$isMove && $request->bool('merge');
+        foreach ($names as $name) {
+            if (self::isInvalidName($name)) {
+                $this->fail('using relative path is not allowed', 403);
+            }
+            $srcPath = Path::join($srcDir, $name);
+            if (!Path::isSubPath($srcDir, $srcPath) || $srcPath === $srcDir) {
+                continue;
+            }
+            $base = Path::base($srcPath);
+            if ($base === '.' || $base === '/') {
+                $this->fail('invalid file name [' . $name . ']', 400);
+            }
+            $dstPath = Path::join($dstDir, $base);
+            if (!$overwrite && $this->app->fs->rawExists($dstPath)) {
+                if (!$skipExisting && !$merge) {
+                    $this->fail('file [' . $name . '] exists', 403);
+                }
+                if (!$merge) {
+                    continue;
+                }
+                $dstIsDir = false;
+                try {
+                    $dstIsDir = $this->app->fs->rawGet($dstPath)->isDir;
+                } catch (\Throwable) {
+                }
+                if (!$dstIsDir) {
+                    continue;
+                }
+            }
+            try {
+                if ($isMove) {
+                    $this->app->fs->rawMoveTo($srcPath, $dstDir, $base);
+                } else {
+                    $this->app->fs->rawCopyTo($srcPath, $dstDir, $base);
+                }
+            } catch (\Throwable $e) {
+                $this->fail($e->getMessage(), 500);
+            }
+        }
+        return Response::json([
+            'message' => $isMove ? 'Move operations completed immediately' : 'Copy operations completed immediately',
+        ]);
+    }
+
+    public function remove(Request $request): Response
+    {
+        $names = $request->strList('names');
+        if ($names === []) {
+            $this->fail('Empty file names', 400);
+        }
+        $user = $this->app->user;
+        if (!Users::canRemove($user)) {
+            $this->fail('permission denied', 403);
+        }
+        $dir = $this->joinUserPath($user, $request->str('dir'));
+        $meta = $this->app->fs->nearestMeta($dir);
+        if (!Policy::canWrite($user, $meta, $dir)) {
+            $this->fail('permission denied', 403);
+        }
+        foreach ($names as $name) {
+            if (self::isInvalidName($name)) {
+                $this->fail('using relative path is not allowed', 403);
+            }
+            $full = Path::join($dir, $name);
+            if (!Path::isSubPath($dir, $full) || $full === $dir) {
+                continue;
+            }
+            try {
+                $this->app->fs->rawRemove($full);
+            } catch (\Throwable $e) {
+                $this->fail($e->getMessage(), 500);
+            }
+        }
+        return Response::json(null);
+    }
+
+    private function checkUploadPermission(array $user, string $reqPath): void
+    {
+        $parentPath = Path::dir($reqPath);
+        $parentMeta = $this->app->fs->nearestMeta($parentPath);
+        if (!Users::canWriteContent($user) && !Policy::canWriteContentBypassUserPerms($parentMeta, $parentPath)) {
+            $this->fail('permission denied', 403);
+        }
+        if (!Policy::canWrite($user, $parentMeta, $parentPath)) {
+            $this->fail('permission denied', 403);
+        }
+    }
+
+    private function lastModified(Request $request): int
+    {
+        $raw = trim($request->header('last-modified'));
+        if ($raw !== '' && preg_match('/^\d+$/', $raw)) {
+            $ms = (int) $raw;
+            return $ms > 0 ? intdiv($ms, 1000) : time();
+        }
+        return time();
+    }
+
+    /** PUT /api/fs/put: raw request body is the file content. */
+    public function put(Request $request): Response
+    {
+        $filePath = rawurldecode($request->header('file-path'));
+        $user = $this->app->user;
+        $reqPath = $this->joinUserPath($user, $filePath);
+        $overwrite = strtolower($request->header('overwrite')) !== 'false';
+        $this->checkUploadPermission($user, $reqPath);
+        if (!$overwrite && $this->app->fs->rawExists($reqPath)) {
+            $this->fail('file exists', 403);
+        }
+        $dir = Path::dir($reqPath);
+        $name = Path::base($reqPath);
+        if (self::isInvalidName($name)) {
+            $this->fail('using relative path is not allowed', 403);
+        }
+        if ($this->app->settings->getBool('ignore_system_files') && Path::isSystemFile($name)) {
+            $this->fail('system file upload ignored', 403);
+        }
+        $mtime = $this->lastModified($request);
+        $tmp = tempnam($this->app->config->tempDir, 'olphp_up_');
+        if ($tmp === false) {
+            $this->fail('failed to create temp file', 500);
+        }
+        $in = fopen('php://input', 'rb');
+        $out = fopen($tmp, 'wb');
+        if ($in === false || $out === false) {
+            $this->fail('failed to read upload stream', 500);
+        }
+        stream_copy_to_stream($in, $out);
+        fclose($in);
+        fclose($out);
+        try {
+            $this->app->fs->rawPut($dir, $name, $tmp, $mtime);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        } finally {
+            @unlink($tmp);
+        }
+        return Response::json(null);
+    }
+
+    /** PUT/POST /api/fs/form: multipart upload with field "file". */
+    public function form(Request $request): Response
+    {
+        $filePath = rawurldecode($request->header('file-path'));
+        $user = $this->app->user;
+        $reqPath = $this->joinUserPath($user, $filePath);
+        $overwrite = strtolower($request->header('overwrite')) !== 'false';
+        $this->checkUploadPermission($user, $reqPath);
+        if (!$overwrite && $this->app->fs->rawExists($reqPath)) {
+            $this->fail('file exists', 403);
+        }
+        $dir = Path::dir($reqPath);
+        $name = Path::base($reqPath);
+        if (self::isInvalidName($name)) {
+            $this->fail('using relative path is not allowed', 403);
+        }
+        if ($this->app->settings->getBool('ignore_system_files') && Path::isSystemFile($name)) {
+            $this->fail('system file upload ignored', 403);
+        }
+        $uploaded = MultipartParser::extractFile($request, $this->app->config->tempDir);
+        if ($uploaded === null) {
+            $this->fail('http: no such file', 500);
+        }
+        $mtime = $this->lastModified($request);
+        try {
+            $this->app->fs->rawPut($dir, $name, $uploaded['tmpFile'], $mtime);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        } finally {
+            if (empty($uploaded['uploaded'])) {
+                @unlink($uploaded['tmpFile']);
+            }
+        }
+        return Response::json(null);
+    }
+
+    /** POST /api/fs/link (admin): returns a Link object with a signed URL. */
+    public function link(Request $request): Response
+    {
+        $rawPath = Path::fixAndClean($request->str('path'));
+        try {
+            [, , $storage] = $this->app->fs->resolve($rawPath);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        if ($this->mustProxy($storage)) {
+            $url = $this->app->apiUrl($request) . '/p' . Path::encodePath($rawPath)
+                . '?d&sign=' . rawurlencode($this->app->sign->sign($rawPath));
+            return Response::json([
+                'url' => $url,
+                'header' => new \stdClass(),
+                'concurrency' => 0,
+                'part_size' => 0,
+                'content_length' => 0,
+            ]);
+        }
+        try {
+            [$link] = $this->app->fs->rawLink($rawPath, ['redirect' => true]);
+        } catch (\Throwable $e) {
+            $this->fail($e->getMessage(), 500);
+        }
+        return Response::json([
+            'url' => (string) ($link['url'] ?? ''),
+            'header' => (object) ($link['headers'] ?? []),
+            'concurrency' => 0,
+            'part_size' => 0,
+            'content_length' => (int) ($link['contentLength'] ?? 0),
+        ]);
+    }
+
+    public function other(Request $request): Response
+    {
+        $user = $this->app->user;
+        $reqPath = $this->joinUserPath($user, $request->str('path'));
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        $this->requireAccess($user, $meta, $reqPath, $request->str('password'));
+        $this->fail('not implement', 500);
+    }
+
+    private static function isInvalidName(string $name): bool
+    {
+        return $name === '' || $name === '.' || $name === '..' || str_contains($name, '/') || str_contains($name, '\\');
+    }
+}

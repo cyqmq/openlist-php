@@ -1,0 +1,10 @@
+# Apache 2.4 (mod_rewrite + PHP). Put the document root at public/.
+RewriteEngine On
+
+# Pass the Authorization header through to PHP.
+RewriteCond %{HTTP:Authorization} .
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+# Serve everything through the front controller (static dist files included).
+RewriteCond %{REQUEST_URI} !^/index\.php
+RewriteRule ^ index.php [QSA,L]

@@ -1,0 +1,98 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Driver;
+
+use OpenList\Fs\Fs;
+
+/**
+ * Port of internal/op/driver.go: driver registry and metadata generation.
+ */
+final class DriverRegistry
+{
+    /** @var array<string,class-string<DriverInterface>> */
+    private const DRIVERS = [
+        'Local' => LocalDriver::class,
+        'Alias' => AliasDriver::class,
+        'WebDav' => WebDavDriver::class,
+    ];
+
+    /** @return array<int,string> */
+    public static function names(): array
+    {
+        return array_keys(self::DRIVERS);
+    }
+
+    public static function has(string $name): bool
+    {
+        return isset(self::DRIVERS[$name]);
+    }
+
+    public static function create(string $name, ?Fs $fs = null): DriverInterface
+    {
+        if (!isset(self::DRIVERS[$name])) {
+            throw new \RuntimeException('no driver named: ' . $name);
+        }
+        $class = self::DRIVERS[$name];
+        if ($class === AliasDriver::class) {
+            return new AliasDriver($fs);
+        }
+        return new $class();
+    }
+
+    /**
+     * @return array<string,array{common:array<int,array<string,mixed>>,additional:array<int,array<string,mixed>>,config:array<string,mixed>}>
+     */
+    public static function infoMap(): array
+    {
+        $map = [];
+        foreach (self::DRIVERS as $name => $class) {
+            $meta = $class::info();
+            $map[$name] = [
+                'common' => self::commonItems($meta['config']),
+                'additional' => $meta['additional'],
+                'config' => $meta['config'],
+            ];
+        }
+        return $map;
+    }
+
+    /** Port of getMainItems in internal/op/driver.go. */
+    private static function commonItems(array $config): array
+    {
+        $item = static fn (string $name, string $type, string $default = '', string $options = '', bool $required = false, string $help = ''): array => [
+            'name' => $name, 'type' => $type, 'default' => $default, 'options' => $options, 'required' => $required, 'help' => $help,
+        ];
+        $items = [
+            $item('mount_path', 'string', '', '', true, 'The path you want to mount to, it is unique and cannot be repeated'),
+            $item('order', 'number', '', '', false, 'use to sort'),
+            $item('remark', 'text'),
+        ];
+        if (empty($config['no_cache'])) {
+            $items[] = $item('cache_expiration', 'number', '30', '', true, 'The cache expiration time for this storage');
+            $items[] = $item('custom_cache_policies', 'text', '', '', false, 'The cache expiration rules for this storage');
+        }
+        $mustProxy = !empty($config['only_proxy']) || !empty($config['no_link_url']);
+        if ($mustProxy) {
+            $items[] = $item('webdav_policy', 'select', 'native_proxy', 'use_proxy_url,native_proxy', true);
+        } else {
+            $items[] = $item('web_proxy', 'bool', !empty($config['prefer_proxy']) ? 'true' : '');
+            $items[] = $item('webdav_policy', 'select', 'native_proxy', '302_redirect,use_proxy_url,native_proxy', true);
+            if (!empty($config['proxy_range_option'])) {
+                $items[] = $item('proxy_range', 'bool', '', '', false, 'Need to enable proxy');
+            }
+        }
+        $items[] = $item('down_proxy_url', 'text');
+        $items[] = $item('disable_proxy_sign', 'bool', 'false', '', false, 'Disable sign for Download proxy URL');
+        if (!empty($config['local_sort'])) {
+            $items[] = $item('order_by', 'select', '', 'name,size,modified');
+            $items[] = $item('order_direction', 'select', '', 'asc,desc');
+        }
+        $items[] = $item('extract_folder', 'select', '', 'front,back');
+        $items[] = $item('disable_index', 'bool', 'false', '', true);
+        $items[] = $item('enable_sign', 'bool', 'false', '', true);
+        $items[] = $item('seed_policy', 'select', 'inherit', 'inherit,on,off', true, 'Override automatic transfer-seed generation for this storage');
+        return $items;
+    }
+}

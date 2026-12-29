@@ -1,0 +1,274 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Support;
+
+/**
+ * Port of internal/bootstrap/data/setting.go (InitialSettings) plus the
+ * setting accessors from internal/setting.
+ */
+final class Settings
+{
+    public const TYPE_STRING = 'string';
+    public const TYPE_SELECT = 'select';
+    public const TYPE_BOOL = 'bool';
+    public const TYPE_TEXT = 'text';
+    public const TYPE_NUMBER = 'number';
+
+    public const GROUP_SINGLE = 0;
+    public const GROUP_SITE = 1;
+    public const GROUP_STYLE = 2;
+    public const GROUP_PREVIEW = 3;
+    public const GROUP_GLOBAL = 4;
+    public const GROUP_OFFLINE_DOWNLOAD = 5;
+    public const GROUP_INDEX = 6;
+    public const GROUP_SSO = 7;
+    public const GROUP_LDAP = 8;
+    public const GROUP_S3 = 9;
+    public const GROUP_FTP = 10;
+    public const GROUP_TRAFFIC = 11;
+    public const GROUP_MEDIA = 12;
+    public const GROUP_TRANSCODE = 13;
+
+    public const FLAG_PUBLIC = 0;
+    public const FLAG_PRIVATE = 1;
+    public const FLAG_READONLY = 2;
+    public const FLAG_DEPRECATED = 3;
+
+    public const VERSION_STRING = 'openlist-php (port of OpenList v4.2.10) - Frontend: v4.2.10';
+
+    private Store $store;
+    /** @var array<string,array<string,mixed>>|null */
+    private ?array $cache = null;
+
+    public function __construct(Store $store)
+    {
+        $this->store = $store;
+    }
+
+    /**
+     * Build the default setting items. Every item is a full SettingItem row.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public static function defaults(string $token): array
+    {
+        $items = [
+            // ---- SITE ----
+            ['version', self::VERSION_STRING, self::TYPE_STRING, '', self::GROUP_SITE, self::FLAG_READONLY],
+            ['site_title', 'OpenList', self::TYPE_STRING, '', self::GROUP_SITE, self::FLAG_PUBLIC],
+            ['announcement', "Welcome to the OpenList project!\nFor the latest updates, to contribute code, or to submit suggestions and issues, please visit our [project repository](https://github.com/OpenListTeam/OpenList).", self::TYPE_TEXT, '', self::GROUP_SITE, self::FLAG_PUBLIC],
+            ['pagination_type', 'all', self::TYPE_SELECT, 'all,pagination,load_more,auto_load_more', self::GROUP_SITE, self::FLAG_PUBLIC],
+            ['default_page_size', '30', self::TYPE_NUMBER, '', self::GROUP_SITE, self::FLAG_PUBLIC],
+            ['allow_indexed', 'false', self::TYPE_BOOL, '', self::GROUP_SITE, self::FLAG_PUBLIC],
+            ['allow_mounted', 'true', self::TYPE_BOOL, '', self::GROUP_SITE, self::FLAG_PUBLIC],
+            ['robots_txt', "User-agent: *\nAllow: /", self::TYPE_TEXT, '', self::GROUP_SITE, self::FLAG_PUBLIC],
+            // ---- STYLE ----
+            ['logo', 'https://res.oplist.org/logo/logo.svg', self::TYPE_TEXT, '', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['favicon', 'https://res.oplist.org/logo/logo.svg', self::TYPE_STRING, '', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['main_color', '#1890ff', self::TYPE_STRING, '', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['home_icon', '🏠', self::TYPE_STRING, '', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['share_icon', '🎁', self::TYPE_STRING, '', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['home_container', 'max_980px', self::TYPE_SELECT, 'max_980px,hope_container', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['settings_layout', 'list', self::TYPE_SELECT, 'list,responsive', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['hide_storage_details', 'true', self::TYPE_BOOL, '', self::GROUP_STYLE, self::FLAG_PRIVATE],
+            ['hide_storage_details_in_manage_page', 'true', self::TYPE_BOOL, '', self::GROUP_STYLE, self::FLAG_PRIVATE],
+            ['show_disk_usage_in_plain_text', 'false', self::TYPE_BOOL, '', self::GROUP_STYLE, self::FLAG_PUBLIC],
+            ['storage_details_timeout_seconds', '15', self::TYPE_NUMBER, '', self::GROUP_STYLE, self::FLAG_PRIVATE],
+            // ---- PREVIEW ----
+            ['text_types', 'txt,htm,html,xml,java,properties,sql,js,md,json,conf,ini,vue,php,py,bat,gitignore,yml,go,sh,c,cpp,h,hpp,tsx,vtt,srt,ass,rs,lrc,strm', self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PRIVATE],
+            ['audio_types', 'mp3,flac,ogg,m4a,wav,opus,wma', self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PRIVATE],
+            ['video_types', 'mp4,mkv,avi,mov,rmvb,webm,flv,m3u8', self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PRIVATE],
+            ['image_types', 'jpg,tiff,jpeg,png,gif,bmp,svg,ico,swf,webp,avif', self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PRIVATE],
+            ['proxy_types', 'm3u8,url', self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PRIVATE],
+            ['proxy_ignore_headers', 'authorization,referer', self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PRIVATE],
+            ['external_previews', '{}', self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['iframe_previews', "{\n\t\"doc,docx,xls,xlsx,ppt,pptx\": {\n\t\t\"Microsoft\":\"https://view.officeapps.live.com/op/view.aspx?src=\$e_url\",\n\t\t\"Google\":\"https://docs.google.com/gview?url=\$e_url&embedded=true\"\n\t},\n\t\"pdf\": {\n\t\t\"PDF.js\":\"https://res.oplist.org/pdf.js/web/viewer.html?file=\$e_url\"\n\t},\n\t\"epub\": {\n\t\t\"EPUB.js\":\"https://res.oplist.org/epub.js/viewer.html?url=\$e_url\"\n\t}\n}", self::TYPE_TEXT, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['audio_cover', 'https://res.oplist.org/logo/logo.svg', self::TYPE_STRING, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['audio_autoplay', 'true', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['video_autoplay', 'true', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['preview_download_by_default', 'false', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['preview_archives_by_default', 'true', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['share_preview_download_by_default', 'true', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['share_preview_archives_by_default', 'false', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['readme_autorender', 'true', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['filter_readme_scripts', 'true', self::TYPE_BOOL, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            ['non_efs_zip_encoding', 'IBM437', self::TYPE_STRING, '', self::GROUP_PREVIEW, self::FLAG_PUBLIC],
+            // ---- GLOBAL ----
+            ['hide_files', '/\\/README.md/i', self::TYPE_TEXT, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['package_download', 'true', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['customize_head', '', self::TYPE_TEXT, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['customize_body', '', self::TYPE_TEXT, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['link_expiration', '0', self::TYPE_NUMBER, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['sign_all', 'true', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['ocr_api', 'https://openlistteam-ocr-api-server.hf.space/ocr/file/json', self::TYPE_STRING, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['filename_char_mapping', '{"/": "|"}', self::TYPE_TEXT, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['forward_direct_link_params', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['ignore_direct_link_params', 'sign,openlist_ts,raw', self::TYPE_STRING, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['webauthn_login_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['share_preview', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['share_archive_preview', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['share_force_proxy', 'true', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['handle_hook_after_writing', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['handle_hook_rate_limit', '0', self::TYPE_NUMBER, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            ['ignore_system_files', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PRIVATE],
+            // ---- SINGLE ----
+            ['token', $token, self::TYPE_STRING, '', self::GROUP_SINGLE, self::FLAG_PRIVATE],
+            // ---- INDEX ----
+            ['search_index', 'none', self::TYPE_SELECT, 'database,database_non_full_text,bleve,meilisearch,none', self::GROUP_INDEX, self::FLAG_PUBLIC],
+            ['auto_update_index', 'false', self::TYPE_BOOL, '', self::GROUP_INDEX, self::FLAG_PUBLIC],
+            ['ignore_paths', '', self::TYPE_TEXT, '', self::GROUP_INDEX, self::FLAG_PRIVATE],
+            ['max_index_depth', '20', self::TYPE_NUMBER, '', self::GROUP_INDEX, self::FLAG_PRIVATE],
+            ['index_progress', '{}', self::TYPE_TEXT, '', self::GROUP_SINGLE, self::FLAG_PRIVATE],
+            // ---- SSO / LDAP (disabled, present so the admin page renders) ----
+            ['sso_login_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_SSO, self::FLAG_PUBLIC],
+            ['sso_login_platform', '', self::TYPE_SELECT, 'Casdoor,Github,Microsoft,Google,Dingtalk,Feishu,OIDC', self::GROUP_SSO, self::FLAG_PUBLIC],
+            ['sso_client_id', '', self::TYPE_STRING, '', self::GROUP_SSO, self::FLAG_PRIVATE],
+            ['sso_client_secret', '', self::TYPE_STRING, '', self::GROUP_SSO, self::FLAG_PRIVATE],
+            ['ldap_login_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_LDAP, self::FLAG_PUBLIC],
+            ['ldap_server', '', self::TYPE_STRING, '', self::GROUP_LDAP, self::FLAG_PRIVATE],
+            ['ldap_login_tips', 'login with ldap', self::TYPE_STRING, '', self::GROUP_LDAP, self::FLAG_PUBLIC],
+            ['sso_compatibility_mode', 'false', self::TYPE_BOOL, '', self::GROUP_SSO, self::FLAG_PUBLIC],
+            ['sso_postmessage_origin', '', self::TYPE_STRING, '', self::GROUP_SSO, self::FLAG_PUBLIC],
+            ['media_enabled', 'false', self::TYPE_BOOL, '', self::GROUP_MEDIA, self::FLAG_PUBLIC],
+            ['multipart_enabled', 'true', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['multipart_chunk_size', '10', self::TYPE_NUMBER, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['seed_single_direct_preview', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['seed_cas_direct_access', 'false', self::TYPE_BOOL, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['share_summary_content', "@{{creator}} shared {{#each files}}{{#if @first}}\"{{filename this}}\"{{/if}}{{#if @last}}{{#unless (eq @index 0)}} and {{@index}} more files{{/unless}}{{/if}}{{/each}} from {{site_title}}: {{base_url}}/@s/{{id}}{{#if pwd}} , the share code is {{pwd}}{{/if}}{{#if expires}}, please access before {{dateLocaleString expires}}.{{/if}}", self::TYPE_TEXT, '', self::GROUP_GLOBAL, self::FLAG_PUBLIC],
+            ['s3_access_key_id', '', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
+            ['s3_secret_access_key', '', self::TYPE_STRING, '', self::GROUP_S3, self::FLAG_PRIVATE],
+            ['ftp_public_host', '127.0.0.1', self::TYPE_STRING, '', self::GROUP_FTP, self::FLAG_PRIVATE],
+            ['stream_max_client_download_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],
+            ['stream_max_client_upload_speed', '-1', self::TYPE_NUMBER, '', self::GROUP_TRAFFIC, self::FLAG_PRIVATE],
+        ];
+        $out = [];
+        foreach ($items as $i => $it) {
+            $out[] = [
+                'key' => $it[0],
+                'value' => $it[1],
+                'help' => '',
+                'type' => $it[2],
+                'options' => $it[3],
+                'group' => $it[4],
+                'flag' => $it[5],
+                'index' => $i,
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Insert defaults for missing keys. Existing rows (including those created
+     * by the Go OpenList, e.g. media settings we do not know about) are left
+     * untouched so the same data.db can be shared between both implementations.
+     */
+    public function seed(): void
+    {
+        $existing = $this->store->settingsMap();
+        $defaults = self::defaults(Util::randomToken());
+        if (isset($existing['token'])) {
+            foreach ($defaults as &$d) {
+                if ($d['key'] === 'token') {
+                    $d['value'] = $existing['token']['value'];
+                }
+            }
+            unset($d);
+        }
+        $toSave = [];
+        foreach ($defaults as $item) {
+            if (!isset($existing[$item['key']])) {
+                $toSave[] = $item;
+            }
+        }
+        if ($toSave !== []) {
+            $this->store->saveSettings($toSave);
+        }
+        $this->cache = null;
+    }
+
+    private function load(): void
+    {
+        if ($this->cache === null) {
+            $this->cache = $this->store->settingsMap();
+        }
+    }
+
+    public function reload(): void
+    {
+        $this->cache = null;
+    }
+
+    public function get(string $key, string $default = ''): string
+    {
+        $this->load();
+        return $this->cache[$key]['value'] ?? $default;
+    }
+
+    public function getBool(string $key, bool $default = false): bool
+    {
+        $this->load();
+        if (!isset($this->cache[$key])) {
+            return $default;
+        }
+        return $this->cache[$key]['value'] === 'true';
+    }
+
+    public function getInt(string $key, int $default = 0): int
+    {
+        $this->load();
+        if (!isset($this->cache[$key])) {
+            return $default;
+        }
+        return (int) $this->cache[$key]['value'];
+    }
+
+    public function set(string $key, string $value): void
+    {
+        $this->load();
+        $item = $this->cache[$key] ?? [
+            'key' => $key,
+            'value' => $value,
+            'help' => '',
+            'type' => self::TYPE_STRING,
+            'options' => '',
+            'group' => self::GROUP_SINGLE,
+            'flag' => self::FLAG_PRIVATE,
+            'index' => count($this->cache),
+        ];
+        $item['value'] = $value;
+        $this->store->saveSetting($item);
+        $this->cache[$key] = $item;
+    }
+
+    /** @return array<string,string> */
+    public function publicMap(): array
+    {
+        $out = [];
+        foreach ($this->store->allSettings() as $item) {
+            if (in_array($item['flag'], [self::FLAG_PUBLIC, self::FLAG_READONLY], true)) {
+                $out[$item['key']] = $item['value'];
+            }
+        }
+        return $out;
+    }
+
+    /** @return array<string,string> */
+    public function allMap(): array
+    {
+        $this->load();
+        $out = [];
+        foreach ($this->cache as $k => $item) {
+            $out[$k] = $item['value'];
+        }
+        return $out;
+    }
+
+    /** @return array<int,string> */
+    public function csv(string $key): array
+    {
+        $raw = strtolower($this->get($key));
+        return array_values(array_filter(array_map('trim', explode(',', $raw)), static fn ($v) => $v !== ''));
+    }
+}

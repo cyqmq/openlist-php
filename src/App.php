@@ -1,0 +1,319 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList;
+
+use OpenList\Auth\Auth;
+use OpenList\Auth\Users;
+use OpenList\Controller\AdminController;
+use OpenList\Controller\AuthController;
+use OpenList\Controller\DownController;
+use OpenList\Controller\FsController;
+use OpenList\Controller\PublicController;
+use OpenList\Controller\ShareController;
+use OpenList\Controller\StaticController;
+use OpenList\Fs\Fs;
+use OpenList\Fs\Types;
+use OpenList\Http\ApiException;
+use OpenList\Http\Request;
+use OpenList\Http\Response;
+use OpenList\Support\Config;
+use OpenList\Support\Settings;
+use OpenList\Support\Sign;
+use OpenList\Support\Store;
+
+/**
+ * Application container + front controller (port of cmd/server + server/router.go).
+ */
+final class App
+{
+    public Config $config;
+    public Store $store;
+    public Settings $settings;
+    public Auth $auth;
+    public Fs $fs;
+    public Sign $sign;
+    /** @var array<string,mixed>|null current authenticated user for the request being handled */
+    public ?array $user = null;
+    /** @var array<string,mixed>|null nearest meta for the current fs path */
+    public ?array $meta = null;
+    public string $basePath = '';
+
+    /** @var array<string,array{0:array<int,string>,1:string,2:string,3?:bool}> */
+    private array $routes;
+
+    private function __construct()
+    {
+        $this->routes = $this->defineRoutes();
+    }
+
+    public static function boot(?string $projectRoot = null): self
+    {
+        $app = new self();
+        $app->config = Config::load($projectRoot);
+        $app->store = new Store($app->config);
+        $app->settings = new Settings($app->store);
+        $app->settings->seed();
+        $app->seedUsers();
+        Types::configure($app->settings->allMap());
+        $app->auth = new Auth($app->store, $app->settings, $app->config);
+        $app->fs = new Fs($app->store, $app->settings, $app->config);
+        $app->sign = new Sign($app->settings);
+        $siteUrl = $app->config->siteUrl();
+        $envBase = getenv('OPENLIST_BASE_PATH');
+        $app->basePath = $envBase !== false && $envBase !== '' ? '/' . trim((string) $envBase, '/') : Request::basePathFromSiteUrl($siteUrl);
+        return $app;
+    }
+
+    private function seedUsers(): void
+    {
+        if ($this->store->userByRole(Users::ROLE_ADMIN) === null) {
+            $password = getenv('OPENLIST_ADMIN_PASSWORD');
+            if ($password === false || $password === '') {
+                $password = 'admin';
+            }
+            $salt = \OpenList\Support\Util::randomString(16);
+            $admin = [
+                'username' => 'admin',
+                'pwd_hash' => Users::twoHashPwd((string) $password, $salt),
+                'pwd_ts' => 0,
+                'salt' => $salt,
+                'password' => '',
+                'base_path' => '/',
+                'role' => Users::ROLE_ADMIN,
+                'disabled' => false,
+                'permission' => Users::ADMIN_DEFAULT_PERMISSION,
+                'otp_secret' => '',
+                'sso_id' => '',
+                'authn' => '[]',
+                'allow_ldap' => true,
+            ];
+            $this->store->createUser($admin);
+        }
+        if ($this->store->userByRole(Users::ROLE_GUEST) === null) {
+            $salt = \OpenList\Support\Util::randomString(16);
+            $guest = [
+                'username' => 'guest',
+                'pwd_hash' => Users::twoHashPwd('guest', $salt),
+                'pwd_ts' => 0,
+                'salt' => $salt,
+                'password' => '',
+                'base_path' => '/',
+                'role' => Users::ROLE_GUEST,
+                'disabled' => true,
+                'permission' => 0,
+                'otp_secret' => '',
+                'sso_id' => '',
+                'authn' => '[]',
+                'allow_ldap' => true,
+            ];
+            $this->store->createUser($guest);
+        }
+    }
+
+    /**
+     * @return array<string,array{0:array<int,string>,1:string,2:string,3?:bool}>
+     */
+    private function defineRoutes(): array
+    {
+        $fs = FsController::class;
+        $admin = AdminController::class;
+        $share = ShareController::class;
+        $pub = PublicController::class;
+        $auth = AuthController::class;
+        return [
+            // auth
+            '/api/auth/login' => [['POST'], 'none', $auth . '::login'],
+            '/api/auth/login/hash' => [['POST'], 'none', $auth . '::loginHash'],
+            '/api/auth/logout' => [['GET', 'POST'], 'auth', $auth . '::logout'],
+            '/api/me' => [['GET'], 'auth', $auth . '::me'],
+            '/api/me/update' => [['POST'], 'auth', $auth . '::updateMe'],
+            // public
+            '/api/public/settings' => [['GET', 'POST'], 'none', $pub . '::settings'],
+            '/api/public/media_status' => [['GET', 'POST'], 'none', $pub . '::mediaStatus'],
+            '/api/public/offline_download_tools' => [['GET', 'POST'], 'none', $pub . '::offlineDownloadTools'],
+            '/api/public/archive_extensions' => [['GET', 'POST'], 'none', $pub . '::archiveExtensions'],
+            '/api/public/plugins' => [['GET'], 'none', $pub . '::plugins'],
+            '/api/public/init_status' => [['GET', 'POST'], 'none', $pub . '::initStatus'],
+            '/api/public/init/setup' => [['POST'], 'none', $pub . '::initSetup'],
+            '/api/me/sshkey/list' => [['GET'], 'auth', $auth . '::sshkeyList'],
+            '/api/me/appkey/list' => [['GET'], 'auth', $auth . '::appkeyList'],
+            // fs
+            '/api/fs/list' => [['GET', 'POST'], 'auth', $fs . '::list'],
+            '/api/fs/get' => [['GET', 'POST'], 'auth', $fs . '::get'],
+            '/api/fs/dirs' => [['GET', 'POST'], 'auth', $fs . '::dirs'],
+            '/api/fs/search' => [['GET', 'POST'], 'auth', $fs . '::search'],
+            '/api/fs/mkdir' => [['POST'], 'auth', $fs . '::mkdir'],
+            '/api/fs/rename' => [['POST'], 'auth', $fs . '::rename'],
+            '/api/fs/move' => [['POST'], 'auth', $fs . '::move'],
+            '/api/fs/copy' => [['POST'], 'auth', $fs . '::copy'],
+            '/api/fs/remove' => [['POST'], 'auth', $fs . '::remove'],
+            '/api/fs/put' => [['PUT'], 'auth', $fs . '::put'],
+            '/api/fs/form' => [['PUT', 'POST'], 'auth', $fs . '::form'],
+            '/api/fs/link' => [['POST'], 'admin', $fs . '::link'],
+            '/api/fs/other' => [['GET', 'POST'], 'auth', $fs . '::other'],
+            // sharing (authenticated, not guest)
+            '/api/share/list' => [['GET', 'POST'], 'not_guest', $share . '::list'],
+            '/api/share/get' => [['GET'], 'not_guest', $share . '::get'],
+            '/api/share/create' => [['POST'], 'not_guest', $share . '::create'],
+            '/api/share/update' => [['POST'], 'not_guest', $share . '::update'],
+            '/api/share/delete' => [['POST'], 'not_guest', $share . '::delete'],
+            '/api/share/enable' => [['POST'], 'not_guest', $share . '::enable'],
+            '/api/share/disable' => [['POST'], 'not_guest', $share . '::disable'],
+            // admin: storage
+            '/api/admin/storage/list' => [['GET'], 'admin', $admin . '::storageList'],
+            '/api/admin/storage/get' => [['GET'], 'admin', $admin . '::storageGet'],
+            '/api/admin/storage/create' => [['POST'], 'admin', $admin . '::storageCreate'],
+            '/api/admin/storage/update' => [['POST'], 'admin', $admin . '::storageUpdate'],
+            '/api/admin/storage/delete' => [['POST'], 'admin', $admin . '::storageDelete'],
+            '/api/admin/storage/enable' => [['POST'], 'admin', $admin . '::storageEnable'],
+            '/api/admin/storage/disable' => [['POST'], 'admin', $admin . '::storageDisable'],
+            '/api/admin/storage/load_all' => [['POST'], 'admin', $admin . '::storageLoadAll'],
+            // admin: driver
+            '/api/admin/driver/list' => [['GET'], 'admin', $admin . '::driverList'],
+            '/api/admin/driver/names' => [['GET'], 'admin', $admin . '::driverNames'],
+            '/api/admin/driver/info' => [['GET'], 'admin', $admin . '::driverInfo'],
+            // admin: user
+            '/api/admin/user/list' => [['GET'], 'admin', $admin . '::userList'],
+            '/api/admin/user/get' => [['GET'], 'admin', $admin . '::userGet'],
+            '/api/admin/user/create' => [['POST'], 'admin', $admin . '::userCreate'],
+            '/api/admin/user/update' => [['POST'], 'admin', $admin . '::userUpdate'],
+            '/api/admin/user/delete' => [['POST'], 'admin', $admin . '::userDelete'],
+            '/api/admin/user/cancel_2fa' => [['POST'], 'admin', $admin . '::userCancel2fa'],
+            '/api/admin/user/del_cache' => [['POST'], 'admin', $admin . '::userDelCache'],
+            '/api/admin/user/sshkey/list' => [['GET'], 'admin', $admin . '::userSshkeyList'],
+            // admin: setting
+            '/api/admin/setting/list' => [['GET'], 'admin', $admin . '::settingList'],
+            '/api/admin/setting/get' => [['GET'], 'admin', $admin . '::settingGet'],
+            '/api/admin/setting/save' => [['POST'], 'admin', $admin . '::settingSave'],
+            '/api/admin/setting/default' => [['GET', 'POST'], 'admin', $admin . '::settingDefault'],
+            '/api/admin/setting/delete' => [['POST'], 'admin', $admin . '::settingDelete'],
+            '/api/admin/setting/reset_token' => [['POST'], 'admin', $admin . '::settingResetToken'],
+            // admin: meta
+            '/api/admin/meta/list' => [['GET'], 'admin', $admin . '::metaList'],
+            '/api/admin/meta/get' => [['GET'], 'admin', $admin . '::metaGet'],
+            '/api/admin/meta/create' => [['POST'], 'admin', $admin . '::metaCreate'],
+            '/api/admin/meta/update' => [['POST'], 'admin', $admin . '::metaUpdate'],
+            '/api/admin/meta/delete' => [['POST'], 'admin', $admin . '::metaDelete'],
+        ];
+    }
+
+    public function handle(Request $request): Response
+    {
+        $method = $request->method;
+        $path = $request->path;
+        if ($path !== '/') {
+            $path = rtrim($path, '/');
+            if ($path === '') {
+                $path = '/';
+            }
+        }
+        // CORS headers are attached to every response.
+        $response = $this->dispatch($method, $path, $request);
+        return $this->withCors($request, $response);
+    }
+
+    private function dispatch(string $method, string $path, Request $request): Response
+    {
+        try {
+            if ($method === 'OPTIONS') {
+                return new Response();
+            }
+            if ($path === '/ping') {
+                return Response::raw('pong');
+            }
+            if ($path === '/robots.txt') {
+                return (new PublicController($this))->robots($request);
+            }
+            if ($path === '/manifest.json') {
+                return (new PublicController($this))->manifest($request);
+            }
+            if ($path === '/favicon.ico') {
+                return (new PublicController($this))->favicon($request);
+            }
+            if (preg_match('#^/(d|p)/(.*)$#', $path, $m)) {
+                return (new DownController($this))->download($request, $m[1], $m[2]);
+            }
+            if (preg_match('#^/sd/([^/]+)(?:/(.*))?$#', $path, $m)) {
+                return (new DownController($this))->sharedDownload($request, $m[1], $m[2] ?? '');
+            }
+            if (str_starts_with($path, '/api/')) {
+                return $this->dispatchApi($method, $path, $request);
+            }
+            if ($method === 'GET' || $method === 'HEAD') {
+                return (new StaticController($this))->serve($request, $path);
+            }
+            return Response::raw('Method Not Allowed', 'text/plain', 405);
+        } catch (ApiException $e) {
+            return Response::error($e->getMessage(), $e->apiCode, $e->data);
+        } catch (\Throwable $e) {
+            error_log('[openlist-php] ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
+            return Response::error('internal server error', 500);
+        }
+    }
+
+    private function dispatchApi(string $method, string $path, Request $request): Response
+    {
+        $route = $this->routes[$path] ?? null;
+        if ($route === null) {
+            return Response::error('not found: ' . $path, 404);
+        }
+        [$methods, $authLevel, $handler] = $route;
+        if (!in_array($method, $methods, true)) {
+            return Response::raw('Method Not Allowed', 'text/plain', 405);
+        }
+        $this->user = null;
+        $this->meta = null;
+        $user = null;
+        if ($authLevel !== 'none') {
+            try {
+                $user = $this->auth->authenticate($request, false);
+            } catch (ApiException $e) {
+                return Response::error($e->getMessage(), $e->apiCode);
+            }
+            if ($authLevel === 'admin' && !Users::isAdmin($user)) {
+                return Response::error('You are not an admin', 403);
+            }
+            if ($authLevel === 'not_guest' && Users::isGuest($user)) {
+                return Response::error('You are a guest', 403);
+            }
+        }
+        $this->user = $user;
+        [$class, $methodName] = explode('::', $handler, 2);
+        $controller = new $class($this);
+        return $controller->$methodName($request);
+    }
+
+    private function withCors(Request $request, Response $response): Response
+    {
+        $cors = $this->config->data['cors'] ?? [];
+        $origins = (array) ($cors['allow_origins'] ?? ['*']);
+        $origin = $request->header('origin');
+        if (in_array('*', $origins, true)) {
+            $response->headers['Access-Control-Allow-Origin'] = '*';
+        } elseif ($origin !== '' && in_array($origin, $origins, true)) {
+            $response->headers['Access-Control-Allow-Origin'] = $origin;
+            $response->headers['Vary'] = 'Origin';
+        }
+        $response->headers['Access-Control-Allow-Methods'] = implode(', ', (array) ($cors['allow_methods'] ?? ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'HEAD']));
+        $headers = (array) ($cors['allow_headers'] ?? ['*']);
+        $response->headers['Access-Control-Allow-Headers'] = in_array('*', $headers, true) ? '*' : implode(', ', $headers);
+        return $response;
+    }
+
+    /** Build a fully qualified URL for a virtual path under the configured site URL / request host. */
+    public function apiUrl(Request $request): string
+    {
+        return $request->apiUrl($this->config->siteUrl());
+    }
+
+    public function urls(): array
+    {
+        $prefix = $this->basePath;
+        return [
+            'base' => $prefix,
+            'manifest' => $prefix . '/manifest.json',
+        ];
+    }
+}

@@ -1,0 +1,560 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenList\Fs;
+
+use OpenList\Driver\DriverInterface;
+use OpenList\Driver\DriverRegistry;
+use OpenList\Support\Config;
+use OpenList\Support\Path;
+use OpenList\Support\Settings;
+use OpenList\Support\Store;
+
+/**
+ * Port of internal/fs + internal/op storage resolution.
+ *
+ * All paths here are "virtual" (mount) paths such as "/local/photos". Raw
+ * methods do not perform per-user permission checks; controllers apply the
+ * meta/permission policy on top, mirroring the split in OpenList.
+ */
+final class Fs
+{
+    private Store $store;
+    private Settings $settings;
+    private Config $config;
+    /** @var array<int,array{storage:array<string,mixed>,driver:DriverInterface}> */
+    private array $instances = [];
+    private bool $loaded = false;
+    private int $depth = 0;
+    private const MAX_DEPTH = 8;
+
+    public function __construct(Store $store, Settings $settings, Config $config)
+    {
+        $this->store = $store;
+        $this->settings = $settings;
+        $this->config = $config;
+    }
+
+    private function load(): void
+    {
+        if ($this->loaded) {
+            return;
+        }
+        $this->loaded = true;
+        foreach ($this->store->enabledStorages() as $storage) {
+            try {
+                $driver = DriverRegistry::create($storage['driver'], $this);
+                $storage['modified_ts'] = \OpenList\Support\Util::parseTime($storage['modified']);
+                $driver->init($storage);
+                $this->instances[] = ['storage' => $storage, 'driver' => $driver];
+            } catch (\Throwable $e) {
+                error_log(sprintf('[openlist-php] failed load storage [%s] driver [%s]: %s', $storage['mount_path'], $storage['driver'], $e->getMessage()));
+            }
+        }
+    }
+
+    /** @return array<int,array{storage:array<string,mixed>,driver:DriverInterface}> */
+    public function instances(): array
+    {
+        $this->load();
+        return $this->instances;
+    }
+
+    private function enter(): void
+    {
+        $this->depth++;
+        if ($this->depth > self::MAX_DEPTH) {
+            $this->depth--;
+            throw new \RuntimeException('alias recursion too deep');
+        }
+    }
+
+    private function leave(): void
+    {
+        $this->depth--;
+    }
+
+    /** Provider (driver) name for a storage row. */
+    public static function providerName(array $storage): string
+    {
+        return (string) ($storage['driver'] ?? '');
+    }
+
+    /**
+     * Resolve a virtual path to the storage with the longest matching mount path.
+     *
+     * @return array{0:DriverInterface,1:string,2:array<string,mixed>} driver, actual path, storage
+     * @throws \RuntimeException when no storage matches
+     */
+    public function resolve(string $path): array
+    {
+        $this->load();
+        $path = Path::fixAndClean($path);
+        $best = null;
+        $bestSlash = -1;
+        foreach ($this->instances as $inst) {
+            $mount = Path::actualMountPath((string) $inst['storage']['mount_path']);
+            if (!Path::isSubPath($mount, $path)) {
+                continue;
+            }
+            $slash = substr_count(rtrim($mount, '/') . '/', '/');
+            if ($slash > $bestSlash) {
+                $best = $inst;
+                $bestSlash = $slash;
+            }
+        }
+        if ($best === null) {
+            if ($path === '/') {
+                throw new \RuntimeException('please add a storage first; storage not found');
+            }
+            throw new \RuntimeException('rawPath: ' . $path . '; storage not found');
+        }
+        $mount = Path::actualMountPath((string) $best['storage']['mount_path']);
+        $rest = substr($path, strlen(rtrim($mount, '/')));
+        $actual = Path::fixAndClean('/' . ltrim((string) $rest, '/'));
+        return [$best['driver'], $actual, $best['storage']];
+    }
+
+    /** Is there a storage mounted exactly at this virtual path? */
+    public function isMountRoot(string $path): bool
+    {
+        $path = Path::fixAndClean($path);
+        foreach ($this->instances() as $inst) {
+            if (Path::actualMountPath((string) $inst['storage']['mount_path']) === $path) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Virtual directory entries for mount points nested below $path.
+     *
+     * @return array<int,Obj>
+     */
+    public function virtualChildren(string $path, bool $withDetails = false): array
+    {
+        $this->load();
+        $path = Path::fixAndClean($path);
+        $prefix = $path === '/' ? '/' : rtrim($path, '/') . '/';
+        $out = [];
+        $seen = [];
+        foreach ($this->instances as $inst) {
+            $mount = Path::actualMountPath((string) $inst['storage']['mount_path']);
+            if ($mount === '/' || $mount === $path || !str_starts_with($mount, $prefix)) {
+                continue;
+            }
+            $rest = substr($mount, strlen($prefix));
+            $first = explode('/', $rest)[0];
+            if ($first === '' || isset($seen[$first])) {
+                continue;
+            }
+            $seen[$first] = true;
+            $obj = Obj::dir($first, (int) ($inst['storage']['modified_ts'] ?? 0));
+            $obj->path = Path::join($path, $first);
+            $obj->provider = self::providerName($inst['storage']);
+            if ($withDetails && $mount === Path::join($path, $first)) {
+                try {
+                    $obj->details = $inst['driver']->details();
+                } catch (\Throwable) {
+                }
+            }
+            $out[] = $obj;
+        }
+        return $out;
+    }
+
+    /**
+     * List a directory without user permission filtering.
+     *
+     * @return array<int,Obj>
+     */
+    public function rawList(string $path, bool $withDetails = false): array
+    {
+        $path = Path::fixAndClean($path);
+        $this->enter();
+        try {
+            $virtual = $this->virtualChildren($path, $withDetails);
+            $objs = [];
+            $resolveError = null;
+            $resolved = null;
+            try {
+                $resolved = $this->resolve($path);
+            } catch (\Throwable $e) {
+                $resolveError = $e;
+            }
+            if ($resolved !== null) {
+                [$driver, $actual, $storage] = $resolved;
+                try {
+                    $objs = $driver->list($actual);
+                } catch (\Throwable $e) {
+                    if ($virtual === []) {
+                        throw $e;
+                    }
+                }
+                $provider = self::providerName($storage);
+                foreach ($objs as $obj) {
+                    if ($obj->provider === '') {
+                        $obj->provider = $provider;
+                    }
+                }
+                $objs = $this->sortObjs($objs, $storage);
+            } elseif ($virtual === []) {
+                throw $resolveError ?? new \RuntimeException('storage not found');
+            }
+            $names = [];
+            foreach ($objs as $o) {
+                $names[$o->name] = true;
+            }
+            foreach ($virtual as $v) {
+                if (!isset($names[$v->name])) {
+                    $objs[] = $v;
+                }
+            }
+            return array_values($objs);
+        } finally {
+            $this->leave();
+        }
+    }
+
+    /**
+     * Sort and organise objects according to storage sort settings.
+     *
+     * @param array<int,Obj> $objs
+     * @return array<int,Obj>
+     */
+    private function sortObjs(array $objs, array $storage): array
+    {
+        $orderBy = (string) ($storage['order_by'] ?? '');
+        $desc = strtolower((string) ($storage['order_direction'] ?? '')) === 'desc';
+        if ($orderBy !== '') {
+            usort($objs, static function (Obj $a, Obj $b) use ($orderBy, $desc): int {
+                $cmp = 0;
+                if ($orderBy === 'name') {
+                    $cmp = strnatcasecmp($a->name, $b->name);
+                } elseif ($orderBy === 'size') {
+                    $cmp = $a->size <=> $b->size;
+                } elseif ($orderBy === 'modified') {
+                    $cmp = $a->modified <=> $b->modified;
+                }
+                return $desc ? -$cmp : $cmp;
+            });
+        }
+        $extract = (string) ($storage['extract_folder'] ?? '');
+        if ($extract === 'front' || $extract === 'back') {
+            $front = $extract === 'front';
+            $dirs = [];
+            $files = [];
+            foreach ($objs as $o) {
+                if ($o->isDir) {
+                    $dirs[] = $o;
+                } else {
+                    $files[] = $o;
+                }
+            }
+            $objs = $front ? array_merge($dirs, $files) : array_merge($files, $dirs);
+        }
+        return $objs;
+    }
+
+    /** Get a single object without user permission filtering. */
+    public function rawGet(string $path, bool $withDetails = false): Obj
+    {
+        $path = Path::fixAndClean($path);
+        $this->enter();
+        try {
+            if ($path !== '/') {
+                foreach ($this->virtualChildren(Path::dir($path), $withDetails) as $v) {
+                    if ($v->name === Path::base($path)) {
+                        return $v;
+                    }
+                }
+            }
+            try {
+                [$driver, $actual, $storage] = $this->resolve($path);
+            } catch (\Throwable $e) {
+                if ($path === '/') {
+                    $obj = Obj::dir('root', 0);
+                    $obj->path = '/';
+                    $obj->id = '/';
+                    return $obj;
+                }
+                throw $e;
+            }
+            $obj = $driver->get($actual);
+            if ($obj->provider === '') {
+                $obj->provider = self::providerName($storage);
+            }
+            if ($withDetails && $obj->details === null) {
+                $mount = Path::actualMountPath((string) $storage['mount_path']);
+                if ($path === $mount || $path === '/') {
+                    try {
+                        $obj->details = $driver->details();
+                    } catch (\Throwable) {
+                    }
+                }
+            }
+            return $obj;
+        } finally {
+            $this->leave();
+        }
+    }
+
+    public function rawExists(string $path): bool
+    {
+        try {
+            $this->rawGet($path);
+            return true;
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $args
+     * @return array{0:array<string,mixed>,1:Obj,2:array<string,mixed>} link, file obj, storage
+     */
+    public function rawLink(string $path, array $args = []): array
+    {
+        $path = Path::fixAndClean($path);
+        $this->enter();
+        try {
+            [$driver, $actual, $storage] = $this->resolve($path);
+            $obj = $driver->get($actual);
+            $link = $driver->link($actual, $obj, $args);
+            return [$link, $obj, $storage];
+        } finally {
+            $this->leave();
+        }
+    }
+
+    public function rawMakeDir(string $path): void
+    {
+        $path = Path::fixAndClean($path);
+        $name = Path::base($path);
+        self::assertValidName($name);
+        $parent = Path::dir($path);
+        [$driver, $actualParent] = $this->resolve($parent);
+        $driver->makeDir($actualParent, $name);
+    }
+
+    public function rawPut(string $dirPath, string $name, string $sourceFile, int $mtime = 0): void
+    {
+        self::assertValidName($name);
+        [$driver, $actualDir] = $this->resolve($dirPath);
+        $driver->put($actualDir, $name, $sourceFile, $mtime);
+    }
+
+    public function rawRemove(string $path): void
+    {
+        $path = Path::fixAndClean($path);
+        $this->enter();
+        try {
+            [$driver, $actual] = $this->resolve($path);
+            $obj = $driver->get($actual);
+            $driver->remove($actual, $obj->isDir);
+        } finally {
+            $this->leave();
+        }
+    }
+
+    public function rawRename(string $path, string $newName): void
+    {
+        self::assertValidName($newName);
+        $path = Path::fixAndClean($path);
+        [$driver, $actual] = $this->resolve($path);
+        $driver->rename($actual, $newName);
+    }
+
+    public function rawMove(string $srcPath, string $dstDirPath): void
+    {
+        $this->rawMoveTo($srcPath, $dstDirPath, Path::base(Path::fixAndClean($srcPath)));
+    }
+
+    public function rawCopy(string $srcPath, string $dstDirPath): void
+    {
+        $this->rawCopyTo($srcPath, $dstDirPath, Path::base(Path::fixAndClean($srcPath)));
+    }
+
+    public function rawMoveTo(string $srcPath, string $dstDirPath, string $newName = ''): void
+    {
+        $srcPath = Path::fixAndClean($srcPath);
+        $dstDirPath = Path::fixAndClean($dstDirPath);
+        $name = $newName === '' ? Path::base($srcPath) : $newName;
+        self::assertValidName($name);
+        $this->enter();
+        try {
+            [$srcDriver, $srcActual, $srcStorage] = $this->resolve($srcPath);
+            [$dstDriver, $dstActualDir, $dstStorage] = $this->resolve($dstDirPath);
+            $srcObj = $srcDriver->get($srcActual);
+            $dstPath = Path::join($dstDirPath, $name);
+            if ($srcObj->isDir && Path::isSubPath($srcPath, $dstPath)) {
+                throw new \RuntimeException('the destination folder is a subfolder of the source folder');
+            }
+            if ($srcDriver === $dstDriver) {
+                $srcDriver->move($srcActual, $dstActualDir, $name);
+            } else {
+                $this->crossCopy($srcDriver, $srcActual, $srcObj, $dstDriver, $dstActualDir, $name);
+                $srcDriver->remove($srcActual, $srcObj->isDir);
+            }
+        } finally {
+            $this->leave();
+        }
+    }
+
+    public function rawCopyTo(string $srcPath, string $dstDirPath, string $newName = ''): void
+    {
+        $srcPath = Path::fixAndClean($srcPath);
+        $dstDirPath = Path::fixAndClean($dstDirPath);
+        $name = $newName === '' ? Path::base($srcPath) : $newName;
+        self::assertValidName($name);
+        $this->enter();
+        try {
+            [$srcDriver, $srcActual] = $this->resolve($srcPath);
+            [$dstDriver, $dstActualDir] = $this->resolve($dstDirPath);
+            $srcObj = $srcDriver->get($srcActual);
+            $dstPath = Path::join($dstDirPath, $name);
+            if ($srcObj->isDir && Path::isSubPath($srcPath, $dstPath)) {
+                throw new \RuntimeException('the destination folder is a subfolder of the source folder');
+            }
+            if ($srcDriver === $dstDriver) {
+                $srcDriver->copy($srcActual, $dstActualDir, $name);
+            } else {
+                $this->crossCopy($srcDriver, $srcActual, $srcObj, $dstDriver, $dstActualDir, $name);
+            }
+        } finally {
+            $this->leave();
+        }
+    }
+
+    /** Copy between different drivers: materialise through a temp file. */
+    private function crossCopy(DriverInterface $srcDriver, string $srcActual, Obj $srcObj, DriverInterface $dstDriver, string $dstActualDir, string $dstName): void
+    {
+        if ($srcObj->isDir) {
+            $dstDriver->makeDir($dstActualDir, $dstName);
+            $children = $srcDriver->list($srcActual);
+            $childDstDir = Path::join($dstActualDir, $dstName);
+            foreach ($children as $child) {
+                $this->crossCopy($srcDriver, Path::join($srcActual, $child->name), $child, $dstDriver, $childDstDir, $child->name);
+            }
+            return;
+        }
+        $tmp = $this->materialize($srcDriver, $srcActual, $srcObj);
+        try {
+            $dstDriver->put($dstActualDir, $dstName, $tmp, $srcObj->modified);
+        } finally {
+            @unlink($tmp);
+        }
+    }
+
+    /** Ensure the content of a source file is available as a local temp file. */
+    private function materialize(DriverInterface $srcDriver, string $srcActual, Obj $srcObj): string
+    {
+        $link = $srcDriver->link($srcActual, $srcObj, []);
+        if (($link['kind'] ?? '') === 'local' && isset($link['path']) && is_file($link['path'])) {
+            $tmp = tempnam($this->config->tempDir, 'olphp_');
+            if ($tmp === false || !@copy($link['path'], $tmp)) {
+                throw new \RuntimeException('failed to copy source file to temp');
+            }
+            return $tmp;
+        }
+        $url = (string) ($link['url'] ?? '');
+        if ($url === '') {
+            throw new \RuntimeException('source driver returned no link');
+        }
+        return $this->downloadToTemp($url, (array) ($link['headers'] ?? []));
+    }
+
+    private function downloadToTemp(string $url, array $headers = []): string
+    {
+        $tmp = tempnam($this->config->tempDir, 'olphp_');
+        if ($tmp === false) {
+            throw new \RuntimeException('failed to create temp file');
+        }
+        $out = fopen($tmp, 'wb');
+        if (function_exists('curl_init')) {
+            $ch = curl_init($url);
+            $headerLines = [];
+            foreach ($headers as $k => $v) {
+                $headerLines[] = $k . ': ' . $v;
+            }
+            curl_setopt_array($ch, [
+                CURLOPT_FILE => $out,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_CONNECTTIMEOUT => 15,
+                CURLOPT_TIMEOUT => 0,
+                CURLOPT_HTTPHEADER => $headerLines,
+            ]);
+            $ok = curl_exec($ch);
+            $err = curl_error($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            curl_close($ch);
+            fclose($out);
+            if ($ok === false || $status >= 400) {
+                @unlink($tmp);
+                throw new \RuntimeException('failed to download source: ' . ($err !== '' ? $err : 'status ' . $status));
+            }
+            return $tmp;
+        }
+        $ctx = stream_context_create(['http' => ['header' => implode("\r\n", array_map(static fn ($k, $v) => "$k: $v", array_keys($headers), $headers)), 'timeout' => 60]]);
+        $in = @fopen($url, 'rb', false, $ctx);
+        if ($in === false) {
+            fclose($out);
+            @unlink($tmp);
+            throw new \RuntimeException('failed to download source');
+        }
+        stream_copy_to_stream($in, $out);
+        fclose($in);
+        fclose($out);
+        return $tmp;
+    }
+
+    public static function assertValidName(string $name): void
+    {
+        if ($name === '' || $name === '.' || $name === '..' || str_contains($name, '/') || str_contains($name, '\\')) {
+            throw new \RuntimeException('using relative path is not allowed');
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Metadata lookup
+    // ------------------------------------------------------------------
+
+    public function nearestMeta(string $path): ?array
+    {
+        $path = Path::fixAndClean($path);
+        $metas = $this->store->metas();
+        $cur = $path;
+        while (true) {
+            foreach ($metas as $m) {
+                if (strcasecmp((string) $m['path'], $cur) === 0) {
+                    return $m;
+                }
+            }
+            if ($cur === '/') {
+                return null;
+            }
+            $cur = Path::dir($cur);
+        }
+    }
+
+    public static function metaCoversPath(string $metaPath, string $reqPath, bool $applyToSub): bool
+    {
+        $metaPath = Path::fixAndClean($metaPath);
+        $reqPath = Path::fixAndClean($reqPath);
+        if (strcasecmp($metaPath, $reqPath) === 0) {
+            return true;
+        }
+        if (!$applyToSub) {
+            return false;
+        }
+        while ($reqPath !== '/') {
+            $reqPath = Path::dir($reqPath);
+            if (strcasecmp($metaPath, $reqPath) === 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

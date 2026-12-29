@@ -1,0 +1,274 @@
+# OpenList PHP 移植版
+
+把 [OpenList](https://github.com/OpenListTeam/OpenList)（AList 社区分支，Go 编写）的核心能力移植到 **PHP 8.1+** 的实现。无需 Composer、无需编译，上传即可运行在 PHP 内置服务器 / Apache / nginx + PHP-FPM 上。
+
+这不是简单的接口模拟：数据层沿用 OpenList 的 SQLite 表结构、密码哈希、JWT 声明格式和 HMAC 下载签名，**PHP 版和 Go 原版可以共用同一个数据目录**（双向已验证）。前端直接使用官方 OpenList-Frontend v4.2.10 的构建产物（已内置于 `public/dist`）。
+
+> 非官方移植项目，与 OpenListTeam 无隶属关系。许可证：AGPL-3.0（见 `LICENSE`）。
+
+---
+
+## 功能范围
+
+### 已实现
+
+| 模块 | 内容 |
+| --- | --- |
+| 认证 | `POST /api/auth/login`、`POST /api/auth/login/hash`、`GET /api/auth/logout`、`GET /api/me`、`POST /api/me/update`；兼容 OpenList 的密码哈希（static hash + salt）、HS256 JWT、管理员 `token` 直通；登录失败限流（5 次 / 5 分钟）；登出吊销（`data/revoked_tokens.json`） |
+| 文件读取 | `fs/list`、`fs/get`、`fs/dirs`、`fs/search`（实时遍历，非索引）、`fs/link`（管理员）、`fs/other`（未实现占位） |
+| 文件写入 | `fs/mkdir`、`fs/rename`、`fs/move`、`fs/copy`、`fs/remove`、`fs/put`（原始 PUT 上传）、`fs/form`（`multipart/form-data`，含对 `PUT` 的流式解析，官方前端即用此方式上传） |
+| 下载 | `/d/{path}`、`/p/{path}`（签名校验、Range / 206、HEAD、本地流式输出、远程远程代理并转发 Range）、`/sd/{shareId}/{path}`（分享下载，支持密码、次数限制） |
+| 分享 | `share/list|get|create|update|delete|enable|disable`，以及 `fs/list|get` 的 `/@s/{sid}/...` 公开访问路径、目录分享、密码分享、过期与最大访问次数 |
+| 元信息与权限 | `admin/meta/*`：路径密码、隐藏规则（正则）、readme/header、按用户/用户组读写限制、`write` / `w_sub` 内容写入绕过 |
+| 管理后台 | `admin/storage/*`（增删改查、启停、load_all）、`admin/user/*`、`admin/driver/list|names|info`、`admin/setting/list|get|save|default|delete|reset_token` |
+| 公共接口 | `/ping`、`/robots.txt`、`/manifest.json`、`/favicon.ico`、`api/public/settings`、`init_status`、`init/setup`、`offline_download_tools`（空列表）、`archive_extensions`（空列表）、`media_status`（禁用）、`plugins`（空列表）等 |
+| 前端 | 官方 OpenList-Frontend v4.2.10 构建产物；`index.html` 按 OpenList 的规则注入站点标题、图标、主色、`base_path`、自定义 head/body |
+| 驱动 | **Local**（完整读写、回收站、隐藏文件、磁盘用量）、**Alias**（简化版：多路径 key 映射，读 `first` 策略、写第一个目标）、**WebDav**（客户端存储：PROPFIND 列表、GET 代理由 Basic Auth、MKCOL、PUT、DELETE、MOVE、COPY，支持 Range 透传） |
+
+### 数据层兼容性
+
+`data.db` 使用与 OpenList v4.2.10 相同的表：
+
+- `x_users`、`x_storages`、`x_setting_items`、`x_meta`、`x_sharing_dbs`
+
+并且已经实际验证：
+
+- PHP 版直接打开 **Go OpenList 生成的数据目录**：管理员账号密码、JWT、设置项、存储、元信息、分享均可正常使用；
+- **Go OpenList v4.2.10 二进制直接打开 PHP 版生成的数据目录**：能正常启动、登录、加载 Local/Alias 存储并列出文件；
+- 同一路径、同一 `token` 设置下，PHP 计算的下载签名与 Go 逐字节一致；
+- PHP 接受 Go 登录接口签发的 JWT 并正常鉴权（注意：Go 版只信任自己进程内签发过的 token，所以反向场景下 Go 会报 `token is invalidated`，这是 Go 版的进程内白名单行为，不是签名格式问题）。
+
+**复用现有 OpenList 数据目录：**
+
+```bash
+OPENLIST_DATA=/path/to/existing-openlist-data php -S 0.0.0.0:5244 -t public public/index.php
+```
+
+注意事项：
+
+- 首次启动时 PHP 版会在数据目录生成 `config.json`、`data.db`、`temp/`。生成的 `config.json` 中 `database.db_file` 和 `temp_dir` 写为**绝对路径**（与 Go 版在绝对 `--data` 下的行为一致），这也是 Go 版能直接打开该目录的原因；
+- 不要把 Go 版和 PHP 版**同时**运行并写入同一个 `data.db`（SQLite 写并发问题，且两边缓存/状态不同步）；
+- 若只想读取 Go 版数据，直接指向其数据目录即可，PHP 版不会改动已有的用户、存储、设置和元信息（只会补齐缺失的默认设置项）。
+
+---
+
+## 环境要求
+
+- PHP **8.1+**（在 PHP 8.4.29 NTS / Windows 上测试通过）
+- 必需扩展：`pdo`、`pdo_sqlite`、`json`
+- 推荐扩展：`curl`（WebDav 驱动、远程文件代理）、`openssl`（HTTPS 代理/WebDav）、`fileinfo`
+- 可选扩展：`mbstring`（无则自动回退到单字节函数）
+
+Windows 下在 `php.ini` 中打开：
+
+```ini
+extension=pdo_sqlite
+extension=sqlite3
+extension=curl
+extension=openssl
+extension=fileinfo
+extension=mbstring
+```
+
+---
+
+## 快速开始
+
+```bash
+# 1. 进入项目目录（public/dist 已包含官方前端）
+cd openlist-php
+
+# 2. 启动 PHP 内置服务器
+php -S 0.0.0.0:5244 -t public public/index.php
+
+# 或者 Windows 双击 / 执行 start.bat
+# 或者 Unix: ./start.sh 5244 0.0.0.0
+```
+
+打开 `http://127.0.0.1:5244`：
+
+1. 首次启动自动创建管理员：用户名 `admin`，密码取环境变量 `OPENLIST_ADMIN_PASSWORD`；未设置时默认密码为 `admin`（**请立即在后台修改，或启动前设置环境变量**）。
+2. 游客账号 `guest` 默认被禁用（与 OpenList 一致）。需要匿名浏览/公开分享时，在「用户」中编辑 `guest` 取消禁用。
+3. 进入「存储」→「添加」→ 选择 `Local`，挂载路径如 `/local`，`root_folder_path` 填本机目录（例如 `D:/data` 或 `/srv/data`）即可浏览/上传/下载。
+
+### 环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `OPENLIST_DATA` | 数据目录，默认 `<项目>/data` |
+| `OPENLIST_ADMIN_PASSWORD` | 首次创建管理员时使用的密码（仅当数据库中还没有管理员） |
+| `OPENLIST_BASE_PATH` | 反向代理子路径，例如 `/openlist`；未设置时从 `config.json` 的 `site_url` 路径部分推导 |
+
+### 生产部署
+
+**nginx + PHP-FPM：**
+
+```nginx
+server {
+    listen 80;
+    server_name example.com;
+
+    root /var/www/openlist-php/public;
+    index index.php;
+
+    location / {
+        try_files $uri /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_AUTHORIZATION $http_authorization;
+        fastcgi_pass unix:/run/php/php8.2-fpm.sock;
+    }
+
+    client_max_body_size 2048m;
+    proxy_read_timeout 600s;
+}
+```
+
+> 静态资源（`assets/`、`images/`、`static/`、`streamer/`）也由 PHP 入口输出（带长缓存头）。若追求静态文件性能，可在 nginx 中直接为 `/assets/` 等配置 `alias` 指向 `public/dist`，不影响 API。
+
+**Apache：** 将 DocumentRoot 指向 `public/`，启用 `mod_rewrite` 且 `AllowOverride All`（`public/.htaccess` 已写好，包含 Authorization 头透传）。
+
+**子路径部署：** 在 `config.json` 设置 `"site_url": "https://example.com/openlist"`，或在启动环境设置 `OPENLIST_BASE_PATH=/openlist`。
+
+**php.ini 建议：** `memory_limit=512M`、`post_max_size` / `upload_max_filesize` 按需调大、`max_execution_time=0`（大文件代理/上传）。`fs/put` 和 `fs/form` 是流式/临时文件处理，不受 `upload_max_filesize` 限制，但需要可写的 `temp_dir` 和足够磁盘空间。
+
+---
+
+## 配置说明
+
+`config.json` 与 OpenList 的格式一致（`database.db_file`、`table_prefix`、`jwt_secret`、`token_expires_in`、`site_url`、`cdn`、`scheme`、`temp_dir`、`dist_dir`、`cors` 等）。PHP 版实际使用的字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `database.db_file` | SQLite 文件路径；相对路径先按项目根目录、再按数据目录解析。**新建配置时写入绝对路径** |
+| `database.table_prefix` | 表前缀，默认 `x_` |
+| `jwt_secret` | JWT 签名密钥（首次启动随机生成） |
+| `token_expires_in` | 登录 token 有效小时数，默认 48 |
+| `site_url` | 对外访问地址，可带子路径；为空时用请求 Host / X-Forwarded-* 推导 |
+| `cdn` | 个性化 `index.html` 中的 `cdn` 变量；PHP 版不把 `assets/` 重定向到 CDN |
+| `temp_dir` | 上传/跨存储复制临时目录，默认 `<数据目录>/temp` |
+| `dist_dir` | 前端构建目录，默认 `<项目>/public/dist` |
+| `cors.allow_origins/methods/headers` | CORS 响应头 |
+
+存储的 `addition` 字段直接复用 OpenList 驱动的 JSON 结构，例如：
+
+```json
+// Local
+{"root_folder_path":"D:/data","show_hidden":true,"mkdir_perm":"777","recycle_bin_path":"delete permanently"}
+
+// Alias：每行一个 name:target，target 是虚拟文件系统路径（另一个存储的挂载路径）
+{"paths":"docs:/local/subdir\nmedia:/webdav/videos"}
+```
+
+Alias 驱动在 PHP 版中为**简化实现**：仅支持 `first` 冲突策略（读第一个可用目标，写第一个目标）；`random`/`all`/配额均衡等策略未实现。只有一个 key 时根目录直接映射到目标；多个 key 时根目录显示为虚拟文件夹。
+
+WebDav 驱动 `addition` 示例：
+
+```json
+{"vendor":"other","address":"https://dav.example.com/remote.php/dav/files/user","username":"u","password":"p","root_folder_path":"/","tls_insecure_skip_verify":false}
+```
+
+---
+
+## 测试
+
+```bash
+# 1) 单元测试（无需服务器）
+php tests/unit.php
+
+# 2) 启动一个全新的测试实例（使用独立数据目录）
+#    Windows PowerShell:
+$env:OPENLIST_DATA="$env:TEMP\olphp-smoke"; $env:OPENLIST_ADMIN_PASSWORD="admin123"
+php -S 127.0.0.1:5245 -t public public/index.php
+
+# 3) 端到端冒烟测试（98 项断言：认证、存储、列表、类型、分页、签名、Range/HEAD、
+#    原始上传、multipart PUT、重命名、复制/移动/删除、搜索、别名、分享、元信息权限等）
+php tests/smoke.php http://127.0.0.1:5245 admin123
+
+# 4) WebDav 驱动端到端测试（对 mock WebDAV 服务，29 项断言）
+$env:MOCK_WEBDAV_ROOT="$env:TEMP\davroot"
+php -S 127.0.0.1:5248 tests/mock_webdav.php
+php tests/webdav_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5248/dav davuser davpass "$env:TEMP\openlist-php-fixture"
+```
+
+`tests/smoke.php` 会自动创建/清理测试存储和测试文件；若重复运行建议保持同一个实例即可（脚本会自行清理 `/local`、`/alias`、`/aliasone` 存储和 fixture 目录）。`tests/webdav_smoke.php` 需要 mock WebDAV 的根目录为空（或重启 mock 前清空 `MOCK_WEBDAV_ROOT`）。
+
+另外使用无头 Edge 对官方前端做过实际验证：登录页、登录后的首页（挂载目录列表）、`/local` 目录列表、`/@manage` 管理后台均能正常渲染并调用本后端。
+
+---
+
+## 目录结构
+
+```
+openlist-php/
+├─ public/
+│  ├─ index.php          # 前端控制器（所有请求入口）
+│  ├─ .htaccess          # Apache 重写
+│  └─ dist/              # 官方 OpenList-Frontend v4.2.10 构建产物
+├─ src/
+│  ├─ App.php            # 容器 + 路由分发 + CORS（对应 server/router.go）
+│  ├─ Auth/              # Users（哈希/权限位）、Jwt、Auth（认证/限流/吊销）
+│  ├─ Controller/        # Auth / Public / Fs / Admin / Share / Down / Static
+│  ├─ Driver/            # DriverInterface、AbstractDriver、Local、Alias、WebDav、DriverRegistry
+│  ├─ Fs/                # Obj、Types、Fs（虚拟路径/挂载解析/跨存储复制）、Policy、SharingService
+│  ├─ Http/              # Request、Response、ApiException、MultipartParser
+│  └─ Support/           # Config、Store（SQLite 仓储）、Settings、Sign、Path、Util
+├─ tests/                # unit.php、smoke.php、mock_webdav.php、webdav_smoke.php
+├─ data/                 # 运行时数据目录（git 忽略；含 config.json/data.db/temp）
+├─ start.bat / start.sh
+└─ composer.json         # 仅声明依赖与 PSR-4 自动加载，实际运行不依赖 vendor
+```
+
+请求处理流程：`public/index.php` → `App::boot()`（加载配置、建库/迁移、补齐默认设置与账号）→ `App::handle(Request)`（鉴权、路由）→ Controller → `Fs`（虚拟路径 → 挂载存储 → 驱动）→ `Store`（SQLite）/ 文件系统。
+
+对应的 Go 源码位置：
+
+| PHP | Go（OpenList） |
+| --- | --- |
+| `src/Controller/FsController.php` | `server/handles/fsread.go`、`fsmanage.go`、`fsup.go`、`search.go` |
+| `src/Controller/AdminController.php` | `server/handles/{storage,user,driver,setting,meta}.go` |
+| `src/Controller/ShareController.php` + `src/Fs/SharingService.php` | `server/handles/sharing.go`、`internal/sharing`、`internal/op/sharing.go` |
+| `src/Controller/DownController.php` | `server/handles/down.go` + `server/common/proxy.go` |
+| `src/Fs/Fs.php` | `internal/fs` + `internal/op/{fs,path,storage}.go` |
+| `src/Fs/Policy.php` | `server/common/check.go` |
+| `src/Auth/*` + `src/Support/Sign.php` | `internal/model/user.go`、`server/common/auth.go`、`internal/sign`、`pkg/sign` |
+| `src/Support/Store.php` | `internal/db` + GORM SQLite schema |
+| `src/Support/Settings.php` | `internal/bootstrap/data/setting.go`、`internal/setting` |
+| `src/Controller/StaticController.php` | `server/static/static.go` |
+| `src/Driver/LocalDriver.php` | `drivers/local` |
+| `src/Driver/AliasDriver.php` | `drivers/alias`（简化） |
+| `src/Driver/WebDavDriver.php` | `drivers/webdav` |
+
+---
+
+## 已知限制与差异（与 Go 原版相比）
+
+PHP 版只移植了「核心文件服务 + 管理后台」这一层，以下功能**未实现**：
+
+- **驱动**：仅 Local、Alias（简化）、WebDav；其余 100+ 云存储/协议驱动（阿里云盘、115、百度网盘、S3、OneDrive、Google Drive、SFTP、FTP、SMB、Crypt、URLTree、OpenList 等）未移植。Docker 驱动列表里只会出现这三个；
+- **任务系统**：没有异步任务队列。`fs/move`、`fs/copy`、上传均同步执行并返回 `"Move/Copy operations completed immediately"`；`As-Task` 头被忽略；`/api/task/*` 未实现；
+- **搜索**：`fs/search` 为实时递归遍历（最多 3000 个节点、深度 10），不是全文索引；`search_index` 相关接口/索引构建未实现；
+- **压缩包**：archive meta/list/decompress、`/ad`、`/ap`、`/ae` 未实现；
+- **协议服务端**：WebDAV 服务端 `/dav`、S3 服务端 `/s3`、FTP/SFTP、Emby(`/@emby`)、Subsonic(`/@rest`)、MCP 均未实现（WebDav 只作为“存储驱动”）；
+- **多媒体**：媒体库、海报刮削、转码、播放进度、种子/torrent/seed、离线下载均未实现；
+- **分片上传**：`/api/fs/multipart/*`、`get_direct_upload_info` 未实现（官方前端在文件较小时走 `fs/form`；大文件默认可能尝试分片上传，取决于前端设置）；
+- **认证增强**：2FA（若用户 `otp_secret` 非空，登录会返回 402 提示 PHP 版不支持，可由管理员 `cancel_2fa` 清除）、WebAuthn、SSO、LDAP、SSH 公钥、媒体 AppKey（后三者部分接口返回空列表）；
+- **插件系统**：`/api/public/plugins` 返回空数组，`/api/admin/plugin/*` 未实现；
+- **缓存与负载均衡**：无目录缓存、链接缓存、缩略图；`.balance` 挂载仅按最长前缀取第一个，不做轮询均衡；
+- **数据库**：仅 SQLite（通过 PDO SQLite）；`config.json` 的 MySQL/PostgreSQL 配置不支持；
+- **Token 生命周期**：JWT 为无状态校验 + `data/revoked_tokens.json` 吊销；服务重启后 token 仍然有效（Go 版重启后旧 token 因进程内白名单失效）。如需强制失效可在后台重置 `jwt_secret`/修改用户密码；
+- **`config.json` 的环境变量覆盖**：支持 `OPENLIST_DATA`、`OPENLIST_ADMIN_PASSWORD`、`OPENLIST_BASE_PATH`，未实现 Go 版完整的 `OPENLIST_*` 配置环境变量映射；
+- **初始化**：首次启动直接创建 `admin`（密码 `OPENLIST_ADMIN_PASSWORD` 或 `admin`），不走安装向导（`/api/public/init/setup` 已实现，但仅在无管理员时生效）。
+
+性能方面：PHP 版每个请求都会重新加载已启用存储并初始化驱动（Local/Alias 几乎无开销；WebDav 只在操作时发请求，但 `init` 仍会执行）。高并发/大流量场景建议使用 nginx + PHP-FPM，或继续使用 Go 原版。
+
+---
+
+## 许可与致谢
+
+- [OpenList](https://github.com/OpenListTeam/OpenList)（AGPL-3.0）：后端设计、数据模型、API 行为与部分文档文本的来源；
+- [OpenList-Frontend](https://github.com/OpenListTeam/OpenList-Frontend) v4.2.10（AGPL-3.0）：`public/dist` 构建产物；
+- 本项目为社区非官方 PHP 移植，同样以 AGPL-3.0 发布，详见 `LICENSE`。

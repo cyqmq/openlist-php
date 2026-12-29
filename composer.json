@@ -1,0 +1,28 @@
+{
+    "name": "openlist/openlist-php",
+    "description": "Unofficial PHP port of OpenList: core file API, admin API, Local/Alias/WebDav drivers and the official web frontend.",
+    "type": "project",
+    "license": "AGPL-3.0-or-later",
+    "require": {
+        "php": ">=8.1",
+        "ext-json": "*",
+        "ext-pdo": "*",
+        "ext-pdo_sqlite": "*"
+    },
+    "suggest": {
+        "ext-curl": "Required for the WebDav driver and remote download proxying",
+        "ext-openssl": "HTTPS support for curl / remote storage",
+        "ext-fileinfo": "MIME type detection",
+        "ext-mbstring": "Multibyte filename matching and share id length checks (falls back to single-byte functions when missing)"
+    },
+    "autoload": {
+        "psr-4": {
+            "OpenList\\": "src/"
+        }
+    },
+    "scripts": {
+        "test": [
+            "@php tests/unit.php"
+        ]
+    }
+}
