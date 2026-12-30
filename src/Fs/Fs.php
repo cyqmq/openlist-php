@@ -7,6 +7,7 @@ namespace OpenList\Fs;
 use OpenList\Driver\DriverInterface;
 use OpenList\Driver\DriverRegistry;
 use OpenList\Support\Config;
+use OpenList\Support\Log;
 use OpenList\Support\Path;
 use OpenList\Support\Settings;
 use OpenList\Support\Store;
@@ -49,7 +50,7 @@ final class Fs
                 $driver->init($storage);
                 $this->instances[] = ['storage' => $storage, 'driver' => $driver];
             } catch (\Throwable $e) {
-                error_log(sprintf('[openlist-php] failed load storage [%s] driver [%s]: %s', $storage['mount_path'], $storage['driver'], $e->getMessage()));
+                Log::error(sprintf('failed load storage [%s] driver [%s]: %s', $storage['mount_path'], $storage['driver'], $e->getMessage()));
             }
         }
     }
@@ -91,7 +92,7 @@ final class Fs
     {
         $this->load();
         $path = Path::fixAndClean($path);
-        $best = null;
+        $matches = [];
         $bestSlash = -1;
         foreach ($this->instances as $inst) {
             $mount = Path::actualMountPath((string) $inst['storage']['mount_path']);
@@ -100,20 +101,74 @@ final class Fs
             }
             $slash = substr_count(rtrim($mount, '/') . '/', '/');
             if ($slash > $bestSlash) {
-                $best = $inst;
+                $matches = [$inst];
                 $bestSlash = $slash;
+            } elseif ($slash === $bestSlash) {
+                $matches[] = $inst;
             }
         }
-        if ($best === null) {
+        if ($matches === []) {
             if ($path === '/') {
                 throw new \RuntimeException('please add a storage first; storage not found');
             }
             throw new \RuntimeException('rawPath: ' . $path . '; storage not found');
         }
+        if (count($matches) > 1) {
+            // Port of op.GetBalancedStorage: storages sharing the same actual mount
+            // path (e.g. /mnt and /mnt.balance, /mnt.balance2) are selected in a
+            // round-robin sequence, sorted by full mount path. The counter is
+            // persisted per virtual mount so it works across PHP requests/workers.
+            usort($matches, static fn (array $a, array $b): int => strcmp((string) $a['storage']['mount_path'], (string) $b['storage']['mount_path']));
+            $virtual = Path::actualMountPath((string) $matches[0]['storage']['mount_path']);
+            $best = $matches[$this->nextBalanceIndex($virtual, count($matches))];
+        } else {
+            $best = $matches[0];
+        }
         $mount = Path::actualMountPath((string) $best['storage']['mount_path']);
         $rest = substr($path, strlen(rtrim($mount, '/')));
         $actual = Path::fixAndClean('/' . ltrim((string) $rest, '/'));
         return [$best['driver'], $actual, $best['storage']];
+    }
+
+    /**
+     * Port of op.balanceMap: initial counter is 0, then increment before use.
+     * @var array<string,int>
+     */
+    private static array $balanceMemory = [];
+
+    private function nextBalanceIndex(string $virtual, int $count): int
+    {
+        if ($count <= 1) {
+            return 0;
+        }
+        $dir = $this->config->dataDir . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . 'balance';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0777, true);
+        }
+        $file = $dir . DIRECTORY_SEPARATOR . hash('sha256', $virtual) . '.counter';
+        $fp = @fopen($file, 'c+');
+        if ($fp !== false) {
+            try {
+                if (@flock($fp, LOCK_EX)) {
+                    rewind($fp);
+                    $raw = stream_get_contents($fp);
+                    $prev = is_string($raw) && is_numeric(trim($raw)) ? (int) trim($raw) : 0;
+                    $idx = ($prev + 1) % $count;
+                    ftruncate($fp, 0);
+                    rewind($fp);
+                    fwrite($fp, (string) $idx);
+                    fflush($fp);
+                    @flock($fp, LOCK_UN);
+                    return $idx;
+                }
+            } finally {
+                fclose($fp);
+            }
+        }
+        $prev = self::$balanceMemory[$virtual] ?? 0;
+        $idx = ($prev + 1) % $count;
+        self::$balanceMemory[$virtual] = $idx;
+        return $idx;
     }
 
     /** Is there a storage mounted exactly at this virtual path? */

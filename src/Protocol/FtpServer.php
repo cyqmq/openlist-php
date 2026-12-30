@@ -8,6 +8,7 @@ use OpenList\App;
 use OpenList\Auth\Users;
 use OpenList\Fs\Obj;
 use OpenList\Fs\Policy;
+use OpenList\Support\Log;
 use OpenList\Support\Path;
 
 /**
@@ -129,7 +130,7 @@ final class FtpServer
                     try {
                         $this->handleClient($conn);
                     } catch (\Throwable $e) {
-                        error_log('[openlist-ftp] client error: ' . $e->getMessage());
+                        Log::error('client error: ' . $e->getMessage());
                     } finally {
                         @fclose($conn);
                     }
@@ -147,7 +148,7 @@ final class FtpServer
             try {
                 $this->handleClient($conn);
             } catch (\Throwable $e) {
-                error_log('[openlist-ftp] client error: ' . $e->getMessage());
+                Log::error('client error: ' . $e->getMessage());
                 @fclose($conn);
             }
         }

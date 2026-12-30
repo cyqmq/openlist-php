@@ -30,6 +30,7 @@ use OpenList\Http\ApiException;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
 use OpenList\Support\Config;
+use OpenList\Support\Log;
 use OpenList\Support\Settings;
 use OpenList\Support\Sign;
 use OpenList\Support\Store;
@@ -358,8 +359,15 @@ final class App
             }
         }
         // CORS headers are attached to every response.
+        $startedAt = microtime(true);
         $response = $this->dispatch($method, $path, $request);
-        return $this->withCors($request, $response);
+        $response = $this->withCors($request, $response);
+        try {
+            Log::access($request, $method, $path, $response->status, $startedAt);
+        } catch (\Throwable) {
+            // Access logging must never break the response.
+        }
+        return $response;
     }
 
     private function dispatch(string $method, string $path, Request $request): Response
@@ -432,7 +440,7 @@ final class App
         } catch (ApiException $e) {
             return Response::error($e->getMessage(), $e->apiCode, $e->data);
         } catch (\Throwable $e) {
-            error_log('[openlist-php] ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
+            Log::error($e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
             return Response::error('internal server error', 500);
         }
     }

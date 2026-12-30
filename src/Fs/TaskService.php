@@ -6,6 +6,7 @@ namespace OpenList\Fs;
 
 use OpenList\App;
 use OpenList\Auth\Users;
+use OpenList\Support\Log;
 use OpenList\Support\Util;
 
 /**
@@ -179,19 +180,19 @@ final class TaskService
         $cmd .= ' ' . escapeshellarg($worker) . ' --data=' . escapeshellarg($this->app->config->dataDir);
         if (PHP_OS_FAMILY === 'Windows') {
             if (!function_exists('popen')) {
-                error_log('[openlist-php] cannot spawn task worker: popen() is disabled; run bin/worker.php manually or via cron');
+                Log::error('cannot spawn task worker: popen() is disabled; run bin/worker.php manually or via cron');
                 return false;
             }
             $fp = @popen('start "" /B ' . $cmd . ' > NUL 2>&1', 'r');
             if (!is_resource($fp)) {
-                error_log('[openlist-php] failed to spawn task worker via popen(); run bin/worker.php manually or via cron');
+                Log::error('failed to spawn task worker via popen(); run bin/worker.php manually or via cron');
                 return false;
             }
             @pclose($fp);
             return true;
         }
         if (!function_exists('exec')) {
-            error_log('[openlist-php] cannot spawn task worker: exec() is disabled; run bin/worker.php manually or via cron');
+            Log::error('cannot spawn task worker: exec() is disabled; run bin/worker.php manually or via cron');
             return false;
         }
         @exec($cmd . ' > /dev/null 2>&1 &');

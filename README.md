@@ -59,8 +59,8 @@ php bin/emby_ws_server.php --data=/path/data --listen=127.0.0.1:8097  # Emby Web
 | 媒体 | 轻量媒体库、Emby `/@emby` 与 Subsonic `/@rest` 兼容子集、STRM 生成、NFO/ID3/EXIF 读取、TMDB/书籍刮削、封面上传/代理/缩略图、专辑/艺术家/批注/播放进度/收藏 |
 | 在线转码 | HLS/MP4/DASH + 远程 pull worker + 本地 `bin/transcode_worker.php`；HLS 分 chunk 并发、seek hint 优先、预取、LRU 淘汰与空闲回收 |
 | 后台任务与索引 | `x_php_tasks` + `bin/worker.php`（upload/copy/move/decompress/offline_download/seed_*）；SQLite FTS5 索引 + `bin/indexer.php` |
-| 管理增强 | 存储/用户/驱动/设置/元信息管理；驱动交互消息 `message/get|send`、手动递归扫描 `scan/start|stop|progress`（`bin/manual_scan.php`）、`setting/set_115|set_115_open|set_123_pan|set_123_open|set_pikpak|set_thunder|set_thunderx|set_thunder_browser|set_guangyapan` 辅助配置 |
-| 缓存与限速 | 目录缓存、链接缓存（`link_cache_ttl`，默认关闭；按 `LinkCacheMode` 区分 proxy/redirect、IP、UA，含 Alias/AList/OpenList Auto resolver）、下载/上传限速（含 `fs/put`、`fs/form`、分片 chunk）、并发连接槽 |
+| 管理增强 | 存储/用户/驱动/设置/元信息管理；驱动交互消息 `message/get|send`、手动递归扫描 `scan/start|stop|progress`（`bin/manual_scan.php`）、`setting/set_115|set_115_open|set_123_pan|set_123_open|set_pikpak|set_thunder|set_thunderx|set_thunder_browser|set_guangyapan` 辅助配置；`config.json` 日志轮转/访问过滤与完整 `OPENLIST_*` 环境变量映射 |
+| 缓存与负载均衡 | 目录缓存、链接缓存（`link_cache_ttl`，默认关闭；按 `LinkCacheMode` 区分 proxy/redirect、IP、UA，含 Alias/AList/OpenList Auto resolver）、下载/上传限速（含 `fs/put`、`fs/form`、分片 chunk）、并发连接槽、`.balance` 多存储轮询（持久化计数器，跨请求生效） |
 
 ---
 
@@ -84,9 +84,11 @@ php tests/unit.php                 # 单元测试（54 项）
 php tests/smoke.php                # 端到端冒烟（127 项，需先启动全新实例）
 php tests/drivers_smoke.php        # 88 个驱动接入 + Virtual/Chunk/Strm/Crypt（24 项）
 php tests/token_persistence_smoke.php  # token 回写持久化（11 项）
+php tests/config_env_log_smoke.php     # OPENLIST_* 环境变量 + 日志/过滤/轮转（36 项）
+php tests/balance_smoke.php            # .balance 多存储轮询均衡（13 项）
 ```
 
-完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1596** 项断言）见 [docs/testing.md](docs/testing.md)。
+完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1645** 项断言）见 [docs/testing.md](docs/testing.md)。
 
 ---
 

@@ -2,15 +2,29 @@
 
 ## 环境变量
 
+与 Go 版一致，`config.json` 的配置项支持用 `OPENLIST_*` 环境变量在运行时覆盖（不会写回 `config.json`）；嵌套字段使用 Go 结构体的 `envPrefix`，例如 `database.host` → `OPENLIST_DB_HOST`、`log.max_size` → `OPENLIST_LOG_MAX_SIZE`。空值会被忽略，非法整数/布尔值会被忽略并保留原配置。
+
 | 变量 | 说明 |
 | --- | --- |
-| `OPENLIST_DATA` | 数据目录，默认 `<项目>/data` |
-| `OPENLIST_ADMIN_PASSWORD` | 首次创建管理员时使用的密码（仅当数据库中还没有管理员） |
-| `OPENLIST_BASE_PATH` | 反向代理子路径，例如 `/openlist`；未设置时从 `config.json` 的 `site_url` 路径部分推导 |
-| `OPENLIST_S3_ENABLE` | 覆盖 `config.json` 的 `s3.enable`（`true`/`false`） |
-| `OPENLIST_S3_PORT` | 覆盖 `s3.port`；设为 `-1` 表示挂载到单端口 `/s3`，正数表示使用 `public/s3.php` 独立入口监听该端口 |
-| `OPENLIST_S3_MULTIPART_TTL` | 覆盖 `s3.multipart_ttl`（如 `24h`、`30m`） |
-| `OPENLIST_MCP_ENABLE` | 覆盖 `config.json` 的 `mcp.enable`（`true`/`false`），启用 `/mcp` MCP 服务端 |
+| `OPENLIST_DATA` | 数据目录，默认 `<项目>/data`（PHP 版专用） |
+| `OPENLIST_ADMIN_PASSWORD` | 首次创建管理员时使用的密码（仅当数据库中还没有管理员，PHP 版专用） |
+| `OPENLIST_BASE_PATH` | 反向代理子路径，例如 `/openlist`；未设置时从 `config.json` 的 `site_url` 路径部分推导（PHP 版专用） |
+| `OPENLIST_SITE_URL` / `OPENLIST_CDN` / `OPENLIST_FORCE` | 覆盖 `site_url`、`cdn`、`force` |
+| `OPENLIST_JWT_SECRET` / `OPENLIST_TOKEN_EXPIRES_IN` | 覆盖 JWT 密钥与 token 有效小时数 |
+| `OPENLIST_DB_TYPE` / `_HOST` / `_PORT` / `_USER` / `_PASS` / `_NAME` / `_FILE` / `_TABLE_PREFIX` / `_SSL_MODE` / `_DSN` | 覆盖 `database.*`（PHP 版仍只实际使用 SQLite 的 `db_file`/`table_prefix`） |
+| `OPENLIST_MEILISEARCH_HOST` / `_API_KEY` / `_INDEX` | 覆盖 `meilisearch.*`（PHP 版搜索仍走内置 FTS） |
+| `OPENLIST_SCHEME_ADDR` / `_HTTP_PORT` / `_HTTPS_PORT` / `_FORCE_HTTPS` / `_CERT_FILE` / `_KEY_FILE` / `_UNIX_FILE` / `_UNIX_FILE_PERM` / `_ENABLE_H2C` / `_ENABLE_H3` | 覆盖 `scheme.*`（PHP 版内置服务器实际只使用端口/HTTPS 推导，其余保存兼容） |
+| `OPENLIST_TEMP_DIR` / `OPENLIST_BLEVE_DIR` | 覆盖 `temp_dir`、`bleve_dir` |
+| `OPENLIST_LOG_ENABLE` / `_NAME` / `_MAX_SIZE` / `_MAX_BACKUPS` / `_MAX_AGE` / `_COMPRESS` / `_FILTER_ENABLE` | 覆盖 `log.*`（见下方日志配置） |
+| `OPENLIST_TASKS_<TASK>_WORKERS` / `_MAX_RETRY` / `_TASK_PERSISTANT` | 覆盖 `tasks.download/transfer/upload/copy/move/decompress/decompress_upload.*`；另有 `OPENLIST_TASKS_ALLOW_RETRY_CANCELED` |
+| `OPENLIST_CORS_ALLOW_ORIGINS` / `_ALLOW_METHODS` / `_ALLOW_HEADERS` | 逗号分隔列表，覆盖 `cors.*` |
+| `OPENLIST_S3_ENABLE` / `_PORT` / `_SSL` / `_MULTIPART_TTL` | 覆盖 `s3.*`；`port=-1` 表示挂载到单端口 `/s3`，正数表示使用 `public/s3.php` 独立入口 |
+| `OPENLIST_FTP_ENABLE` / `_LISTEN` / `_FIND_PASV_PORT_ATTEMPTS` / `_ACTIVE_TRANSFER_PORT_NON_20` / `_IDLE_TIMEOUT` / `_CONNECTION_TIMEOUT` / `_DISABLE_ACTIVE_MODE` / `_DEFAULT_TRANSFER_BINARY` / `_ENABLE_ACTIVE_CONN_IP_CHECK` / `_ENABLE_PASV_CONN_IP_CHECK` | 覆盖 `ftp.*` |
+| `OPENLIST_SFTP_ENABLE` / `_LISTEN` | 覆盖 `sftp.*` |
+| `OPENLIST_MCP_ENABLE` | 覆盖 `mcp.enable`，启用 `/mcp` MCP 服务端 |
+| `OPENLIST_PROXY_ADDRESS` / `OPENLIST_TLS_INSECURE_SKIP_VERIFY` / `OPENLIST_MAX_CONCURRENCY` / `OPENLIST_MAX_CONNECTIONS` / `OPENLIST_MAX_BLOCK_LIMIT` / `OPENLIST_MIN_FREE_MEMORY` / `OPENLIST_AUTO_MEMORY_LIMIT` / `OPENLIST_DELAYED_START` | 覆盖对应顶层字段 |
+
+> 例如：`OPENLIST_LOG_ENABLE=true OPENLIST_LOG_NAME=/var/log/openlist.log OPENLIST_LOG_MAX_SIZE=20 OPENLIST_LOG_COMPRESS=true`。
 
 ## config.json 与存储配置
 
@@ -27,8 +41,13 @@
 | `temp_dir` | 上传/跨存储复制临时目录，默认 `<数据目录>/temp` |
 | `dist_dir` | 前端构建目录，默认 `<项目>/public/dist` |
 | `cors.allow_origins/methods/headers` | CORS 响应头 |
+| `log.enable` / `name` / `max_size` / `max_backups` / `max_age` / `compress` | 日志开关、文件路径（相对路径按项目根目录解析，新建配置写入 `<数据目录>/log/log.log`）、单文件大小上限（MB）、最多保留备份数、备份最长保留天数（0 不按天清理）、是否 gzip 压缩轮转备份 |
+| `log.filter.enable` / `log.filter.filters` | 访问日志过滤器数组 `{cidr, path, method}`；启用后任一过滤器满足其全部非空条件即跳过该请求日志。`path` 以 `/` 开头按前缀匹配，否则匹配路径中的 `/<path>` 子串；`method` 区分大小写；`cidr` 支持 IPv4/IPv6 CIDR |
+| `tasks.*` / `ftp.*` / `sftp.*` | 与 Go 版同名配置项兼容保存，并通过对应 `OPENLIST_*` 环境变量覆盖；FTP/SFTP 独立服务读取部分对应参数 |
 | `s3.enable` / `s3.port` / `s3.multipart_ttl` | 内置 S3 服务端开关、端口（`-1` 启用 `/s3` 单端口挂载；正数表示 S3 独立端口，需用 `public/s3.php` 路由启动，默认 `5246` 与原版一致）、分片临时文件过期时间（默认 `24h`） |
 | `mcp.enable` | 启用 `/mcp` MCP 服务端（默认 `false`），仅管理员可访问 |
+
+> 日志说明：启用 `log.enable` 后，HTTP 访问日志（方法/路径/状态码/耗时/客户端 IP/UA）与 PHP `error_log()` 错误日志写入 `log.name`；文件达到 `log.max_size` MB 时自动轮转（`log.max_backups`/`log.max_age` 清理旧备份，`log.compress=true` 使用 gzip）。日志目录不可写时回退到 PHP 默认 `error_log`。访问日志格式与 Go gin 默认格式不同，且未设置 `log.name` 的相对路径与 Go 一样按项目根目录解析。
 
 > 启用 S3 服务端示例（随后在管理后台设置 `s3_access_key_id`、`s3_secret_access_key`、`s3_buckets`，或通过 `/api/admin/setting/save` 保存）：
 >
@@ -52,6 +71,8 @@
 // Alias：每行一个 name:target，target 是虚拟文件系统路径（另一个存储的挂载路径）
 {"paths":"docs:/local/subdir\nmedia:/webdav/videos"}
 ```
+
+`.balance` 负载均衡：挂载路径可写成 `/mnt`、`/mnt.balance`、`/mnt.balance2` 等共享同一虚拟路径的多个存储；访问 `/mnt/...` 时按完整挂载路径字典序排序后轮询选择（与原版 `op.GetBalancedStorage` 一致，计数器从 0 开始先自增，因此两个存储时首次命中 `.balance`），实际路径去掉虚拟挂载前缀。计数器持久化在 `<数据目录>/cache/balance/<sha256(虚拟挂载路径)>.counter`，可跨 PHP 请求/worker；存在更长前缀的普通挂载（如 `/mnt/deep`）时仍优先最长匹配且不推进父级轮询计数。非 `.balance` 挂载不受影响。
 
 Alias 驱动在 PHP 版中支持主要冲突策略：`read_conflict_policy` = `first`（按固定顺序回退）/ `random` / `all`（合并去重）；`write_conflict_policy` 与 `put_conflict_policy` = `disabled` / `first` / `deterministic` / `deterministic_or_all` / `all` / `all_strict`，上传另支持 `random` / `quota` / `quota_strict`（按目标存储 `free_space` 选择）；`file_consistency_check`、`download_concurrency`、`download_part_size`、`provider_pass_through`、`details_pass_through` 仅保存不生效。只有一个 key 时根目录直接映射到目标；多个 key 时根目录显示为虚拟文件夹。
 
