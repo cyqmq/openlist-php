@@ -87,6 +87,7 @@ final class Pan123Driver extends AbstractDriver
         if ($this->accessToken === '') {
             throw new \RuntimeException('login failed: empty token');
         }
+        $this->persistAddition(['AccessToken' => $this->accessToken]);
         return $json;
     }
 

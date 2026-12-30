@@ -457,39 +457,67 @@ final class Open115Driver extends AbstractDriver
             throw new \RuntimeException('failed to open upload file');
         }
         $preData = $hashSize > 0 ? (string) fread($fh, $hashSize) : '';
+        fclose($fh);
         $preSha1 = strtoupper((string) sha1($preData));
-        $initArgs = [
-            'file_name' => $name, 'file_size' => $size, 'target' => 'U_1_' . $dstId,
-            'fileid' => $sha1, 'preid' => $preSha1, 'pick_code' => '', 'topupload' => '',
-            'sign_key' => '', 'sign_val' => '',
-        ];
-        $init = $this->authRequest('POST', '/open/upload/init', $initArgs);
-        $data = is_array($init['data'] ?? null) ? $init['data'] : [];
-        $status = (int) ($data['status'] ?? 0);
-        if ($status === 2) {
-            fclose($fh);
-            $this->infoCache = [];
-            return;
+        $useMultipart = $this->ossMultipartThreshold >= 0 && $size > $this->ossMultipartThreshold;
+        $checkpoint = null;
+        $data = null;
+        $resumed = false;
+        if ($useMultipart) {
+            // Reuse a previous upload/init for the same file+target so the
+            // multipart uploader can resume the same OSS object across requests.
+            $checkpoint = new \OpenList\Support\UploadCheckpoint(
+                '115open|' . (int) ($this->storage['id'] ?? 0) . '|' . $dstId . '|' . $name . '|' . $size . '|' . $sha1 . '|' . $preSha1
+            );
+            $saved = $checkpoint->load();
+            if (is_array($saved) && (string) ($saved['bucket'] ?? '') !== '' && (string) ($saved['object'] ?? '') !== '') {
+                $data = [
+                    'bucket' => (string) $saved['bucket'],
+                    'object' => (string) $saved['object'],
+                    'callback' => [
+                        'callback' => (string) ($saved['callback'] ?? ''),
+                        'callback_var' => (string) ($saved['callback_var'] ?? ''),
+                    ],
+                ];
+                $resumed = true;
+            }
         }
-        if (in_array($status, [6, 7, 8], true)) {
-            $range = explode('-', (string) ($data['sign_check'] ?? ''));
-            if (count($range) === 2 && is_numeric($range[0]) && is_numeric($range[1])) {
-                $start = (int) $range[0];
-                $len = (int) $range[1] - $start + 1;
-                fseek($fh, $start);
-                $signData = $len > 0 ? (string) fread($fh, $len) : '';
-                $initArgs['sign_key'] = (string) ($data['sign_key'] ?? '');
-                $initArgs['sign_val'] = strtoupper((string) sha1($signData));
-                $init = $this->authRequest('POST', '/open/upload/init', $initArgs);
-                $data = is_array($init['data'] ?? null) ? $init['data'] : [];
-                if ((int) ($data['status'] ?? 0) === 2) {
-                    fclose($fh);
-                    $this->infoCache = [];
-                    return;
+        if ($data === null) {
+            $initArgs = [
+                'file_name' => $name, 'file_size' => $size, 'target' => 'U_1_' . $dstId,
+                'fileid' => $sha1, 'preid' => $preSha1, 'pick_code' => '', 'topupload' => '',
+                'sign_key' => '', 'sign_val' => '',
+            ];
+            $init = $this->authRequest('POST', '/open/upload/init', $initArgs);
+            $data = is_array($init['data'] ?? null) ? $init['data'] : [];
+            $status = (int) ($data['status'] ?? 0);
+            if ($status === 2) {
+                $this->infoCache = [];
+                return;
+            }
+            if (in_array($status, [6, 7, 8], true)) {
+                $range = explode('-', (string) ($data['sign_check'] ?? ''));
+                if (count($range) === 2 && is_numeric($range[0]) && is_numeric($range[1])) {
+                    $start = (int) $range[0];
+                    $len = (int) $range[1] - $start + 1;
+                    $sfh = @fopen($sourceFile, 'rb');
+                    if ($sfh === false) {
+                        throw new \RuntimeException('failed to open upload file');
+                    }
+                    fseek($sfh, $start);
+                    $signData = $len > 0 ? (string) fread($sfh, $len) : '';
+                    fclose($sfh);
+                    $initArgs['sign_key'] = (string) ($data['sign_key'] ?? '');
+                    $initArgs['sign_val'] = strtoupper((string) sha1($signData));
+                    $init = $this->authRequest('POST', '/open/upload/init', $initArgs);
+                    $data = is_array($init['data'] ?? null) ? $init['data'] : [];
+                    if ((int) ($data['status'] ?? 0) === 2) {
+                        $this->infoCache = [];
+                        return;
+                    }
                 }
             }
         }
-        fclose($fh);
         $tokenResp = $this->authRequest('GET', '/open/upload/get_token');
         $tok = is_array($tokenResp['data'] ?? null) ? $tokenResp['data'] : [];
         $endpoint = rtrim((string) ($tok['endpoint'] ?? ''), '/');
@@ -502,7 +530,15 @@ final class Open115Driver extends AbstractDriver
             throw new \RuntimeException('invalid OSS upload token/init response');
         }
         $cbUpload = self::callbackOf($data);
-        if ($this->ossMultipartThreshold >= 0 && $size > $this->ossMultipartThreshold) {
+        if ($useMultipart) {
+            if (!$resumed && $checkpoint !== null) {
+                $checkpoint->save([
+                    'bucket' => $bucket,
+                    'object' => $object,
+                    'callback' => $cbUpload['callback'],
+                    'callback_var' => $cbUpload['callback_var'],
+                ]);
+            }
             $uploader = new \OpenList\Support\OssMultipartUploader([
                 'endpoint' => $endpoint,
                 'bucket' => $bucket,
@@ -529,6 +565,9 @@ final class Open115Driver extends AbstractDriver
                 },
             ]);
             $uploader->upload($sourceFile);
+            if ($checkpoint !== null) {
+                $checkpoint->delete();
+            }
             $this->infoCache = [];
             return;
         }

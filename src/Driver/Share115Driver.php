@@ -187,9 +187,13 @@ final class Share115Driver extends AbstractDriver
                 . ';SEID=' . (string) ($ck['SEID'] ?? '')
                 . ';KID=' . (string) ($ck['KID'] ?? '');
             $this->qrToken = '';
+            $this->persistAddition(['cookie' => $this->cookie, 'qrcode_token' => '']);
         } elseif ($this->cookie !== '') {
             $parsed = self::parseCookie($this->cookie);
             $this->cookie = 'UID=' . $parsed['UID'] . ';CID=' . $parsed['CID'] . ';SEID=' . $parsed['SEID'] . ';KID=' . $parsed['KID'];
+            if ((string) ($this->addition['cookie'] ?? '') !== $this->cookie) {
+                $this->persistAddition(['cookie' => $this->cookie]);
+            }
         } else {
             throw new \RuntimeException('missing cookie or qrcode account');
         }

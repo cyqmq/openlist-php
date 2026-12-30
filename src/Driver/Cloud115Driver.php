@@ -1079,16 +1079,43 @@ final class Cloud115Driver extends AbstractDriver
         $preHash = strtoupper(sha1($preData));
         $fullHash = strtoupper((string) sha1_file($sourceFile));
 
-        $fastInfo = $this->rapidUpload($size, $name, $dirId, $preHash, $fullHash, $sourceFile);
-        $status = self::toInt($fastInfo['status'] ?? 0);
-        if ($status === 2) {
-            $this->clearCache();
-            return;
-        }
-        if ($status !== 1) {
-            throw new \RuntimeException('unexpected error');
+        // Reuse the init response across independent requests so the same OSS
+        // object/uploadId can resume (multipart state lives in OssMultipartUploader).
+        $checkpoint = new \OpenList\Support\UploadCheckpoint(
+            '115cloud|' . (int) ($this->storage['id'] ?? 0) . '|' . $dirId . '|' . $name . '|' . $size . '|' . $fullHash . '|' . $preHash
+        );
+        $saved = $checkpoint->load();
+        if (is_array($saved) && (string) ($saved['bucket'] ?? '') !== '' && (string) ($saved['object'] ?? '') !== '') {
+            $fastInfo = [
+                'status' => 1,
+                'bucket' => (string) $saved['bucket'],
+                'object' => (string) $saved['object'],
+                'callback' => [
+                    'callback' => (string) ($saved['callback'] ?? ''),
+                    'callback_var' => (string) ($saved['callback_var'] ?? ''),
+                ],
+            ];
+        } else {
+            $fastInfo = $this->rapidUpload($size, $name, $dirId, $preHash, $fullHash, $sourceFile);
+            $status = self::toInt($fastInfo['status'] ?? 0);
+            if ($status === 2) {
+                $checkpoint->delete();
+                $this->clearCache();
+                return;
+            }
+            if ($status !== 1) {
+                throw new \RuntimeException('unexpected error');
+            }
+            $cbSave = is_array($fastInfo['callback'] ?? null) ? $fastInfo['callback'] : [];
+            $checkpoint->save([
+                'bucket' => (string) ($fastInfo['bucket'] ?? ''),
+                'object' => (string) ($fastInfo['object'] ?? ''),
+                'callback' => (string) ($cbSave['callback'] ?? ''),
+                'callback_var' => (string) ($cbSave['callback_var'] ?? ''),
+            ]);
         }
         $this->uploadByOss($fastInfo, $sourceFile, $size);
+        $checkpoint->delete();
         $this->clearCache();
     }
 

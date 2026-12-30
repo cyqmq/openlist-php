@@ -166,9 +166,10 @@ php tests/drivers_smoke.php http://127.0.0.1:5245 admin123
 php -S 127.0.0.1:5257 tests/mock_tmdb.php
 php tests/tmdb_smoke.php http://127.0.0.1:5245 admin123
 
-# 19) 115 Open 云盘驱动测试（19 项断言：需启动 mock 115 API + OSS 服务 php -S 127.0.0.1:5258 tests/mock_115open.php；
-#     验证 token 刷新与 401 重试、轮换 token 持久化、OSS 签名上传回调（含回调头签名）、下载链接、
-#     建目录/重命名/复制/移动/删除、root_folder_id、坏 token 拒绝、低阈值触发顺序 OSS 分片上传）
+# 19) 115 Open 云盘驱动测试（23 项断言：需启动 mock 115 API + OSS 服务 php -S 127.0.0.1:5258 tests/mock_115open.php；
+#     验证 token 刷新与 401 重试、轮换 token 持久化、小文件 OSS 签名 PUT 回调、下载链接、
+#     建目录/重命名/复制/移动/删除、root_folder_id、坏 token 拒绝、低阈值触发顺序 OSS 分片上传、
+#     注入分片失败后二次 PUT 复用 init/uploadId 跨请求续传且不重传已完成分片）
 $env:MOCK_115OPEN_STATE="$env:TEMP\mock-115open-state"
 php -S 127.0.0.1:5258 tests/mock_115open.php
 php tests/open115_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5258
@@ -259,9 +260,14 @@ php tests/config_env_log_smoke.php
 #     首次索引 1 与 Go 一致、跨 App/Fs 实例持久化计数器、三路 .balance/.balance2 循环、
 #     最长前缀嵌套存储不推进父计数器、独立虚拟挂载计数器、路径段边界、rawList 交替后端）
 php tests/balance_smoke.php
+
+# 47) 上传检查点单元测试（12 项断言：无服务器，临时数据目录；UploadCheckpoint 缺失/保存/读取往返、
+#     路径 cache/upload_checkpoint/<sha256>.json、不同 key 隔离、TTL 过期自动删除、损坏 JSON 清理、
+#     delete 幂等、TTL 边界内仍可读取）
+php tests/upload_checkpoint_smoke.php
 ```
 
-> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 48、S3 服务端 55、S3 高级 30、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 19、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 56、S3 独立端口 14、上传限速 7、FTP 服务端 81、SFTP 服务端 42、Emby WebSocket 网关 16、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13，累计约 **1645** 项。
+> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 48、S3 服务端 55、S3 高级 30、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 56、S3 独立端口 14、上传限速 7、FTP 服务端 81、SFTP 服务端 42、Emby WebSocket 网关 16、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12，累计约 **1661** 项。
 
 > S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` 的 `AWS4-HMAC-SHA256-TRAILER` 签名校验与 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 解码。独立端口通过 `public/s3.php`（`php -S 0.0.0.0:5246 -t public public/s3.php`，或 `start-s3.bat`/`start-s3.sh`；nginx/php-fpm 将 S3 端口 server block 全部交给该文件；主实例与独立入口需共用同一 `OPENLIST_DATA`）实现。PHP 扩展实现了基础版本控制（`?versioning`、`x-amz-version-id`、删除标记、`?versions`、`?versionId=` 读写删、版本文件存 `data/s3_versions/`，设置项 `s3_versioning`）；不持久化自定义对象元数据/Content-Type，GET 按扩展名推断 MIME；单次 PUT 与 UploadPart 在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
 
