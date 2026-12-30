@@ -74,6 +74,10 @@ final class SearchIndexSync
                 return false;
             }
         }
+        $backend = $this->settings->get('search_index', 'none');
+        if ($backend === 'meilisearch') {
+            return true;
+        }
         $pdo = $this->store->pdo();
         $st = $pdo->prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
         $st->execute([$this->config->tablePrefix . 'php_search_index']);
@@ -103,11 +107,75 @@ final class SearchIndexSync
         $this->busy = true;
         try {
             $maxDepth = max(1, $this->settings->getInt('max_index_depth', 20));
-            $this->syncOne($parent, $recursive, 0, $maxDepth);
+            if ($this->settings->get('search_index', 'none') === 'meilisearch') {
+                $ms = new MeilisearchService($this->config);
+                $ms->ensureIndex();
+                $this->syncMeiliOne($ms, $parent, $recursive, 0, $maxDepth);
+            } else {
+                $this->syncOne($parent, $recursive, 0, $maxDepth);
+            }
         } catch (\Throwable $e) {
             Log::debug('auto index update failed: ' . $e->getMessage());
         } finally {
             $this->busy = false;
+        }
+    }
+
+    private function syncMeiliOne(MeilisearchService $ms, string $parent, bool $recursive, int $depth, int $maxDepth): void
+    {
+        if ($this->isIgnored($parent)) {
+            return;
+        }
+        try {
+            $objs = $this->fs->rawListForIndex($parent);
+        } catch (\Throwable) {
+            return;
+        }
+        $old = [];
+        foreach ($ms->getDocumentsByParent($parent) as $doc) {
+            $name = (string) ($doc['name'] ?? '');
+            if ($name !== '') {
+                $old[$name] = ['is_dir' => (bool) ($doc['is_dir'] ?? false)];
+            }
+        }
+        $now = [];
+        $nodes = [];
+        foreach ($objs as $obj) {
+            $child = Path::join($parent, $obj->name);
+            if ($this->isIgnored($child)) {
+                continue;
+            }
+            $now[$obj->name] = $obj;
+            $nodes[] = [
+                'parent' => $parent,
+                'name' => $obj->name,
+                'is_dir' => $obj->isDir,
+                'size' => (int) $obj->size,
+            ];
+            if (isset($old[$obj->name]) && $old[$obj->name]['is_dir'] && !$obj->isDir) {
+                $ms->deletePrefix($child);
+            }
+        }
+        if ($nodes !== []) {
+            $ms->addNodes($nodes);
+        }
+        foreach ($old as $name => $row) {
+            if (isset($now[$name])) {
+                continue;
+            }
+            $child = Path::join($parent, (string) $name);
+            if ($this->fs->isMountRoot($child)) {
+                continue;
+            }
+            // deletePrefix removes the node document and any old descendants.
+            $ms->deletePrefix($child);
+        }
+        if ($recursive && $depth + 1 < $maxDepth) {
+            foreach ($now as $name => $obj) {
+                if ($obj->isDir) {
+                    $this->syncMeiliOne($ms, Path::join($parent, (string) $name), true, $depth + 1, $maxDepth);
+                }
+            }
         }
     }
 

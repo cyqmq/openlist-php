@@ -12,7 +12,7 @@
 | `OPENLIST_SITE_URL` / `OPENLIST_CDN` / `OPENLIST_FORCE` | 覆盖 `site_url`、`cdn`、`force` |
 | `OPENLIST_JWT_SECRET` / `OPENLIST_TOKEN_EXPIRES_IN` | 覆盖 JWT 密钥与 token 有效小时数 |
 | `OPENLIST_DB_TYPE` / `_HOST` / `_PORT` / `_USER` / `_PASS` / `_NAME` / `_FILE` / `_TABLE_PREFIX` / `_SSL_MODE` / `_DSN` | 覆盖 `database.*`（PHP 版仍只实际使用 SQLite 的 `db_file`/`table_prefix`） |
-| `OPENLIST_MEILISEARCH_HOST` / `_API_KEY` / `_INDEX` | 覆盖 `meilisearch.*`（PHP 版搜索仍走内置 FTS） |
+| `OPENLIST_MEILISEARCH_HOST` / `_API_KEY` / `_INDEX` | 覆盖 `meilisearch.*`；`search_index=meilisearch` 时作为 Meilisearch 后端连接配置 |
 | `OPENLIST_SCHEME_ADDR` / `_HTTP_PORT` / `_HTTPS_PORT` / `_FORCE_HTTPS` / `_CERT_FILE` / `_KEY_FILE` / `_UNIX_FILE` / `_UNIX_FILE_PERM` / `_ENABLE_H2C` / `_ENABLE_H3` | 覆盖 `scheme.*`（PHP 版内置服务器实际只使用端口/HTTPS 推导，其余保存兼容） |
 | `OPENLIST_TEMP_DIR` / `OPENLIST_BLEVE_DIR` | 覆盖 `temp_dir`、`bleve_dir` |
 | `OPENLIST_LOG_ENABLE` / `_NAME` / `_MAX_SIZE` / `_MAX_BACKUPS` / `_MAX_AGE` / `_COMPRESS` / `_FILTER_ENABLE` | 覆盖 `log.*`（见下方日志配置） |

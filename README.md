@@ -58,7 +58,7 @@ php bin/emby_ws_server.php --data=/path/data --listen=127.0.0.1:8097  # Emby Web
 | 种子 / Torrent | `.torrent`/OSS/CAS 解析生成互转、seed 诊断/更新、quick_save、transit_path、同源 SSRF 校验、云盘秒传、后台 `seed_generate`/`seed_save` |
 | 媒体 | 轻量媒体库、Emby `/@emby` 与 Subsonic `/@rest` 兼容子集、STRM 生成、NFO/ID3/EXIF 读取、TMDB/书籍刮削、封面上传/代理/缩略图、图片自动缩略图与封面存储模式（base64/runtime/local/samedir）、专辑/艺术家/批注/播放进度/收藏 |
 | 在线转码 | HLS/MP4/DASH + 远程 pull worker + 本地 `bin/transcode_worker.php`；HLS 分 chunk 并发、seek hint 优先、预取、LRU 淘汰与空闲回收 |
-| 后台任务与索引 | `x_php_tasks` + `bin/worker.php`（upload/copy/move/decompress/offline_download/seed_*）；SQLite FTS5 索引 + `bin/indexer.php`；`auto_update_index` + `handle_hook_after_writing` 列表/写入自动更新钩子 |
+| 后台任务与索引 | `x_php_tasks` + `bin/worker.php`（upload/copy/move/decompress/offline_download/seed_*）；SQLite FTS5 索引 + 实际 Meilisearch 后端 + `bin/indexer.php`；`auto_update_index` + `handle_hook_after_writing` 列表/写入自动更新钩子 |
 | 管理增强 | 存储/用户/驱动/设置/元信息管理；驱动交互消息 `message/get|send`、手动递归扫描 `scan/start|stop|progress`（`bin/manual_scan.php`）、`setting/set_115|set_115_open|set_123_pan|set_123_open|set_pikpak|set_thunder|set_thunderx|set_thunder_browser|set_guangyapan` 辅助配置；`config.json` 日志轮转/访问过滤与完整 `OPENLIST_*` 环境变量映射 |
 | 缓存与负载均衡 | 目录缓存、链接缓存（`link_cache_ttl`，默认关闭；按 `LinkCacheMode` 区分 proxy/redirect、IP、UA，含 Alias/AList/OpenList Auto resolver）、下载/上传限速（含 `fs/put`、`fs/form`、分片 chunk）、并发连接槽、`.balance` 多存储轮询（持久化计数器，跨请求生效） |
 
@@ -91,9 +91,10 @@ php tests/archive_external_smoke.php   # RAR/7z 外部工具解压（26 项，fa
 php tests/index_auto_update_smoke.php  # 索引自动更新钩子（20 项）
 php tests/strm_sign_smoke.php          # Strm withSign 链接签名（8 项）
 php tests/media_thumb_smoke.php        # 媒体缩略图/封面存储模式（21 项）
+php tests/meilisearch_smoke.php        # Meilisearch 实际搜索后端（27 项）
 ```
 
-完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1743** 项断言）见 [docs/testing.md](docs/testing.md)。
+完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1770** 项断言）见 [docs/testing.md](docs/testing.md)。
 
 ---
 

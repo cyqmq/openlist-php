@@ -108,6 +108,13 @@ final class IndexService
         if ($this->isRunning()) {
             throw new ApiException('index is running', 400);
         }
+        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
+            (new MeilisearchService($this->app))->ensureIndex();
+            $this->writeProgress(['obj_count' => 0, 'is_done' => false, 'last_done_time' => null, 'error' => '']);
+            @unlink($this->stopFile());
+            $this->spawn('build', ['/'], (int) $this->app->settings->getInt('max_index_depth', 20));
+            return;
+        }
         $this->ensureTable();
         try {
             $this->app->store->pdo()->exec('DELETE FROM ' . $this->table());
@@ -137,7 +144,11 @@ final class IndexService
         if ($clean === []) {
             throw new ApiException('paths is required', 400);
         }
-        $this->ensureTable();
+        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
+            (new MeilisearchService($this->app))->ensureIndex();
+        } else {
+            $this->ensureTable();
+        }
         $progress = $this->progress();
         $this->writeProgress(['obj_count' => $progress['obj_count'], 'is_done' => false, 'last_done_time' => $progress['last_done_time'], 'error' => '']);
         @unlink($this->stopFile());
@@ -157,6 +168,15 @@ final class IndexService
     {
         if ($this->isRunning()) {
             throw new ApiException('index is running', 400);
+        }
+        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
+            try {
+                (new MeilisearchService($this->app))->clearAll();
+            } catch (\Throwable $e) {
+                throw new ApiException($e->getMessage(), 500);
+            }
+            $this->writeProgress(['obj_count' => 0, 'is_done' => true, 'last_done_time' => null, 'error' => '']);
+            return;
         }
         $this->ensureTable();
         try {
@@ -209,20 +229,38 @@ final class IndexService
             fclose($fp);
             return;
         }
-        $this->ensureTable();
+        $meili = null;
+        $backend = $this->app->settings->get('search_index', 'none');
+        if ($backend === 'meilisearch') {
+            $meili = new MeilisearchService($this->app);
+        } else {
+            $this->ensureTable();
+        }
         $count = 0;
         $stopped = false;
         $error = '';
         try {
+            if ($meili !== null) {
+                $meili->ensureIndex();
+            }
             $progress = $this->progress();
             $count = max(0, $progress['obj_count']);
             if ($mode === 'build') {
-                $this->app->store->pdo()->exec('DELETE FROM ' . $this->table());
+                if ($meili !== null) {
+                    $meili->clearAll();
+                } else {
+                    $this->app->store->pdo()->exec('DELETE FROM ' . $this->table());
+                }
                 $count = 0;
                 $paths = ['/'];
             } else {
                 foreach ($paths as $p) {
-                    $this->deleteNodesUnder(Path::fixAndClean($p));
+                    $clean = Path::fixAndClean($p);
+                    if ($meili !== null) {
+                        $meili->deletePrefix($clean);
+                    } else {
+                        $this->deleteNodesUnder($clean);
+                    }
                 }
             }
             $this->writeProgress(['obj_count' => $count, 'is_done' => false, 'last_done_time' => null, 'error' => '']);
@@ -234,15 +272,34 @@ final class IndexService
                 }
             }
             $lastUpdate = microtime(true);
-            foreach ($paths as $p) {
-                $p = Path::fixAndClean($p);
-                if (!is_dir($p) && !$this->looksLikeDir($p)) {
-                    // still try: rawList will throw for files
+            if ($meili !== null) {
+                $docs = [];
+                $flush = static function () use (&$docs, $meili): void {
+                    if ($docs !== []) {
+                        $meili->addDocuments($docs);
+                        $docs = [];
+                    }
+                };
+                foreach ($paths as $p) {
+                    $p = Path::fixAndClean($p);
+                    $ok = $this->collectMeiliPath($p, 0, $maxDepth, $ignore, $docs, $count, $lastUpdate, $flush);
+                    if (!$ok) {
+                        $stopped = true;
+                        break;
+                    }
                 }
-                $ok = $this->indexPath($p, 0, $maxDepth, $ignore, $count, $lastUpdate);
-                if (!$ok) {
-                    $stopped = true;
-                    break;
+                $flush();
+            } else {
+                foreach ($paths as $p) {
+                    $p = Path::fixAndClean($p);
+                    if (!is_dir($p) && !$this->looksLikeDir($p)) {
+                        // still try: rawList will throw for files
+                    }
+                    $ok = $this->indexPath($p, 0, $maxDepth, $ignore, $count, $lastUpdate);
+                    if (!$ok) {
+                        $stopped = true;
+                        break;
+                    }
                 }
             }
         } catch (\Throwable $e) {
@@ -258,6 +315,55 @@ final class IndexService
             @flock($fp, LOCK_UN);
             fclose($fp);
         }
+    }
+
+    /** @param array<int,string> $ignore @param array<int,array<string,mixed>> $docs */
+    private function collectMeiliPath(
+        string $dirPath,
+        int $depth,
+        int $maxDepth,
+        array $ignore,
+        array &$docs,
+        int &$count,
+        float &$lastUpdate,
+        callable $flush
+    ): bool {
+        if (file_exists($this->stopFile())) {
+            return false;
+        }
+        try {
+            $objs = $this->app->fs->rawList($dirPath, false, true);
+        } catch (\Throwable) {
+            return true;
+        }
+        foreach ($objs as $obj) {
+            $childPath = Path::join($dirPath, $obj->name);
+            $ignored = false;
+            foreach ($ignore as $ig) {
+                if ($childPath === $ig || Path::isSubPath($ig, $childPath)) {
+                    $ignored = true;
+                    break;
+                }
+            }
+            if ($ignored) {
+                continue;
+            }
+            $docs[] = MeilisearchService::makeDocument($dirPath, $obj->name, $obj->isDir, $obj->isDir ? 0 : (int) $obj->size);
+            $count++;
+            if (count($docs) >= 500) {
+                $flush();
+            }
+            if ($obj->isDir && $depth + 1 < $maxDepth && file_exists($this->stopFile()) === false) {
+                if (!$this->collectMeiliPath($childPath, $depth + 1, $maxDepth, $ignore, $docs, $count, $lastUpdate, $flush)) {
+                    return false;
+                }
+            }
+            if (microtime(true) - $lastUpdate > 0.5) {
+                $this->writeProgress(['obj_count' => $count, 'is_done' => false, 'last_done_time' => null, 'error' => '']);
+                $lastUpdate = microtime(true);
+            }
+        }
+        return true;
     }
 
     private function looksLikeDir(string $path): bool
@@ -334,6 +440,9 @@ final class IndexService
      */
     public function search(array $user, string $reqParent, string $keywords, int $scope, int $page, int $perPage, string $password): array
     {
+        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
+            return $this->searchMeilisearch($user, $reqParent, $keywords, $scope, $page, $perPage, $password);
+        }
         $this->ensureTable();
         $terms = preg_split('/\s+/u', trim($keywords), -1, PREG_SPLIT_NO_EMPTY) ?: [];
         if ($terms === []) {
@@ -391,6 +500,49 @@ final class IndexService
                 'name' => $name,
                 'is_dir' => $isDir,
                 'size' => (int) $row['size'],
+            ];
+        }
+        usort($matched, static fn (array $a, array $b): int => strcmp($a['name'], $b['name']));
+        $total = count($matched);
+        $start = ($page - 1) * $perPage;
+        $slice = $start >= $total ? [] : array_slice($matched, $start, $perPage);
+        return [$slice, $total];
+    }
+
+    /**
+     * @param array<string,mixed> $user
+     * @return array{0:array<int,array<string,mixed>>,1:int}
+     */
+    private function searchMeilisearch(array $user, string $reqParent, string $keywords, int $scope, int $page, int $perPage, string $password): array
+    {
+        if (trim($keywords) === '') {
+            return [[], 0];
+        }
+        $reqParent = Path::fixAndClean($reqParent);
+        try {
+            [$nodes] = (new MeilisearchService($this->app))->search($keywords, $reqParent, $scope, 1, 5000);
+        } catch (\Throwable $e) {
+            throw new ApiException('search index query failed: ' . $e->getMessage(), 500);
+        }
+        $matched = [];
+        foreach ($nodes as $node) {
+            $nodeParent = (string) ($node['parent'] ?? '/');
+            $name = (string) ($node['name'] ?? '');
+            $isDir = (bool) ($node['is_dir'] ?? false);
+            if (!Path::isSubPath($reqParent, $nodeParent)) {
+                continue;
+            }
+            $nodePath = Path::join($nodeParent, $name);
+            $metaPath = $isDir ? $nodePath : $nodeParent;
+            $meta = $this->app->fs->nearestMeta($metaPath);
+            if (!Policy::canAccess($user, $meta, $nodePath, $password)) {
+                continue;
+            }
+            $matched[] = [
+                'parent' => $nodeParent,
+                'name' => $name,
+                'is_dir' => $isDir,
+                'size' => (int) ($node['size'] ?? 0),
             ];
         }
         usort($matched, static fn (array $a, array $b): int => strcmp($a['name'], $b['name']));
