@@ -156,6 +156,28 @@ final class AliasDriver extends AbstractDriver
     // Read operations
     // ------------------------------------------------------------------
 
+    /** Port of Alias ResolveLinkCacheMode: delegate to the first resolved backend. */
+    public function resolveLinkCacheMode(string $path): int
+    {
+        if ($this->fs === null) {
+            return 0;
+        }
+        [$targets, $sub] = $this->resolve($path);
+        foreach ($targets as $target) {
+            try {
+                $virtual = $this->targetPath($target, $sub);
+                [$driver, $actual, $storage] = $this->fs->resolve($virtual);
+                if ($driver === $this) {
+                    continue;
+                }
+                return Fs::linkCacheModeFor($storage, $driver, $actual);
+            } catch (\Throwable) {
+                continue;
+            }
+        }
+        return 0;
+    }
+
     public function list(string $dir): array
     {
         $dir = Path::fixAndClean('/' . $dir);

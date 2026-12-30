@@ -414,7 +414,12 @@ final class WebDavController
             [, , $storage] = $this->app->fs->resolve($virtual);
             $policy = (string) ($storage['webdav_policy'] ?? '');
             if ($policy === '302_redirect') {
-                [$link] = $this->app->fs->rawLink($virtual, ['redirect' => true]);
+                [$link] = $this->app->fs->rawLink($virtual, [
+                    'redirect' => true,
+                    'ip' => $request->clientIp(),
+                    'user_agent' => $request->header('user-agent'),
+                    'header' => $request->headers,
+                ]);
                 if (($link['kind'] ?? '') === 'remote' && (string) ($link['url'] ?? '') !== '') {
                     return Response::redirect((string) $link['url'], 302);
                 }
@@ -427,7 +432,13 @@ final class WebDavController
         } catch (\Throwable) {
         }
         try {
-            [$link] = $this->app->fs->rawLink($virtual, ['type' => '', 'header' => [], 'redirect' => false, 'ip' => $request->clientIp()]);
+            [$link] = $this->app->fs->rawLink($virtual, [
+                'type' => '',
+                'header' => $request->headers,
+                'redirect' => false,
+                'ip' => $request->clientIp(),
+                'user_agent' => $request->header('user-agent'),
+            ]);
         } catch (\Throwable $e) {
             return $this->status($this->errorStatus($e));
         }

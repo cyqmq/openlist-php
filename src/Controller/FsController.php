@@ -223,7 +223,12 @@ final class FsController
         if (!$obj->isDir && $storage !== null) {
             $link = null;
             try {
-                [$link] = $this->app->fs->rawLink($reqPath, ['redirect' => true]);
+                [$link] = $this->app->fs->rawLink($reqPath, [
+                    'redirect' => true,
+                    'ip' => $request->clientIp(),
+                    'user_agent' => $request->header('user-agent'),
+                    'header' => $request->headers,
+                ]);
             } catch (\Throwable $e) {
                 $this->fail($e->getMessage(), 500);
             }
@@ -728,7 +733,12 @@ final class FsController
             ]);
         }
         try {
-            [$link] = $this->app->fs->rawLink($rawPath, ['redirect' => true]);
+            [$link] = $this->app->fs->rawLink($rawPath, [
+                'redirect' => true,
+                'ip' => $request->clientIp(),
+                'user_agent' => $request->header('user-agent'),
+                'header' => $request->headers,
+            ]);
         } catch (\Throwable $e) {
             $this->fail($e->getMessage(), 500);
         }

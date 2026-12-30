@@ -60,7 +60,12 @@ final class DownController
         }
         $link = null;
         try {
-            [$link] = $this->app->fs->rawLink($path, ['type' => (string) ($request->query['type'] ?? '')]);
+            [$link] = $this->app->fs->rawLink($path, [
+                'type' => (string) ($request->query['type'] ?? ''),
+                'ip' => $request->clientIp(),
+                'user_agent' => $request->header('user-agent'),
+                'header' => $request->headers,
+            ]);
         } catch (\Throwable $e) {
             return Response::htmlError($e->getMessage(), 500);
         }
@@ -162,7 +167,12 @@ final class DownController
 
     private function proxy(Request $request, string $path, array $storage): Response
     {
-        $args = ['type' => (string) ($request->query['type'] ?? '')];
+        $args = [
+            'type' => (string) ($request->query['type'] ?? ''),
+            'ip' => $request->clientIp(),
+            'user_agent' => $request->header('user-agent'),
+            'header' => $request->headers,
+        ];
         try {
             [$link, $obj] = $this->app->fs->rawLink($path, $args);
         } catch (\Throwable $e) {
@@ -454,14 +464,25 @@ final class DownController
         $forceProxy = $this->app->settings->getBool('share_force_proxy');
         if ($forceProxy || $this->shouldProxy($storage, Path::base($unwrap))) {
             try {
-                [$link, $obj] = $this->app->fs->rawLink($unwrap, ['type' => (string) ($request->query['type'] ?? '')]);
+                [$link, $obj] = $this->app->fs->rawLink($unwrap, [
+                'type' => (string) ($request->query['type'] ?? ''),
+                'ip' => $request->clientIp(),
+                'user_agent' => $request->header('user-agent'),
+                'header' => $request->headers,
+            ]);
             } catch (\Throwable $e) {
                 return Response::htmlError('failed get sharing link', 500);
             }
             return $this->serveLink($request, $link, Path::base($unwrap), !empty($storage['proxy_range']));
         }
         try {
-            [$link] = $this->app->fs->rawLink($unwrap, ['redirect' => true, 'type' => (string) ($request->query['type'] ?? '')]);
+            [$link] = $this->app->fs->rawLink($unwrap, [
+                'redirect' => true,
+                'type' => (string) ($request->query['type'] ?? ''),
+                'ip' => $request->clientIp(),
+                'user_agent' => $request->header('user-agent'),
+                'header' => $request->headers,
+            ]);
         } catch (\Throwable $e) {
             return Response::htmlError('failed get sharing link', 500);
         }

@@ -54,6 +54,19 @@ class AlistV3Driver extends AbstractDriver
         return in_array(strtolower((string) $v), ['1', 'true', 'yes', 'on'], true);
     }
 
+    /** Port of AList V3 / OpenList ResolveLinkCacheMode. */
+    public function resolveLinkCacheMode(string $path): int
+    {
+        $mode = 0;
+        if ($this->passIp) {
+            $mode |= 1; // LinkCacheIP
+        }
+        if ($this->passUa) {
+            $mode |= 2; // LinkCacheUA
+        }
+        return $mode;
+    }
+
     public function init(array $storage): void
     {
         parent::init($storage);

@@ -837,7 +837,12 @@ final class McpController
             return '';
         }
         $link = null;
-        [$link] = $this->app->fs->rawLink($reqPath, ['redirect' => true]);
+        [$link] = $this->app->fs->rawLink($reqPath, [
+            'redirect' => true,
+            'ip' => $request->clientIp(),
+            'user_agent' => $request->header('user-agent'),
+            'header' => $request->headers,
+        ]);
         $kind = (string) ($link['kind'] ?? '');
         $hasHeaders = !empty($link['headers']);
         if ($this->mustProxy($storage) || !empty($storage['web_proxy']) || $kind === 'local' || ($kind === 'remote' && $hasHeaders) || (string) ($link['url'] ?? '') === '') {
@@ -968,7 +973,13 @@ final class McpController
             return ['result' => $resp];
         }
         try {
-            [$link] = $this->app->fs->rawLink($reqPath, ['type' => $type, 'redirect' => true]);
+            [$link] = $this->app->fs->rawLink($reqPath, [
+                'type' => $type,
+                'redirect' => true,
+                'ip' => $request->clientIp(),
+                'user_agent' => $request->header('user-agent'),
+                'header' => $request->headers,
+            ]);
         } catch (\Throwable $e) {
             return ['error' => $e->getMessage()];
         }

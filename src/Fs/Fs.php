@@ -460,6 +460,52 @@ final class Fs
         }
     }
 
+    /** Resolve effective LinkCacheMode flags for a driver/path (Go LinkCacheMode). */
+    public static function linkCacheModeFor(array $storage, DriverInterface $driver, string $actual): int
+    {
+        $name = (string) ($storage['driver'] ?? '');
+        $mode = 0;
+        if ($name !== '') {
+            try {
+                $mode = (int) (\OpenList\Driver\DriverMeta::info($name)['config']['link_cache_mode'] ?? 0);
+            } catch (\Throwable) {
+                $mode = 0;
+            }
+        }
+        if ($mode === -1 && method_exists($driver, 'resolveLinkCacheMode')) {
+            $mode = (int) $driver->resolveLinkCacheMode($actual);
+        }
+        return $mode;
+    }
+
+    /**
+     * Type/identity part of the link cache key, mirroring Go op.Link:
+     * "proxy|redirect / type [/ ip] [/ user-agent]" based on LinkCacheMode flags.
+     *
+     * @param array<string,mixed> $args
+     */
+    public static function linkCacheTypeKey(int $mode, array $args): string
+    {
+        $type = (string) ($args['type'] ?? '');
+        $key = !empty($args['redirect']) ? 'redirect/' . $type : 'proxy/' . $type;
+        if (($mode & 1) !== 0) { // LinkCacheIP
+            $key .= '/' . (string) ($args['ip'] ?? '');
+        }
+        if (($mode & 2) !== 0) { // LinkCacheUA
+            $ua = (string) ($args['user_agent'] ?? '');
+            if ($ua === '' && !empty($args['header']) && is_array($args['header'])) {
+                foreach ($args['header'] as $hk => $hv) {
+                    if (strcasecmp((string) $hk, 'user-agent') === 0) {
+                        $ua = is_array($hv) ? implode(', ', $hv) : (string) $hv;
+                        break;
+                    }
+                }
+            }
+            $key .= '/' . $ua;
+        }
+        return $key;
+    }
+
     /**
      * @param array<string,mixed> $args
      * @return array{0:array<string,mixed>,1:Obj,2:array<string,mixed>} link, file obj, storage
@@ -473,8 +519,9 @@ final class Fs
             $ttl = (int) $this->settings->getInt('link_cache_ttl', 0);
             $cacheKey = null;
             if ($ttl > 0 && empty($args['no_cache']) && empty($args['refresh'])) {
-                $keyArgs = $args;
-                $cacheKey = 'link|' . (int) $storage['id'] . '|' . $actual . '|' . json_encode($keyArgs);
+                $mode = self::linkCacheModeFor($storage, $driver, $actual);
+                $typeKey = self::linkCacheTypeKey($mode, $args);
+                $cacheKey = 'link|' . (int) $storage['id'] . '|' . $actual . '|' . $typeKey;
                 $cached = \OpenList\Support\LinkCache::get($this->config->dataDir, $cacheKey);
                 if ($cached !== null && is_array($cached['link'] ?? null) && is_array($cached['obj'] ?? null)) {
                     $obj = new Obj();
