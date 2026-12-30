@@ -6,6 +6,7 @@ namespace OpenList\Protocol;
 
 use OpenList\App;
 use OpenList\Auth\Users;
+use OpenList\Driver\LocalDriver;
 use OpenList\Fs\Obj;
 use OpenList\Fs\Policy;
 use OpenList\Support\Log;
@@ -56,11 +57,79 @@ final class FtpServer
     private string $type = 'I';
     private bool $quit = false;
 
-    public function __construct(App $app, string $listen = '127.0.0.1:2121', string $publicHost = '')
+    // ---- optional features configured at startup ----
+    private int $pasvPortMin = 0;
+    private int $pasvPortMax = 0;
+    private int $loginMaxFailures = 10;
+    private int $loginWindow = 300;
+    private int $loginLockout = 300;
+    private string $tlsCertFile = '';
+    private string $tlsKeyFile = '';
+
+    // ---- per-connection security state ----
+    private bool $controlTls = false;
+    private bool $pbszDone = false;
+    private bool $protPrivate = false;
+    private string $hashAlg = 'SHA-256';
+
+    /**
+     * @param array<string,mixed> $options Optional keys: pasv_ports ("MIN-MAX"),
+     *        login_max_failures, login_window, login_lockout, tls_cert, tls_key.
+     */
+    public function __construct(App $app, string $listen = '127.0.0.1:2121', string $publicHost = '', array $options = [])
     {
         $this->app = $app;
         $this->listen = $listen !== '' ? $listen : '127.0.0.1:2121';
         $this->publicHost = trim($publicHost);
+
+        $pasvPorts = (string) ($options['pasv_ports'] ?? getenv('OPENLIST_FTP_PASV_PORTS') ?: '');
+        if ($pasvPorts === '' && getenv('OPENLIST_FTP_PASV_PORT_MIN') !== false && getenv('OPENLIST_FTP_PASV_PORT_MAX') !== false) {
+            $pasvPorts = trim((string) getenv('OPENLIST_FTP_PASV_PORT_MIN')) . '-' . trim((string) getenv('OPENLIST_FTP_PASV_PORT_MAX'));
+        }
+        if ($pasvPorts !== '' && preg_match('/^\s*(\d+)\s*-\s*(\d+)\s*$/', $pasvPorts, $m)) {
+            $lo = (int) $m[1];
+            $hi = (int) $m[2];
+            if ($lo >= 1 && $hi <= 65535 && $lo <= $hi) {
+                $this->pasvPortMin = $lo;
+                $this->pasvPortMax = $hi;
+            }
+        }
+        $maxFailures = $options['login_max_failures'] ?? getenv('OPENLIST_FTP_LOGIN_MAX_FAILURES');
+        if ($maxFailures !== false && $maxFailures !== null && $maxFailures !== '') {
+            $this->loginMaxFailures = max(0, (int) $maxFailures);
+        }
+        $window = $options['login_window'] ?? getenv('OPENLIST_FTP_LOGIN_WINDOW');
+        if ($window !== false && $window !== null && $window !== '') {
+            $this->loginWindow = max(1, (int) $window);
+        }
+        $lockout = $options['login_lockout'] ?? getenv('OPENLIST_FTP_LOGIN_LOCKOUT');
+        if ($lockout !== false && $lockout !== null && $lockout !== '') {
+            $this->loginLockout = max(1, (int) $lockout);
+        }
+        $this->tlsCertFile = trim((string) ($options['tls_cert'] ?? getenv('OPENLIST_FTP_TLS_CERT') ?: ''));
+        $this->tlsKeyFile = trim((string) ($options['tls_key'] ?? getenv('OPENLIST_FTP_TLS_KEY') ?: ''));
+        if ($this->tlsCertFile !== '' && $this->tlsKeyFile === '') {
+            $this->tlsKeyFile = $this->tlsCertFile;
+        } elseif ($this->tlsKeyFile !== '' && $this->tlsCertFile === '') {
+            $this->tlsCertFile = $this->tlsKeyFile;
+        }
+    }
+
+    private function tlsEnabled(): bool
+    {
+        return $this->tlsCertFile !== '' && $this->tlsKeyFile !== '' && is_file($this->tlsCertFile) && is_file($this->tlsKeyFile);
+    }
+
+    /** @return array<string,mixed> */
+    private function tlsServerOptions(): array
+    {
+        return [
+            'local_cert' => $this->tlsCertFile,
+            'local_pk' => $this->tlsKeyFile,
+            'allow_self_signed' => true,
+            'verify_peer' => false,
+            'verify_peer_name' => false,
+        ];
     }
 
     /** Parse HOST:PORT into [host, port]. */
@@ -218,6 +287,10 @@ final class FtpServer
         $this->rnfrFtp = null;
         $this->type = 'I';
         $this->quit = false;
+        $this->controlTls = false;
+        $this->pbszDone = false;
+        $this->protPrivate = false;
+        $this->hashAlg = 'SHA-256';
     }
 
     private static function extractHost(string $name): string
@@ -379,16 +452,26 @@ final class FtpServer
                 $this->reply(215, 'UNIX Type: L8');
                 break;
             case 'FEAT':
-                $this->sendMultiline(211, 'Features:', [
+                $features = [
                     ' UTF8',
                     ' EPSV',
                     ' PASV',
+                    ' EPRT',
                     ' SIZE',
                     ' MDTM',
+                    ' MFMT',
                     ' REST STREAM',
                     ' MLSD',
+                    ' MLST type*;size*;modify*;perm*;',
                     ' TVFS',
-                ], 'End');
+                    ' HASH SHA-256*;SHA-1;MD5;SHA-512',
+                ];
+                if ($this->tlsEnabled()) {
+                    $features[] = ' AUTH TLS';
+                    $features[] = ' PBSZ';
+                    $features[] = ' PROT';
+                }
+                $this->sendMultiline(211, 'Features:', $features, 'End');
                 break;
             case 'OPTS':
                 $this->cmdOpts(trim($arg));
@@ -431,6 +514,9 @@ final class FtpServer
             case 'PORT':
                 $this->cmdPort(trim($arg));
                 break;
+            case 'EPRT':
+                $this->cmdEprt(trim($arg));
+                break;
             case 'LIST':
                 $this->cmdList($arg, 'list');
                 break;
@@ -439,6 +525,15 @@ final class FtpServer
                 break;
             case 'MLSD':
                 $this->cmdList($arg, 'mlsd');
+                break;
+            case 'MLST':
+                $this->cmdMlst(trim($arg));
+                break;
+            case 'MFMT':
+                $this->cmdMfmt(trim($arg));
+                break;
+            case 'HASH':
+                $this->cmdHash(trim($arg));
                 break;
             case 'SIZE':
                 $this->cmdSize(trim($arg));
@@ -484,9 +579,9 @@ final class FtpServer
             case 'HELP':
                 $this->sendMultiline(214, 'The following commands are recognized:', [
                     ' USER PASS QUIT NOOP SYST FEAT OPTS TYPE MODE STRU',
-                    ' PWD CWD CDUP PASV EPSV PORT LIST NLST MLSD SIZE MDTM',
-                    ' RETR STOR APPE REST DELE RMD MKD RNFR RNTO ABOR STAT',
-                    ' HELP SITE',
+                    ' PWD CWD CDUP PASV EPSV PORT EPRT LIST NLST MLSD MLST',
+                    ' SIZE MDTM MFMT HASH RETR STOR APPE REST DELE RMD MKD',
+                    ' RNFR RNTO ABOR STAT HELP SITE AUTH PBSZ PROT',
                 ], 'Help OK.');
                 break;
             case 'SITE':
@@ -509,14 +604,13 @@ final class FtpServer
                 $this->reply(220, 'Service ready for new user.');
                 break;
             case 'AUTH':
-            case 'PBSZ':
-            case 'PROT':
-                $this->reply(502, 'TLS is not supported.');
+                $this->cmdAuth(trim($arg));
                 break;
-            case 'MLST':
-            case 'MFMT':
-            case 'EPRT':
-                $this->reply(502, 'Command not implemented.');
+            case 'PBSZ':
+                $this->cmdPbsz(trim($arg));
+                break;
+            case 'PROT':
+                $this->cmdProt(trim($arg));
                 break;
             default:
                 $this->reply(502, 'Command not implemented.');
@@ -556,14 +650,20 @@ final class FtpServer
         }
         $name = $this->pendingUser;
         $this->pendingUser = null;
+        if ($this->loginThrottleBlocked($this->peerIp)) {
+            $this->reply(421, 'Too many failed login attempts, try again later.');
+            return;
+        }
         $lower = strtolower($name);
         if ($lower === 'anonymous' || $lower === 'guest') {
             $guest = $this->app->store->userByRole(Users::ROLE_GUEST);
             if ($guest === null) {
+                $this->loginThrottleFail($this->peerIp);
                 $this->reply(530, 'user is not allowed to access via FTP.');
                 return;
             }
             if (!empty($guest['disabled']) || !Users::can($guest, 10)) {
+                $this->loginThrottleFail($this->peerIp);
                 $this->reply(530, 'user is not allowed to access via FTP.');
                 return;
             }
@@ -573,10 +673,12 @@ final class FtpServer
         } else {
             $found = $this->app->store->userByName($name);
             if ($found === null || !Users::validateRawPassword($found, $pass)) {
+                $this->loginThrottleFail($this->peerIp);
                 $this->reply(530, 'Login incorrect.');
                 return;
             }
             if (!empty($found['disabled']) || !Users::can($found, 10)) {
+                $this->loginThrottleFail($this->peerIp);
                 $this->reply(530, 'user is not allowed to access via FTP.');
                 return;
             }
@@ -584,11 +686,133 @@ final class FtpServer
             $this->isGuest = Users::isGuest($user);
             $this->metaPass = '';
         }
+        $this->loginThrottleClear($this->peerIp);
         $this->user = $user;
         $this->cwd = '/';
         $this->restOffset = 0;
         $this->rnfrFtp = null;
         $this->reply(230, 'User logged in, proceed.');
+    }
+
+    private function throttleFile(): string
+    {
+        return $this->app->config->dataDir . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . 'ftp_login_throttle.json';
+    }
+
+    /**
+     * Read-modify-write the shared login throttle state under an exclusive lock.
+     *
+     * @param callable(array<string,mixed>):mixed $fn
+     */
+    private function withThrottleState(callable $fn): mixed
+    {
+        if ($this->loginMaxFailures <= 0 || $this->peerIp === '') {
+            return null;
+        }
+        $file = $this->throttleFile();
+        $dir = dirname($file);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0777, true);
+        }
+        $fh = @fopen($file, 'c+');
+        if ($fh === false) {
+            return null;
+        }
+        try {
+            if (!@flock($fh, LOCK_EX)) {
+                return null;
+            }
+            rewind($fh);
+            $raw = stream_get_contents($fh);
+            $state = is_string($raw) && $raw !== '' ? json_decode($raw, true) : [];
+            if (!is_array($state)) {
+                $state = [];
+            }
+            $ips = isset($state['ips']) && is_array($state['ips']) ? $state['ips'] : [];
+            $now = time();
+            $window = $this->loginWindow;
+            foreach ($ips as $ip => $entry) {
+                if (!is_array($entry)) {
+                    unset($ips[$ip]);
+                    continue;
+                }
+                $blocked = (int) ($entry['blocked_until'] ?? 0);
+                $fails = array_values(array_filter(
+                    (array) ($entry['failures'] ?? []),
+                    static fn ($t): bool => is_numeric($t) && (int) $t >= $now - $window
+                ));
+                if ($blocked <= $now && $fails === []) {
+                    unset($ips[$ip]);
+                    continue;
+                }
+                $ips[$ip] = ['failures' => $fails, 'blocked_until' => $blocked];
+            }
+            if (count($ips) > 10000) {
+                $ips = array_slice($ips, -5000, null, true);
+            }
+            $result = $fn(['now' => $now, 'ips' => $ips]);
+            $newIps = $result['ips'] ?? $ips;
+            $payload = json_encode(['ips' => $newIps], JSON_UNESCAPED_SLASHES);
+            if (is_string($payload)) {
+                rewind($fh);
+                ftruncate($fh, 0);
+                fwrite($fh, $payload);
+                fflush($fh);
+            }
+            return $result['value'] ?? null;
+        } finally {
+            @flock($fh, LOCK_UN);
+            @fclose($fh);
+        }
+    }
+
+    private function loginThrottleBlocked(string $ip): bool
+    {
+        if ($ip === '' || $this->loginMaxFailures <= 0) {
+            return false;
+        }
+        $blocked = $this->withThrottleState(static function (array $state) use ($ip): array {
+            $entry = $state['ips'][$ip] ?? null;
+            $isBlocked = is_array($entry) && (int) ($entry['blocked_until'] ?? 0) > $state['now'];
+            return ['ips' => $state['ips'], 'value' => $isBlocked];
+        });
+        return $blocked === true;
+    }
+
+    private function loginThrottleFail(string $ip): void
+    {
+        if ($ip === '' || $this->loginMaxFailures <= 0) {
+            return;
+        }
+        $this->withThrottleState(function (array $state) use ($ip): array {
+            $ips = $state['ips'];
+            $now = $state['now'];
+            $window = $this->loginWindow;
+            $entry = is_array($ips[$ip] ?? null) ? $ips[$ip] : ['failures' => [], 'blocked_until' => 0];
+            $fails = array_values(array_filter(
+                (array) ($entry['failures'] ?? []),
+                static fn ($t): bool => is_numeric($t) && (int) $t >= $now - $window
+            ));
+            $fails[] = $now;
+            if (count($fails) >= $this->loginMaxFailures) {
+                $ips[$ip] = ['failures' => [], 'blocked_until' => $now + $this->loginLockout];
+            } else {
+                $ips[$ip] = ['failures' => $fails, 'blocked_until' => 0];
+            }
+            return ['ips' => $ips];
+        });
+    }
+
+    private function loginThrottleClear(string $ip): void
+    {
+        if ($ip === '' || $this->loginMaxFailures <= 0) {
+            return;
+        }
+        $this->withThrottleState(static function (array $state) use ($ip): array {
+            $ips = $state['ips'];
+            unset($ips[$ip]);
+            return ['ips' => $ips];
+        });
     }
 
     private function cmdOpts(string $arg): void
@@ -598,7 +822,96 @@ final class FtpServer
             $this->reply(200, 'Always in UTF8 mode.');
             return;
         }
+        if ($upper === 'HASH') {
+            $this->reply(200, $this->hashAlg);
+            return;
+        }
+        if (str_starts_with($upper, 'HASH ')) {
+            $algo = self::normalizeHashAlgo(substr($arg, 5));
+            if ($algo === null) {
+                $this->reply(501, 'Hash algorithm not supported.');
+                return;
+            }
+            $this->hashAlg = $algo;
+            $this->reply(200, $algo);
+            return;
+        }
+        if ($upper === 'MLST' || str_starts_with($upper, 'MLST ')) {
+            $this->reply(200, 'MLST OPTS type;size;modify;perm;');
+            return;
+        }
         $this->reply(501, 'Option not understood.');
+    }
+
+    private function cmdAuth(string $arg): void
+    {
+        if (!$this->tlsEnabled()) {
+            $this->reply(502, 'TLS is not supported.');
+            return;
+        }
+        if ($this->controlTls) {
+            $this->reply(503, 'Already using TLS.');
+            return;
+        }
+        if (strtoupper($arg) !== 'TLS') {
+            $this->reply(504, 'Unsupported security mechanism.');
+            return;
+        }
+        if (!$this->send('234 Proceed with TLS negotiation.')) {
+            return;
+        }
+        @stream_context_set_option($this->control, ['ssl' => $this->tlsServerOptions()]);
+        $method = STREAM_CRYPTO_METHOD_TLS_SERVER;
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_2_SERVER') && defined('STREAM_CRYPTO_METHOD_TLSv1_3_SERVER')) {
+            $method = STREAM_CRYPTO_METHOD_TLSv1_2_SERVER;
+        }
+        $ok = @stream_socket_enable_crypto($this->control, true, $method);
+        if ($ok !== true) {
+            $this->quit = true;
+            return;
+        }
+        $this->controlTls = true;
+        $this->pbszDone = false;
+        $this->protPrivate = false;
+        @stream_set_timeout($this->control, 300);
+    }
+
+    private function cmdPbsz(string $arg): void
+    {
+        if (!$this->controlTls) {
+            $this->reply(503, 'PBSZ requires TLS first.');
+            return;
+        }
+        $this->pbszDone = true;
+        $this->reply(200, 'PBSZ=0');
+    }
+
+    private function cmdProt(string $arg): void
+    {
+        if (!$this->controlTls) {
+            $this->reply(503, 'PROT requires TLS first.');
+            return;
+        }
+        if (!$this->pbszDone) {
+            $this->reply(503, 'PBSZ required before PROT.');
+            return;
+        }
+        $level = strtoupper($arg);
+        if ($level === 'P') {
+            $this->protPrivate = true;
+            $this->reply(200, 'Protection level set to Private.');
+            return;
+        }
+        if ($level === 'C') {
+            $this->protPrivate = false;
+            $this->reply(200, 'Protection level set to Clear.');
+            return;
+        }
+        if ($level === 'S' || $level === 'E') {
+            $this->reply(536, 'Protection level not supported.');
+            return;
+        }
+        $this->reply(504, 'Unsupported protection level.');
     }
 
     private function cmdType(string $arg): void
@@ -719,6 +1032,20 @@ final class FtpServer
      */
     private function createPassiveListener(): ?array
     {
+        if ($this->pasvPortMin > 0 && $this->pasvPortMax >= $this->pasvPortMin) {
+            $count = $this->pasvPortMax - $this->pasvPortMin + 1;
+            $attempts = min($count, 50);
+            $start = $this->pasvPortMin + ($count > 1 ? random_int(0, $count - 1) : 0);
+            for ($i = 0; $i < $attempts; $i++) {
+                $port = $this->pasvPortMin + (($start - $this->pasvPortMin + $i) % $count);
+                $srv = @stream_socket_server('tcp://0.0.0.0:' . $port, $errno, $errstr);
+                if ($srv === false) {
+                    continue;
+                }
+                return [$srv, $port];
+            }
+            return null;
+        }
         $srv = @stream_socket_server('tcp://0.0.0.0:0', $errno, $errstr);
         if ($srv === false) {
             return null;
@@ -819,6 +1146,67 @@ final class FtpServer
         $this->reply(200, 'PORT command successful. Consider using PASV.');
     }
 
+    private static function normalizeIp(string $ip): string
+    {
+        $ip = strtolower(trim($ip, "[] \t"));
+        if (str_starts_with($ip, '::ffff:') && filter_var(substr($ip, 7), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            return substr($ip, 7);
+        }
+        return $ip;
+    }
+
+    private function cmdEprt(string $arg): void
+    {
+        if (!$this->requireLogin()) {
+            return;
+        }
+        if (strlen($arg) < 4) {
+            $this->reply(501, 'Syntax error in EPRT parameters.');
+            return;
+        }
+        $delim = $arg[0];
+        if (ctype_alnum($delim) || $delim === ' ') {
+            $this->reply(501, 'Syntax error in EPRT parameters.');
+            return;
+        }
+        $parts = explode($delim, $arg);
+        if (count($parts) !== 5 || $parts[0] !== '' || $parts[4] !== '') {
+            $this->reply(501, 'Syntax error in EPRT parameters.');
+            return;
+        }
+        $af = $parts[1];
+        $host = $parts[2];
+        $portStr = $parts[3];
+        if ($af !== '1' && $af !== '2') {
+            $this->reply(522, 'Network protocol not supported, use (1,2).');
+            return;
+        }
+        if (!preg_match('/^\d{1,5}$/', $portStr)) {
+            $this->reply(501, 'Syntax error in EPRT parameters.');
+            return;
+        }
+        $port = (int) $portStr;
+        if ($port <= 0 || $port > 65535) {
+            $this->reply(501, 'Syntax error in EPRT parameters.');
+            return;
+        }
+        $valid = $af === '1'
+            ? filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+            : filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+        if (!$valid) {
+            $this->reply(501, 'Syntax error in EPRT parameters.');
+            return;
+        }
+        if ($this->peerIp !== '' && self::normalizeIp($host) !== self::normalizeIp($this->peerIp)) {
+            $this->reply(500, 'Illegal EPRT command (address mismatch).');
+            return;
+        }
+        $this->closePasv();
+        $this->activeHost = $host;
+        $this->activePort = $port;
+        $this->reply(200, 'EPRT command successful. Consider using PASV.');
+    }
+
     private function hasDataEndpoint(): bool
     {
         return is_resource($this->pasvServer) || ($this->activeHost !== null && $this->activePort !== null);
@@ -836,6 +1224,7 @@ final class FtpServer
                 throw new \RuntimeException('Failed to establish data connection.');
             }
             @stream_set_timeout($conn, 60);
+            $this->enableDataTls($conn);
             return $conn;
         }
         if ($this->activeHost !== null && $this->activePort !== null) {
@@ -849,9 +1238,29 @@ final class FtpServer
                 throw new \RuntimeException('Failed to establish data connection.');
             }
             @stream_set_timeout($conn, 60);
+            $this->enableDataTls($conn);
             return $conn;
         }
         throw new \RuntimeException('Use PASV or PORT first.');
+    }
+
+    /** @param resource $conn */
+    private function enableDataTls($conn): void
+    {
+        if (!$this->protPrivate || !$this->controlTls) {
+            return;
+        }
+        @stream_context_set_option($conn, ['ssl' => $this->tlsServerOptions()]);
+        $method = STREAM_CRYPTO_METHOD_TLS_SERVER;
+        if (defined('STREAM_CRYPTO_METHOD_TLSv1_2_SERVER') && defined('STREAM_CRYPTO_METHOD_TLSv1_3_SERVER')) {
+            $method = STREAM_CRYPTO_METHOD_TLSv1_2_SERVER;
+        }
+        $ok = @stream_socket_enable_crypto($conn, true, $method);
+        if ($ok !== true) {
+            @fclose($conn);
+            throw new \RuntimeException('TLS negotiation failed on data connection.');
+        }
+        @stream_set_timeout($conn, 60);
     }
 
     // ------------------------------------------------------------------
@@ -1047,6 +1456,208 @@ final class FtpServer
         }
         $mtime = $obj->modified > 0 ? $obj->modified : 0;
         $this->reply(213, gmdate('YmdHis', $mtime));
+    }
+
+    private function cmdMlst(string $arg): void
+    {
+        if (!$this->requireLogin()) {
+            return;
+        }
+        try {
+            $ftp = $this->resolveFtpPath($arg);
+            $reqPath = $this->resolveVirtual($arg);
+            $this->checkAccess($reqPath);
+            $obj = $this->app->fs->rawGet($reqPath);
+        } catch (FtpPermissionDenied) {
+            $this->reply(550, 'Permission denied.');
+            return;
+        } catch (\Throwable $e) {
+            $this->reply(550, 'Could not get file status: ' . $e->getMessage());
+            return;
+        }
+        $name = Path::base($ftp);
+        if ($name === '') {
+            $name = '/';
+        }
+        $line = rtrim(self::formatMlsdLine($obj, $name), "\r\n");
+        $label = $arg !== '' ? $arg : $this->cwd;
+        $this->sendMultiline(250, 'Listing ' . $label, [' ' . $line], 'End.');
+    }
+
+    private function metadataAuth(string $reqPath): void
+    {
+        $user = $this->user;
+        if ($user === null || !Users::can($user, 11)) {
+            throw new FtpPermissionDenied('Permission denied');
+        }
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        if (!Policy::canWrite($user, $meta, $reqPath)) {
+            throw new FtpPermissionDenied('Permission denied');
+        }
+    }
+
+    /** @return array{driver:LocalDriver,actual:string,storage:array<string,mixed>,host:string}|null */
+    private function resolveLocal(string $reqPath): ?array
+    {
+        try {
+            [$driver, $actual, $storage] = $this->app->fs->resolve($reqPath);
+        } catch (\Throwable) {
+            return null;
+        }
+        if (!$driver instanceof LocalDriver) {
+            return null;
+        }
+        return [
+            'driver' => $driver,
+            'actual' => $actual,
+            'storage' => $storage,
+            'host' => $driver->fullPath($actual),
+        ];
+    }
+
+    private function cmdMfmt(string $arg): void
+    {
+        if (!$this->requireLogin()) {
+            return;
+        }
+        $pos = strpos($arg, ' ');
+        if ($pos === false) {
+            $this->reply(501, 'Syntax error in MFMT parameters.');
+            return;
+        }
+        $timeStr = trim(substr($arg, 0, $pos));
+        $path = trim(substr($arg, $pos + 1));
+        if ($path === '' || !preg_match('/^(\d{14})(?:\.\d+)?$/', $timeStr, $m)) {
+            $this->reply(501, 'Syntax error in MFMT parameters.');
+            return;
+        }
+        $dt = \DateTimeImmutable::createFromFormat('!YmdHis', $m[1], new \DateTimeZone('UTC'));
+        if ($dt === false || $dt->format('YmdHis') !== $m[1]) {
+            $this->reply(501, 'Invalid MFMT timestamp.');
+            return;
+        }
+        $mtime = $dt->getTimestamp();
+        try {
+            $reqPath = $this->resolveVirtual($path);
+            $this->checkAccess($reqPath);
+            $this->metadataAuth($reqPath);
+            $this->app->fs->rawGet($reqPath);
+            $local = $this->resolveLocal($reqPath);
+            if ($local === null) {
+                $this->reply(550, 'Modification time is not supported for this storage.');
+                return;
+            }
+            if (!file_exists($local['host']) && !is_link($local['host'])) {
+                $this->reply(550, 'File not found.');
+                return;
+            }
+            if (!@touch($local['host'], $mtime)) {
+                $this->reply(550, 'Could not set modification time.');
+                return;
+            }
+        } catch (FtpPermissionDenied) {
+            $this->reply(550, 'Permission denied.');
+            return;
+        } catch (\Throwable $e) {
+            $this->reply(550, 'Could not set modification time: ' . $e->getMessage());
+            return;
+        }
+        $this->reply(213, 'Modify=' . gmdate('YmdHis', $mtime) . '; ' . $path);
+    }
+
+    private static function normalizeHashAlgo(string $name): ?string
+    {
+        $n = strtoupper(str_replace('_', '-', trim($name)));
+        return match ($n) {
+            'SHA-256', 'SHA256' => 'SHA-256',
+            'SHA-1', 'SHA1' => 'SHA-1',
+            'MD5' => 'MD5',
+            'SHA-512', 'SHA512' => 'SHA-512',
+            default => null,
+        };
+    }
+
+    private static function phpHashAlgo(string $algo): string
+    {
+        return match ($algo) {
+            'SHA-1' => 'sha1',
+            'MD5' => 'md5',
+            'SHA-512' => 'sha512',
+            default => 'sha256',
+        };
+    }
+
+    private function cmdHash(string $arg): void
+    {
+        if (!$this->requireLogin()) {
+            return;
+        }
+        if ($arg === '') {
+            $this->reply(501, 'Syntax error in parameters or arguments.');
+            return;
+        }
+        $algo = $this->hashAlg;
+        try {
+            $reqPath = $this->resolveVirtual($arg);
+            $this->checkAccess($reqPath);
+            $obj = $this->app->fs->rawGet($reqPath);
+            if ($obj->isDir) {
+                $this->reply(550, 'Not a regular file.');
+                return;
+            }
+            [$link, $lobj] = $this->app->fs->rawLink($reqPath, ['ip' => $this->peerIp]);
+        } catch (FtpPermissionDenied) {
+            $this->reply(550, 'Permission denied.');
+            return;
+        } catch (\Throwable $e) {
+            $this->reply(550, 'Could not open file: ' . $e->getMessage());
+            return;
+        }
+        $kind = (string) ($link['kind'] ?? 'local');
+        $ctx = hash_init(self::phpHashAlgo($algo));
+        try {
+            if ($kind === 'stream') {
+                if (!isset($link['stream']) || !is_callable($link['stream'])) {
+                    throw new \RuntimeException('stream link is not callable');
+                }
+                $total = (int) ($link['size'] ?? $obj->size);
+                if ($total > 0) {
+                    $link['stream'](0, $total, static function (string $chunk) use ($ctx): void {
+                        if ($chunk !== '') {
+                            hash_update($ctx, $chunk);
+                        }
+                    });
+                }
+            } else {
+                [$stream, $skip] = $this->openLinkStream($reqPath, $link, 0);
+                if (!is_resource($stream)) {
+                    throw new \RuntimeException('failed to open file');
+                }
+                try {
+                    while (!feof($stream)) {
+                        $chunk = @fread($stream, 65536);
+                        if ($chunk === false) {
+                            throw new \RuntimeException('failed to read file');
+                        }
+                        if ($chunk === '') {
+                            if (feof($stream)) {
+                                break;
+                            }
+                            continue;
+                        }
+                        hash_update($ctx, $chunk);
+                    }
+                } finally {
+                    @fclose($stream);
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->reply(550, 'Could not hash file: ' . $e->getMessage());
+            return;
+        }
+        $digest = hash_final($ctx);
+        $size = (int) ($lobj->size ?? $obj->size);
+        $this->reply(213, $algo . ' ' . $digest . ' 0-' . max(0, $size));
     }
 
     /**

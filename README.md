@@ -53,7 +53,7 @@ php bin/emby_ws_server.php --data=/path/data --listen=127.0.0.1:8097  # Emby Web
 | 文件服务 | `fs/list/get/dirs/search`、mkdir/rename/move/copy/remove、批量/正则重命名、递归移动、删除空目录、`fs/put`、`fs/form`、分片上传 `/api/fs/multipart/*`、`get_direct_upload_info`（S3/Onedrive 等）；归档预览/解压 zip/tar/rar/7z（rar/7z 需外部 7z/unrar） |
 | 下载与分享 | `/d`、`/p`（签名、Range/206、HEAD、本地/远程代理）、`/sd` 分享下载；目录/密码/过期/次数分享；下载限速与 `max_connections` |
 | 驱动 | Local、Alias、WebDav、AList V3、S3、YandexDisk、Onedrive、Cloudreve、123 Open、GoogleDrive、115 Open、UrlTree、OpenList 等全部 **88 个驱动**；含 13 个云盘种子秒传、9 个云盘离线下载、S3/OneDrive 直传、115 Cloud/Open 大文件 OSS 分片上传（V1 签名/重试/token 刷新/回调/检查点/跨请求断点续传）、S3 驱动分片上传/分片复制。详见 [docs/drivers.md](docs/drivers.md) |
-| 协议服务端 | WebDAV `/dav`（LOCK/PROPPATCH 持久化/策略）；S3 `/s3` + `public/s3.php` 独立端口（流式 SigV4+签名 trailer、bucket 增删、基础版本控制）；MCP `/mcp`（tools/fs + SSE 单事件 + resources/prompts）；独立 FTP/SFTP/Emby WS 服务 |
+| 协议服务端 | WebDAV `/dav`（LOCK/PROPPATCH 持久化/策略）；S3 `/s3` + `public/s3.php` 独立端口（流式 SigV4+签名 trailer、bucket 增删、完整版本控制、对象元数据持久化）；MCP `/mcp`（tools/fs、持久 SSE、resources/prompts）；独立 FTP（MLST/MFMT/EPRT/HASH/PASV 范围/登录限流/显式 FTPS）、SFTP（symlink/readlink/SETSTAT）、Emby WS 网关（会话事件广播） |
 | 离线下载 | 内置 Simple HTTP、aria2、qBittorrent、Transmission；115/115 Open/123Pan/123 Open/GuangYaPan/PikPak/Thunder/ThunderX/ThunderBrowser 原生离线工具 |
 | 种子 / Torrent | `.torrent`/OSS/CAS 解析生成互转、seed 诊断/更新、quick_save、transit_path、同源 SSRF 校验、云盘秒传、后台 `seed_generate`/`seed_save` |
 | 媒体 | 轻量媒体库、Emby `/@emby` 与 Subsonic `/@rest` 兼容子集、STRM 生成、NFO/ID3/EXIF 读取、TMDB/书籍刮削、封面上传/代理/缩略图、图片自动缩略图与封面存储模式（base64/runtime/local/samedir）、专辑/艺术家/批注/播放进度/收藏 |
@@ -92,9 +92,11 @@ php tests/index_auto_update_smoke.php  # 索引自动更新钩子（20 项）
 php tests/strm_sign_smoke.php          # Strm withSign 链接签名（8 项）
 php tests/media_thumb_smoke.php        # 媒体缩略图/封面存储模式（21 项）
 php tests/meilisearch_smoke.php        # Meilisearch 实际搜索后端（27 项）
+php tests/mcp_stream_smoke.php         # MCP 持久 SSE + 通知队列（18 项）
+php tests/s3_version_metadata_smoke.php # S3 版本控制 + 对象元数据（86 项）
 ```
 
-完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1770** 项断言）见 [docs/testing.md](docs/testing.md)。
+完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **2012** 项断言）见 [docs/testing.md](docs/testing.md)。
 
 ---
 

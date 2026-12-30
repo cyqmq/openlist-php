@@ -179,10 +179,11 @@ php tests/open115_smoke.php http://127.0.0.1:5245 admin123 http://127.0.0.1:5258
 #     只读权限拒绝、writable 内存模式 mkdir/复制/移动/重命名/删除/put URL 节点）
 php tests/urltree_smoke.php http://127.0.0.1:5245 admin123
 
-# 31) MCP 服务端测试（56 项断言：以 OPENLIST_MCP_ENABLE=true 启动实例；管理员鉴权/非管理员拒绝、
+# 31) MCP 服务端测试（70 项断言：以 OPENLIST_MCP_ENABLE=true 启动实例；管理员鉴权/非管理员拒绝、
 #     Origin/Accept/JSON-RPC 错误码、initialize 协议协商与会话复用、ping、notifications/initialized、
 #     tools/list、fs.list/get/link 调用（分页/刷新/权限/meta 签名/视频 related/代理 URL/失败场景）、
-#     tools/call 错误、DELETE 删除会话、SSE 单事件响应、resources/prompts 列表与能力声明；
+#     tools/call 错误、DELETE 删除会话、resources/list/templates/read（server info/存储/媒体路径/fs 目录与文件元数据、
+#     不泄露 addition）、prompts/list/get（4 个模板、参数校验）、请求体 >1MiB 413、resources/prompts 能力声明；
 #     未启用时返回 403 MCP server is not enabled）
 $env:OPENLIST_MCP_ENABLE="true"
 php tests/mcp_smoke.php http://127.0.0.1:5245 admin123
@@ -207,7 +208,7 @@ php tests/ftp_server_smoke.php
 
 # 35) 独立 SFTP 服务端测试（42 项断言：自包含临时数据目录 + 子进程，使用现有 pure-PHP SshClient/SftpClient；
 #     密码/公钥/guest none 认证、realpath/stat/readDir、分块与偏移 READ、WRITE/覆盖/追加/稀疏写、
-#     mkdir/rename/remove/rmdir、只读用户/无 FTP 权限/base_path 隔离、statvfs、READLINK 不支持）
+#     mkdir/rename/remove/rmdir、只读用户/无 FTP 权限/base_path 隔离、statvfs、非符号链接 READLINK 返回 FAILURE）
 php tests/sftp_server_smoke.php
 
 # 36) Emby WebSocket 持久网关测试（16 项断言：自包含子进程；101 握手、1s KeepAlive、Ping/Pong、
@@ -293,11 +294,35 @@ php tests/media_thumb_smoke.php
 #     parent_path_hashes）、Bearer API key、搜索 parent/scope 过滤与权限、history 请求体、update 前缀删除重建、
 #     clear、auto_update_index 写入 upsert/列表删除、空 index 报错、pathHierarchy）
 php tests/meilisearch_smoke.php
+
+# 53) MCP 持久 SSE 测试（18 项断言：自包含临时 OPENLIST_DATA + 空闲端口子进程；验证 GET /mcp 无 session 405、
+#     无效 session 404、非 SSE Accept 406、SSE 头/retry/connected、keep-alive 心跳、通知队列推送、
+#     超时退出、事件队列/流标记清理、DELETE 清空队列并令 session 404）
+php tests/mcp_stream_smoke.php
+
+# 54) FTP 协议扩展测试（46 项断言：自包含临时数据目录 + 子进程；MLST/OPTS MLST、MFMT、EPRT IPv4/IPv6、
+#     HASH SHA-256/SHA-1/MD5/SHA-512、PASV 端口范围、持久化登录限流、显式 FTPS AUTH TLS/PBSZ/PROT 加密数据通道）
+php tests/ftp_protocol_smoke.php
+
+# 55) SFTP 协议扩展测试（31 项断言：自包含临时数据目录 + 子进程；READLINK/SYMLINK、LSTAT/READDIR 符号链接、
+#     越权/跨存储拦截、SETSTAT/FSETSTAT 截断/chmod/utimes、只读拒绝、posix-rename 扩展）
+php tests/sftp_protocol_smoke.php
+
+# 56) Emby WebSocket 会话事件测试（47 项断言：自包含临时数据目录 + 子进程；事件队列单元行为、HTTP 播放/进度/
+#     收藏/已播放/会话能力/登出入队、网关 token 鉴权与广播、多客户端/用户过滤/管理员可见性、无效 token 401、
+#     过期/未知/损坏事件处理、客户端关闭清理）
+php tests/emby_events_smoke.php
+
+# 57) S3 版本控制与对象元数据测试（86 项断言：自包含临时数据目录 + 直接控制器调用；验证 Content-Type/Cache-Control/
+#     Content-Disposition/Content-Encoding/Content-Language/Expires/x-amz-meta-* 持久化与 GET/HEAD/Range/版本返回、
+#     CopyObject COPY/REPLACE 与源 ?versionId、UploadPartCopy 源版本、ListObjectVersions 分页/截断/CommonPrefixes、
+#     目录占位 key 版本化、Pre-versioning/null 版本与删除标记恢复）
+php tests/s3_version_metadata_smoke.php
 ```
 
-> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 55、S3 服务端 55、S3 高级 30、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 56、S3 独立端口 14、上传限速 7、FTP 服务端 81、SFTP 服务端 42、Emby WebSocket 网关 16、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26、索引自动更新 20、Strm withSign 8、媒体缩略图/封面 21、Meilisearch 后端 27，累计约 **1770** 项。
+> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 55、S3 服务端 55、S3 高级 30、S3 版本/元数据 86、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 70、MCP 持久 SSE 18、S3 独立端口 14、上传限速 7、FTP 服务端 81、FTP 协议扩展 46、SFTP 服务端 42、SFTP 协议扩展 31、Emby WebSocket 网关 16、Emby 事件广播 47、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26、索引自动更新 20、Strm withSign 8、媒体缩略图/封面 21、Meilisearch 后端 27，累计约 **2012** 项。
 
-> S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` 的 `AWS4-HMAC-SHA256-TRAILER` 签名校验与 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 解码。独立端口通过 `public/s3.php`（`php -S 0.0.0.0:5246 -t public public/s3.php`，或 `start-s3.bat`/`start-s3.sh`；nginx/php-fpm 将 S3 端口 server block 全部交给该文件；主实例与独立入口需共用同一 `OPENLIST_DATA`）实现。PHP 扩展实现了基础版本控制（`?versioning`、`x-amz-version-id`、删除标记、`?versions`、`?versionId=` 读写删、版本文件存 `data/s3_versions/`，设置项 `s3_versioning`）；不持久化自定义对象元数据/Content-Type，GET 按扩展名推断 MIME；单次 PUT 与 UploadPart 在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
+> S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` 的 `AWS4-HMAC-SHA256-TRAILER` 签名校验与 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 解码。独立端口通过 `public/s3.php`（`php -S 0.0.0.0:5246 -t public public/s3.php`，或 `start-s3.bat`/`start-s3.sh`；nginx/php-fpm 将 S3 端口 server block 全部交给该文件；主实例与独立入口需共用同一 `OPENLIST_DATA`）实现。PHP 扩展已补齐版本控制（`?versioning` Enabled/Suspended、`x-amz-version-id`、删除标记、`?versions`、`?versionId=` 读写删、CopyObject/UploadPartCopy 源 `?versionId=`、Pre-versioning/null 版本、ListObjectVersions 分页/截断/CommonPrefixes、目录占位 key 版本化，版本数据存 `data/s3_versions/`，设置项 `s3_versioning`）；自定义对象元数据与 Content-Type/Cache-Control/Content-Disposition/Content-Encoding/Content-Language/Expires/x-amz-meta-* 跨请求持久化并在 GET/HEAD 返回，旧对象无 metadata 时按扩展名推断 MIME（streaming trailer 中的 x-amz-meta-* 仅验签不入库）；单次 PUT 与 UploadPart 在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
 
 > 云盘驱动参考原项目：`drivers/alist_v3` 是按上游 Go 源码（meta/config/接口路径/字段名/重试逻辑）1:1 移植的 PHP 版本；`drivers/s3` 同样参考上游 `meta.go`/`driver.go`/`util.go`（字段名、路径/占位符/复制语义保持一致，签名改为纯 PHP 实现）。项目与原版同为 AGPL-3.0，后续驱动（Cloudreve、123/115 Open 等）也会基于原版代码移植并在 README 标注来源。注意上游移动/复制接口不传 `overwrite` 时，目标已存在会报错（与原版驱动行为一致）。
 

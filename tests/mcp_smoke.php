@@ -279,13 +279,70 @@ if (preg_match('/^data: (.+)$/m', $r['body'], $mm)) {
 }
 mck($r['status'] === 200 && str_contains((string) ($r['headers']['content-type'] ?? ''), 'text/event-stream') && str_starts_with($r['body'], "event: message\ndata: ") && ($sseData['id'] ?? null) === 904 && isset($sseData['result']), 'Accept text/event-stream only returns a single SSE message event', ['headers' => $r['headers'], 'body' => $r['body']]);
 $r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 905, 'method' => 'resources/list'], $sessH);
-mck($r['status'] === 200 && ($r['json']['result']['resources'] ?? null) === [], 'resources/list returns empty resources list', $r['body']);
+$resList = $r['json']['result']['resources'] ?? [];
+$resUris = array_column($resList, 'uri');
+$mcpdataResourceUri = '';
+foreach ($resList as $resource) {
+    if (str_starts_with((string) ($resource['uri'] ?? ''), 'openlist://storage/') && str_contains((string) ($resource['name'] ?? ''), '/mcpdata')) {
+        $mcpdataResourceUri = (string) $resource['uri'];
+    }
+}
+mck($r['status'] === 200 && in_array('openlist://server/info', $resUris, true) && in_array('openlist://storages', $resUris, true) && in_array('openlist://media/scan-paths', $resUris, true) && $mcpdataResourceUri !== '', 'resources/list returns server, storage, media and per-storage resources', $r['body']);
 $r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 906, 'method' => 'resources/templates/list'], $sessH);
-mck($r['status'] === 200 && ($r['json']['result']['resourceTemplates'] ?? null) === [], 'resources/templates/list returns empty templates list', $r['body']);
+$tplUris = array_column($r['json']['result']['resourceTemplates'] ?? [], 'uriTemplate');
+mck($r['status'] === 200 && in_array('openlist://fs/{path}', $tplUris, true) && in_array('openlist://storage/{id}', $tplUris, true), 'resources/templates/list returns fs and storage templates', $r['body']);
 $r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 907, 'method' => 'prompts/list'], $sessH);
-mck($r['status'] === 200 && ($r['json']['result']['prompts'] ?? null) === [], 'prompts/list returns empty prompts list', $r['body']);
+$promptNames = array_column($r['json']['result']['prompts'] ?? [], 'name');
+mck($r['status'] === 200 && in_array('openlist_explore', $promptNames, true) && in_array('openlist_file_info', $promptNames, true) && in_array('openlist_share_link', $promptNames, true) && in_array('openlist_storage_overview', $promptNames, true), 'prompts/list returns OpenList prompt templates', $r['body']);
 $r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 908, 'method' => 'resources/read', 'params' => ['uri' => 'openlist://x']], $sessH);
 mck($r['status'] === 200 && ($r['json']['error']['code'] ?? 0) === -32002 && ($r['json']['error']['message'] ?? '') === 'resource not found', 'resources/read returns -32002 resource not found', $r['body']);
+
+echo "== resources/read / prompts/get payloads ==\n";
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 909, 'method' => 'resources/read', 'params' => ['uri' => 'openlist://storages']], $sessH);
+$text = (string) ($r['json']['result']['contents'][0]['text'] ?? '');
+$storagesData = json_decode($text, true);
+$hasMcpdata = false;
+foreach ($storagesData['storages'] ?? [] as $s) {
+    if (($s['mount_path'] ?? '') === '/mcpdata') {
+        $hasMcpdata = true;
+    }
+}
+mck($r['status'] === 200 && ($r['json']['result']['contents'][0]['mimeType'] ?? '') === 'application/json' && $hasMcpdata && !str_contains($text, 'addition') && !str_contains($text, $fixture), 'resources/read openlist://storages lists mounts without addition/credentials', ['text' => $text]);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 910, 'method' => 'resources/read', 'params' => ['uri' => $mcpdataResourceUri]], $sessH);
+$storageData = json_decode((string) ($r['json']['result']['contents'][0]['text'] ?? ''), true);
+mck($r['status'] === 200 && ($storageData['mount_path'] ?? '') === '/mcpdata' && ($storageData['driver'] ?? '') === 'Local' && !str_contains((string) ($r['json']['result']['contents'][0]['text'] ?? ''), 'addition'), 'resources/read storage/<id> returns safe metadata', $storageData);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 911, 'method' => 'resources/read', 'params' => ['uri' => 'openlist://fs/mcpdata']], $sessH);
+$fsData = json_decode((string) ($r['json']['result']['contents'][0]['text'] ?? ''), true);
+$fsNames = array_column($fsData['content'] ?? [], 'name');
+sort($fsNames);
+mck($r['status'] === 200 && ($fsData['is_dir'] ?? false) === true && ($fsData['total'] ?? 0) === 4 && $fsNames === ['hello.txt', 'movie.mp4', 'movie.srt', 'sub'], 'resources/read openlist://fs/<path> returns directory listing', $fsData);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 912, 'method' => 'resources/read', 'params' => ['uri' => 'openlist://fs/mcpdata/hello.txt']], $sessH);
+$fileData = json_decode((string) ($r['json']['result']['contents'][0]['text'] ?? ''), true);
+mck($r['status'] === 200 && ($fileData['is_dir'] ?? true) === false && ($fileData['name'] ?? '') === 'hello.txt' && ($fileData['size'] ?? 0) === 9, 'resources/read openlist://fs/<file> returns file metadata', $fileData);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 913, 'method' => 'resources/read', 'params' => ['uri' => 'openlist://media/scan-paths']], $sessH);
+$mediaData = json_decode((string) ($r['json']['result']['contents'][0]['text'] ?? ''), true);
+mck($r['status'] === 200 && ($mediaData['total'] ?? -1) === 0 && ($mediaData['scan_paths'] ?? null) === [], 'resources/read openlist://media/scan-paths returns scan path list', $mediaData);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 914, 'method' => 'resources/read', 'params' => []], $sessH);
+mck($r['status'] === 400 && ($r['json']['error']['code'] ?? 0) === -32602 && ($r['json']['error']['message'] ?? '') === 'invalid resources/read params', 'resources/read invalid params returns 400 -32602', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 915, 'method' => 'prompts/get', 'params' => ['name' => 'openlist_explore', 'arguments' => ['path' => '/mcpdata', 'goal' => 'inventory']]], $sessH);
+$prompt = $r['json']['result'] ?? [];
+$promptText = (string) ($prompt['messages'][0]['content']['text'] ?? '');
+mck($r['status'] === 200 && ($prompt['messages'][0]['role'] ?? '') === 'user' && ($prompt['messages'][0]['content']['type'] ?? '') === 'text' && str_contains($promptText, 'openlist.fs.list') && str_contains($promptText, '/mcpdata') && str_contains($promptText, 'inventory'), 'prompts/get returns user text messages for openlist_explore', $prompt);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 916, 'method' => 'prompts/get', 'params' => ['name' => 'openlist_file_info', 'arguments' => ['path' => '/mcpdata/hello.txt']]], $sessH);
+$promptText = (string) ($r['json']['result']['messages'][0]['content']['text'] ?? '');
+mck($r['status'] === 200 && str_contains($promptText, 'openlist.fs.get') && str_contains($promptText, '/mcpdata/hello.txt'), 'prompts/get returns template for openlist_file_info', $promptText);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 917, 'method' => 'prompts/get', 'params' => ['name' => 'unknown_prompt']], $sessH);
+mck($r['status'] === 200 && ($r['json']['error']['code'] ?? 0) === -32602 && ($r['json']['error']['message'] ?? '') === 'unknown prompt', 'prompts/get unknown prompt returns -32602', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 918, 'method' => 'prompts/get', 'params' => ['name' => 'openlist_explore', 'arguments' => []]], $sessH);
+mck($r['status'] === 200 && ($r['json']['error']['code'] ?? 0) === -32602 && str_contains((string) ($r['json']['error']['message'] ?? ''), 'missing required prompt argument'), 'prompts/get missing required argument returns -32602', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 919, 'method' => 'prompts/get', 'params' => ['name' => 'openlist_explore', 'arguments' => ['path' => 123]]], $sessH);
+mck($r['status'] === 400 && ($r['json']['error']['code'] ?? 0) === -32602 && ($r['json']['error']['message'] ?? '') === 'invalid prompts/get params', 'prompts/get non-string argument returns 400 -32602', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 920, 'method' => 'prompts/list', 'params' => 'bad'], $sessH);
+mck($r['status'] === 200 && ($r['json']['error']['code'] ?? 0) === -32602 && ($r['json']['error']['message'] ?? '') === 'invalid prompts/list params', 'prompts/list invalid params returns -32602', $r['body']);
+$r = mhttp('GET', $base . '/mcp', null, array_merge($authH, ['mcp-session-id' => 'openlist-does-not-exist', 'mcp-protocol-version' => '2025-06-18', 'Accept' => 'text/event-stream']));
+mck($r['status'] === 404, 'GET /mcp with unknown session returns 404', $r);
+$r = mhttp('POST', $base . '/mcp', str_repeat('x', (1 << 20) + 1), $authH, true);
+mck($r['status'] === 413 && ($r['json']['error']['code'] ?? 0) === -32600 && ($r['json']['error']['message'] ?? '') === 'request body too large', 'POST body over 1 MiB returns 413 -32600', $r['body']);
 $r = mhttp('POST', $base . '/mcp', $initBody, $authH);
 $caps = $r['json']['result']['capabilities'] ?? [];
 mck(isset($caps['resources']['listChanged'], $caps['prompts']['listChanged'], $caps['tools']['listChanged']) && $caps['tools']['listChanged'] === false, 'initialize advertises tools/resources/prompts capabilities', $caps);

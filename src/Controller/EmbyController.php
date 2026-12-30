@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace OpenList\Controller;
 
 use OpenList\App;
-use OpenList\Auth\Jwt;
 use OpenList\Auth\Users;
-use OpenList\Fs\MediaExtraService;
 use OpenList\Fs\MediaService;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
+use OpenList\Support\EmbyAuth;
+use OpenList\Support\EmbyEventQueue;
 use OpenList\Support\MediaCover;
 use OpenList\Support\Path;
 use OpenList\Support\Settings;
@@ -23,6 +23,7 @@ use OpenList\Support\Settings;
 final class EmbyController
 {
     private App $app;
+    private ?EmbyEventQueue $eventQueue = null;
     private const SERVER_ID = 'openlist-phpos';
 
     public function __construct(App $app)
@@ -45,50 +46,241 @@ final class EmbyController
         return $this->json($status, ['Message' => $message]);
     }
 
+    private function noContent(): Response
+    {
+        $resp = new Response();
+        $resp->status = 204;
+        $resp->body = '';
+        return $resp;
+    }
+
+    private function events(): EmbyEventQueue
+    {
+        if ($this->eventQueue === null) {
+            $this->eventQueue = new EmbyEventQueue($this->app->config->dataDir);
+        }
+        return $this->eventQueue;
+    }
+
+    /** Queue an event without ever letting spool I/O fail the HTTP request. */
+    private function queueEvent(string $type, int $userId, array $message): void
+    {
+        try {
+            $message['MessageType'] = $type;
+            $this->events()->enqueue($type, $userId, $message);
+        } catch (\Throwable) {
+            // Best effort only; API responses stay unchanged.
+        }
+    }
+
+    /**
+     * Resolve client/session metadata from headers, query and JSON body.
+     *
+     * @param array<string,mixed> $user
+     * @return array<string,mixed>
+     */
+    private function eventContext(Request $request, int $userId, array $user): array
+    {
+        $info = EmbyAuth::clientInfoFromRequest($request);
+        $deviceId = $info['deviceId'];
+        if ($deviceId === '') {
+            $deviceId = trim($request->str('DeviceId', $request->str('deviceId', '')));
+        }
+        $clientName = $info['client'];
+        if ($clientName === '') {
+            $clientName = trim($request->str('Client', $request->str('client', '')));
+        }
+        if ($clientName === '') {
+            $clientName = 'OpenList';
+        }
+        $deviceName = $info['device'];
+        if ($deviceName === '') {
+            $deviceName = trim($request->str('DeviceName', $request->str('deviceName', $deviceId)));
+        }
+        if ($deviceName === '') {
+            $deviceName = $clientName;
+        }
+        $sessionId = trim($request->str('SessionId', ''));
+        if ($sessionId === '') {
+            $sessionId = EmbyAuth::sessionIdFor($userId, $deviceId);
+        }
+        $playSessionId = trim($request->str('PlaySessionId', ''));
+        if ($playSessionId === '') {
+            $playSessionId = $sessionId;
+        }
+        $playMethod = trim($request->str('PlayMethod', ''));
+        if ($playMethod === '') {
+            $playMethod = 'DirectStream';
+        }
+        $mediaSourceId = trim($request->str('MediaSourceId', ''));
+        return [
+            'sessionId' => $sessionId,
+            'playSessionId' => $playSessionId,
+            'deviceId' => $deviceId,
+            'deviceName' => $deviceName,
+            'clientName' => $clientName,
+            'playMethod' => $playMethod,
+            'mediaSourceId' => $mediaSourceId,
+            'isPaused' => $request->bool('IsPaused', false),
+            'isMuted' => $request->bool('IsMuted', false),
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $user
+     * @param array<string,mixed> $ctx
+     * @return array<string,mixed>
+     */
+    private function playStateMessage(int $positionTicks, array $ctx): array
+    {
+        return [
+            'PositionTicks' => max(0, $positionTicks),
+            'CanSeek' => true,
+            'IsPaused' => (bool) $ctx['isPaused'],
+            'IsMuted' => (bool) $ctx['isMuted'],
+            'PlayMethod' => (string) $ctx['playMethod'],
+            'PlaySessionId' => (string) $ctx['playSessionId'],
+            'RepeatMode' => 'RepeatNone',
+        ];
+    }
+
+    /** @param array<string,mixed> $user */
+    private function userForEvent(array $authUser, int $targetUserId): array
+    {
+        $row = $this->app->store->userById($targetUserId);
+        return $row !== null ? $row : $authUser;
+    }
+
+    /**
+     * Emit a playback event plus an up-to-date Sessions snapshot when needed.
+     *
+     * @param array<string,mixed> $user
+     */
+    private function emitPlaybackEvent(
+        string $type,
+        int $userId,
+        array $user,
+        int $itemId,
+        int $positionTicks,
+        Request $request,
+        bool $emitSessions
+    ): void {
+        $ctx = $this->eventContext($request, $userId, $user);
+        $uid = (string) $userId;
+        $item = (string) $itemId;
+        $mediaSourceId = (string) $ctx['mediaSourceId'];
+        if ($mediaSourceId === '') {
+            $mediaSourceId = $item;
+        }
+        $playState = $this->playStateMessage($positionTicks, $ctx);
+        $message = [
+            'MessageType' => $type,
+            'SessionId' => (string) $ctx['sessionId'],
+            'UserId' => $uid,
+            'ItemId' => $item,
+            'MediaSourceId' => $mediaSourceId,
+            'PlaySessionId' => (string) $ctx['playSessionId'],
+            'PositionTicks' => max(0, $positionTicks),
+            'PlayState' => $playState,
+            'PlayMethod' => (string) $ctx['playMethod'],
+            'IsPaused' => (bool) $ctx['isPaused'],
+            'DeviceId' => (string) $ctx['deviceId'],
+            'DeviceName' => (string) $ctx['deviceName'],
+            'ClientName' => (string) $ctx['clientName'],
+        ];
+        if (($itemName = $request->str('ItemName', '')) !== '') {
+            $message['ItemName'] = $itemName;
+        }
+        $this->queueEvent($type, $userId, $message);
+
+        if ($emitSessions) {
+            $stopped = $type === 'PlaybackStopped';
+            $this->emitSessionsEvent($userId, $user, $ctx, $stopped ? null : $itemId, $stopped ? 0 : $positionTicks);
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $user
+     * @param array<string,mixed>|null $ctx
+     */
+    private function emitSessionsEvent(
+        int $userId,
+        array $user,
+        ?array $ctx = null,
+        ?int $itemId = null,
+        int $positionTicks = 0,
+        ?Request $request = null
+    ): void {
+        if ($ctx === null) {
+            $ctx = $this->eventContext($request ?? new Request(), $userId, $user);
+        }
+        $uid = (string) $userId;
+        $nowPlaying = null;
+        if ($itemId !== null) {
+            $nowPlaying = [
+                'Id' => (string) $itemId,
+                'ServerId' => self::SERVER_ID,
+                'Type' => 'Video',
+            ];
+        }
+        $data = [
+            'Id' => (string) $ctx['sessionId'],
+            'UserId' => $uid,
+            'UserName' => (string) ($user['username'] ?? ''),
+            'DeviceId' => (string) $ctx['deviceId'],
+            'DeviceName' => (string) $ctx['deviceName'],
+            'Client' => (string) $ctx['clientName'],
+            'ApplicationVersion' => '1.0.0',
+            'LastActivityDate' => gmdate('Y-m-d\TH:i:s\Z'),
+            'NowPlayingItem' => $nowPlaying,
+            'PlayState' => $this->playStateMessage($positionTicks, $ctx),
+        ];
+        $message = [
+            'MessageType' => 'Sessions',
+            'SessionId' => (string) $ctx['sessionId'],
+            'UserId' => $uid,
+            'ItemId' => $itemId !== null ? (string) $itemId : '',
+            'PositionTicks' => max(0, $positionTicks),
+            'PlayState' => $this->playStateMessage($positionTicks, $ctx),
+            'Data' => [$data],
+        ];
+        $this->queueEvent('Sessions', $userId, $message);
+    }
+
+    /**
+     * @param array<string,mixed> $user
+     * @param array<string,mixed> $data
+     */
+    private function emitUserDataEvent(int $userId, array $user, int $itemId, array $data, Request $request): void
+    {
+        $ctx = $this->eventContext($request, $userId, $user);
+        $uid = (string) $userId;
+        $message = [
+            'MessageType' => 'UserDataChanged',
+            'SessionId' => (string) $ctx['sessionId'],
+            'UserId' => $uid,
+            'ItemId' => (string) $itemId,
+            'UserDataList' => [[
+                'UserId' => $uid,
+                'ItemId' => (string) $itemId,
+                'IsFavorite' => (bool) ($data['is_favorite'] ?? false),
+                'Played' => (bool) ($data['played'] ?? false),
+                'PlaybackPositionTicks' => (int) ($data['playback_position_ticks'] ?? 0),
+                'PlayCount' => (int) ($data['play_count'] ?? 0),
+            ]],
+        ];
+        $this->queueEvent('UserDataChanged', $userId, $message);
+    }
+
     private function tokenFromRequest(Request $request): string
     {
-        $t = trim($request->header('x-emby-token'));
-        if ($t === '') {
-            $t = trim($request->header('x-mediabrowser-token'));
-        }
-        if ($t === '') {
-            $t = trim($request->str('api_key', $request->str('ApiKey', '')));
-        }
-        if ($t === '') {
-            $auth = trim($request->header('authorization'));
-            if (preg_match('/Token="([^"]+)"/i', $auth, $m)) {
-                $t = $m[1];
-            } elseif (preg_match('/^Bearer\s+(.+)$/i', $auth, $m)) {
-                $t = trim($m[1]);
-            }
-        }
-        return $t;
+        return EmbyAuth::tokenFromRequest($request);
     }
 
     /** @return array<string,mixed>|null */
     private function authUser(Request $request): ?array
     {
-        $token = $this->tokenFromRequest($request);
-        if ($token === '') {
-            return null;
-        }
-        if (hash_equals($this->app->settings->get('token'), $token)) {
-            return ['id' => 0, 'username' => 'admin', 'role' => Users::ROLE_ADMIN, 'disabled' => false, 'pwd_ts' => 0, 'permission' => Users::ADMIN_DEFAULT_PERMISSION];
-        }
-        $keyUser = (new MediaExtraService($this->app))->lookupAppKey($token);
-        if ($keyUser !== null) {
-            return $keyUser;
-        }
-        try {
-            $claims = Jwt::decode($token, $this->app->config->jwtSecret());
-        } catch (\Throwable) {
-            return null;
-        }
-        $user = $this->app->store->userByName((string) ($claims['username'] ?? ''));
-        if ($user === null || !empty($user['disabled']) || (int) ($claims['pwd_ts'] ?? 0) !== (int) ($user['pwd_ts'] ?? 0)) {
-            return null;
-        }
-        return $user;
+        return EmbyAuth::userFromRequest($this->app, $request);
     }
 
     /** @param array<string,mixed> $item */
@@ -238,6 +430,60 @@ final class EmbyController
         }
         $media = new MediaService($this->app);
 
+        // Standard Emby playback session reporting endpoints.
+        if (preg_match('#^/sessions/playing(?:/([^/]+))?$#i', $sub, $m)) {
+            $action = strtolower(trim((string) ($m[1] ?? '')));
+            if ($action === 'ping') {
+                return $this->noContent();
+            }
+            if ($action === '' && $method !== 'POST' && $method !== 'DELETE') {
+                return $this->err(405, 'Method Not Allowed');
+            }
+            if ($action !== '' && !in_array($action, ['start', 'progress', 'stopped', 'stop'], true)) {
+                return $this->noContent();
+            }
+            $body = $request->json();
+            $rawItem = $body['ItemId'] ?? $body['ItemID'] ?? $request->str('ItemId', $request->str('ItemID', ''));
+            if (!is_scalar($rawItem)) {
+                $rawItem = '';
+            }
+            $itemId = (int) $rawItem;
+            if ($itemId <= 0) {
+                return $this->noContent();
+            }
+            $item = $media->item($itemId);
+            if ($item === null || !empty($item['hidden'])) {
+                return $this->noContent();
+            }
+            $ticks = (int) ($body['PositionTicks'] ?? $request->int('PositionTicks', 0));
+            $stopped = $action === 'stopped' || $action === 'stop' || $method === 'DELETE';
+            $userId = (int) ($user['id'] ?? 0);
+            $media->saveProgress($userId, $itemId, $ticks, false);
+            $type = $stopped ? 'PlaybackStopped' : ($action === 'progress' ? 'PlaybackProgress' : 'PlaybackStart');
+            $this->emitPlaybackEvent(
+                $type,
+                $userId,
+                $user,
+                $itemId,
+                $ticks,
+                $request,
+                $stopped || $type === 'PlaybackStart'
+            );
+            return $this->noContent();
+        }
+        if (preg_match('#^/sessions/capabilities(?:/full)?$#i', $sub)) {
+            if ($method === 'POST' || $method === 'DELETE') {
+                $userId = (int) ($user['id'] ?? 0);
+                $this->emitSessionsEvent($userId, $user, null, null, 0, $request);
+            }
+            return $this->noContent();
+        }
+        if ($lower === '/sessions/logout' && $method === 'POST') {
+            $userId = (int) ($user['id'] ?? 0);
+            $this->emitSessionsEvent($userId, $user, null, null, 0, $request);
+            return $this->noContent();
+        }
+
         if (preg_match('#^/users/(\d+)/views$#i', $sub, $m) && $method === 'GET') {
             return $this->json(200, [
                 'Items' => [['Id' => 'media', 'Name' => 'Media Library', 'CollectionType' => 'mixed', 'ServerId' => self::SERVER_ID]],
@@ -332,19 +578,47 @@ final class EmbyController
                 'Played' => $data['played'],
             ]);
         }
-        if (preg_match('#^/users/(\d+)/playingitems/(\d+)$#i', $sub, $m)) {
+        if (preg_match('#^/users/(\d+)/playingitems/(\d+)(/progress)?$#i', $sub, $m)) {
+            $targetUserId = (int) $m[1];
+            $itemId = (int) $m[2];
+            $isProgress = isset($m[3]) && $m[3] !== '';
             $body = $request->json();
             $ticks = (int) ($body['PositionTicks'] ?? $request->int('PositionTicks', 0));
-            $media->saveProgress((int) $m[1], (int) $m[2], $ticks, false);
+            $before = $media->getUserData($targetUserId, $itemId);
+            $media->saveProgress($targetUserId, $itemId, $ticks, false);
+            $eventUser = $this->userForEvent($user, $targetUserId);
+            $stopped = $method === 'DELETE';
+            if ($stopped) {
+                $type = 'PlaybackStopped';
+            } elseif ($isProgress || (int) ($before['playback_position_ticks'] ?? 0) > 0 || !empty($before['played'])) {
+                $type = 'PlaybackProgress';
+            } else {
+                $type = 'PlaybackStart';
+            }
+            $this->emitPlaybackEvent(
+                $type,
+                $targetUserId,
+                $eventUser,
+                $itemId,
+                $ticks,
+                $request,
+                $stopped || $type === 'PlaybackStart'
+            );
             return new Response();
         }
         if (preg_match('#^/users/(\d+)/playeditems/(\d+)$#i', $sub, $m)) {
+            $targetUserId = (int) $m[1];
+            $itemId = (int) $m[2];
             if ($method === 'POST') {
-                $media->saveProgress((int) $m[1], (int) $m[2], 0, true);
+                $data = $media->saveProgress($targetUserId, $itemId, 0, true);
+                $eventUser = $this->userForEvent($user, $targetUserId);
+                $this->emitUserDataEvent($targetUserId, $eventUser, $itemId, $data, $request);
                 return new Response();
             }
             if ($method === 'DELETE') {
-                $media->saveProgress((int) $m[1], (int) $m[2], 0, false);
+                $data = $media->saveProgress($targetUserId, $itemId, 0, false);
+                $eventUser = $this->userForEvent($user, $targetUserId);
+                $this->emitUserDataEvent($targetUserId, $eventUser, $itemId, $data, $request);
                 return new Response();
             }
         }
@@ -365,8 +639,11 @@ final class EmbyController
             if ($item === null) {
                 return $this->err(404, 'Item not found');
             }
+            $targetUserId = (int) $m[1];
             $fav = $method !== 'DELETE';
-            $data = $media->setFavorite((int) $m[1], (int) $m[2], $fav);
+            $data = $media->setFavorite($targetUserId, (int) $m[2], $fav);
+            $eventUser = $this->userForEvent($user, $targetUserId);
+            $this->emitUserDataEvent($targetUserId, $eventUser, (int) $m[2], $data, $request);
             return $this->json(200, ['IsFavorite' => $data['is_favorite'], 'PlaybackPositionTicks' => $data['playback_position_ticks'], 'Played' => $data['played']]);
         }
         return $this->err(404, 'Not found: ' . $sub);

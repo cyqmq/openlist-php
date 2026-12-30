@@ -6,6 +6,7 @@ namespace OpenList\Protocol;
 
 use OpenList\App;
 use OpenList\Auth\Users;
+use OpenList\Driver\LocalDriver;
 use OpenList\Fs\Fs;
 use OpenList\Fs\MediaExtraService;
 use OpenList\Fs\Obj;
@@ -57,6 +58,8 @@ final class SftpServer
      * standard SFTP clients keep big-endian encoding.
      */
     private bool $le64 = false;
+    /** @var array<string,int> permission mode overrides set via SETSTAT */
+    private array $permOverrides = [];
 
     public function __construct(App $app)
     {
@@ -80,6 +83,7 @@ final class SftpServer
             $this->nextHandle = 1;
             $this->sftpBuf = '';
             $this->initialized = false;
+            $this->permOverrides = [];
         }
     }
 
@@ -370,13 +374,14 @@ final class SftpServer
                     ]]);
                 }
                 case 17: // STAT
+                {
+                    $path = self::readString($data, $off);
+                    return $this->statPath($id, $path, false);
+                }
                 case 7:  // LSTAT
                 {
                     $path = self::readString($data, $off);
-                    $full = $this->fullPath($path);
-                    $this->requireRead($full);
-                    $obj = $this->app->fs->rawGet($full);
-                    return self::attrsReply($id, $this->attrsForObj($obj));
+                    return $this->statPath($id, $path, true);
                 }
                 case 8: // FSTAT
                 {
@@ -450,16 +455,22 @@ final class SftpServer
                 }
                 case 19: // READLINK
                 {
-                    throw new \RuntimeException('readlink not supported');
+                    $path = self::readString($data, $off);
+                    return $this->readlink($id, $path);
                 }
                 case 20: // SYMLINK
                 {
-                    throw new \RuntimeException('symlink not supported');
+                    $target = self::readString($data, $off);
+                    $linkPath = self::readString($data, $off);
+                    return $this->symlink($id, $target, $linkPath);
                 }
                 case 9:  // SETSTAT
+                {
+                    return $this->setstat($id, $data, $off, false);
+                }
                 case 10: // FSETSTAT
                 {
-                    return self::status($id, self::SFTP_OK);
+                    return $this->setstat($id, $data, $off, true);
                 }
                 case 200: // EXTENDED
                 {
@@ -559,6 +570,405 @@ final class SftpServer
         return [self::SFTP_FAILURE, $e->getMessage()];
     }
 
+    /** @return array{driver:LocalDriver,actual:string,storage:array<string,mixed>,host:string,root:string}|null */
+    private function resolveLocal(string $full): ?array
+    {
+        try {
+            [$driver, $actual, $storage] = $this->app->fs->resolve($full);
+        } catch (\Throwable) {
+            return null;
+        }
+        if (!$driver instanceof LocalDriver) {
+            return null;
+        }
+        return [
+            'driver' => $driver,
+            'actual' => $actual,
+            'storage' => $storage,
+            'host' => $driver->fullPath($actual),
+            'root' => $driver->fullPath('/'),
+        ];
+    }
+
+    private function statPath(int $id, string $path, bool $lstat): string
+    {
+        $full = $this->fullPath($path);
+        $this->requireRead($full);
+        if ($lstat) {
+            $local = $this->resolveLocal($full);
+            if ($local !== null && is_link($local['host'])) {
+                $raw = @readlink($local['host']);
+                $st = @lstat($local['host']);
+                $size = is_string($raw) ? strlen($raw) : 0;
+                $mtime = is_array($st) ? (int) ($st['mtime'] ?? 0) : 0;
+                $perm = isset($this->permOverrides[$full])
+                    ? (0120000 | ($this->permOverrides[$full] & 07777))
+                    : 0120777;
+                return self::attrsReply($id, $this->attrsRaw(false, $size, $mtime, $perm));
+            }
+        }
+        $obj = $this->app->fs->rawGet($full);
+        return self::attrsReply($id, $this->attrsForObj($obj, $full));
+    }
+
+    private function readlink(int $id, string $path): string
+    {
+        $full = $this->fullPath($path);
+        $this->requireRead($full);
+        $local = $this->resolveLocal($full);
+        if ($local === null) {
+            throw new \RuntimeException('readlink not supported for this storage');
+        }
+        $host = $local['host'];
+        if (!is_link($host)) {
+            if (!file_exists($host)) {
+                throw new \RuntimeException('object not found');
+            }
+            throw new \RuntimeException('not a symlink');
+        }
+        $raw = @readlink($host);
+        if (!is_string($raw) || $raw === '') {
+            throw new \RuntimeException('failed to read link');
+        }
+        $target = str_replace('\\', '/', $raw);
+        $isAbs = str_starts_with($target, '/') || preg_match('#^[A-Za-z]:/#', $target) === 1;
+        if ($isAbs) {
+            $hostTarget = $target;
+        } else {
+            $hostDir = rtrim(str_replace('\\', '/', dirname($host)), '/');
+            $hostTarget = $hostDir . '/' . $target;
+        }
+        $actualTarget = $this->hostToActualTarget($hostTarget, $local);
+        $userVirtual = $this->actualToUserVirtual($actualTarget, $local['storage']);
+        return self::nameReply($id, [[
+            'name' => $userVirtual,
+            'longname' => $userVirtual,
+            'attrs' => pack('N', 0),
+        ]]);
+    }
+
+    private function symlink(int $id, string $target, string $linkPath): string
+    {
+        $fullLink = $this->fullPath($linkPath);
+        $name = Path::base($fullLink);
+        if ($name === '' || $name === '.' || $name === '..') {
+            throw new \RuntimeException('permission denied');
+        }
+        $parent = Path::dir($fullLink);
+        $this->requireWriteDir($parent);
+        if ($this->app->fs->rawExists($fullLink)) {
+            throw new \RuntimeException('file exists');
+        }
+        if ($target === '' || str_contains($target, "\0")) {
+            throw new \RuntimeException('invalid symlink target');
+        }
+        $linkRel = Path::fixAndClean($linkPath);
+        $targetRel = $this->resolveSymlinkTarget($linkRel, $target);
+        $fullTarget = $this->fullPath($targetRel);
+        $this->requireRead($fullTarget);
+
+        $localLink = $this->resolveLocal($fullLink);
+        $localTarget = $this->resolveLocal($fullTarget);
+        if ($localLink === null || $localTarget === null) {
+            throw new \RuntimeException('symlink not supported for this storage');
+        }
+        if ((int) ($localLink['storage']['id'] ?? 0) !== (int) ($localTarget['storage']['id'] ?? 0)) {
+            throw new \RuntimeException('symlink across storages is not allowed');
+        }
+        if (file_exists($localLink['host']) || is_link($localLink['host'])) {
+            throw new \RuntimeException('file exists');
+        }
+        $linkActual = self::stripRootPrefix($localLink['host'], $localLink['root']);
+        $targetActual = self::stripRootPrefix($localTarget['host'], $localTarget['root']);
+        if ($linkActual === null || $targetActual === null) {
+            throw new \RuntimeException('permission denied: symlink escapes storage root');
+        }
+        $hostLink = $localLink['host'];
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $createTarget = str_replace('/', '\\', $localTarget['host']);
+            $createLink = str_replace('/', '\\', $hostLink);
+        } else {
+            $createTarget = self::relativePath(Path::dir(Path::fixAndClean($linkActual)), Path::fixAndClean($targetActual));
+            $createLink = $hostLink;
+        }
+        if (!@symlink($createTarget, $createLink)) {
+            throw new \RuntimeException('failed to create symlink');
+        }
+        return self::status($id, self::SFTP_OK);
+    }
+
+    /** Resolve a symlink target relative to the link's directory, staying inside the user's root. */
+    private function resolveSymlinkTarget(string $linkRel, string $target): string
+    {
+        $target = str_replace('\\', '/', $target);
+        if (preg_match('#^[A-Za-z]:#', $target) === 1) {
+            throw new \RuntimeException('permission denied: invalid symlink target');
+        }
+        if (str_starts_with($target, '/')) {
+            $parts = [];
+        } else {
+            $dir = Path::dir($linkRel);
+            $parts = $dir === '/' ? [] : explode('/', ltrim($dir, '/'));
+        }
+        foreach (explode('/', $target) as $part) {
+            if ($part === '' || $part === '.') {
+                continue;
+            }
+            if ($part === '..') {
+                if ($parts === []) {
+                    throw new \RuntimeException('permission denied: symlink target escapes root');
+                }
+                array_pop($parts);
+                continue;
+            }
+            $parts[] = $part;
+        }
+        return '/' . implode('/', $parts);
+    }
+
+    private function hostToActualTarget(string $hostTarget, array $local): string
+    {
+        $actual = self::stripRootPrefix($hostTarget, (string) $local['root']);
+        if ($actual === null) {
+            $realRoot = @realpath((string) $local['root']);
+            $realTarget = @realpath($hostTarget);
+            if ($realRoot !== false && $realTarget !== false) {
+                $actual = self::stripRootPrefix((string) $realTarget, (string) $realRoot);
+            }
+        }
+        if ($actual === null) {
+            throw new \RuntimeException('permission denied: symlink escapes storage root');
+        }
+        return Path::fixAndClean($actual);
+    }
+
+    private function actualToUserVirtual(string $actualTarget, array $storage): string
+    {
+        $mount = Path::actualMountPath((string) ($storage['mount_path'] ?? '/'));
+        $fullVirtual = Path::clean($mount . '/' . ltrim(Path::fixAndClean($actualTarget), '/'));
+        $base = Path::fixAndClean((string) ($this->user()['base_path'] ?? '/'));
+        if ($base === '/') {
+            return $fullVirtual;
+        }
+        if ($fullVirtual === $base) {
+            return '/';
+        }
+        if (str_starts_with($fullVirtual, $base . '/')) {
+            return substr($fullVirtual, strlen($base));
+        }
+        throw new \RuntimeException('permission denied: symlink target outside base path');
+    }
+
+    private static function cleanHostPath(string $path): string
+    {
+        $path = str_replace('\\', '/', $path);
+        $prefix = '';
+        if (preg_match('#^([A-Za-z]:)(/.*)?$#', $path, $m)) {
+            $prefix = $m[1];
+            $path = $m[2] ?? '/';
+        } elseif (str_starts_with($path, '//')) {
+            // Keep UNC prefix style simple: collapse duplicate slashes below.
+            $path = '/' . ltrim($path, '/');
+        }
+        return $prefix . Path::clean('/' . ltrim($path, '/'));
+    }
+
+    /** Return the storage-relative actual path when $host is inside $root, or null otherwise. */
+    private static function stripRootPrefix(string $host, string $root): ?string
+    {
+        $h = self::cleanHostPath($host);
+        $r = rtrim(self::cleanHostPath($root), '/');
+        if ($r === '') {
+            $r = '/';
+        }
+        $isWin = DIRECTORY_SEPARATOR === '\\';
+        if ($isWin ? strcasecmp($h, $r) === 0 : $h === $r) {
+            return '/';
+        }
+        $prefix = $r === '/' ? '/' : $r . '/';
+        $match = $isWin
+            ? strncasecmp($h, $prefix, strlen($prefix)) === 0
+            : strncmp($h, $prefix, strlen($prefix)) === 0;
+        if (!$match) {
+            return null;
+        }
+        return '/' . ltrim(substr($h, strlen($prefix)), '/');
+    }
+
+    private static function relativePath(string $fromDir, string $to): string
+    {
+        $from = array_values(array_filter(explode('/', Path::fixAndClean($fromDir)), static fn ($p) => $p !== ''));
+        $target = array_values(array_filter(explode('/', Path::fixAndClean($to)), static fn ($p) => $p !== ''));
+        $i = 0;
+        $fn = count($from);
+        $tn = count($target);
+        while ($i < $fn && $i < $tn && $from[$i] === $target[$i]) {
+            $i++;
+        }
+        $parts = array_merge(array_fill(0, $fn - $i, '..'), array_slice($target, $i));
+        return $parts === [] ? '.' : implode('/', $parts);
+    }
+
+    private static function readU32(string $data, int &$off): int
+    {
+        if ($off + 4 > strlen($data)) {
+            throw new \RuntimeException('bad message: truncated uint32');
+        }
+        $v = unpack('N', substr($data, $off, 4))[1];
+        $off += 4;
+        return (int) $v;
+    }
+
+    /** @return array{size:?int,permissions:?int,atime:?int,mtime:?int,unsupported:bool} */
+    private function readAttrs(string $data, int &$off): array
+    {
+        $flags = self::readU32($data, $off);
+        $attrs = [
+            'size' => null,
+            'permissions' => null,
+            'atime' => null,
+            'mtime' => null,
+            'unsupported' => false,
+        ];
+        if (($flags & self::ATTR_SIZE) !== 0) {
+            $attrs['size'] = $this->readU64($data, $off);
+        }
+        if (($flags & self::ATTR_UIDGID) !== 0) {
+            self::readU32($data, $off);
+            self::readU32($data, $off);
+            $attrs['unsupported'] = true;
+        }
+        if (($flags & self::ATTR_PERMISSIONS) !== 0) {
+            $attrs['permissions'] = self::readU32($data, $off);
+        }
+        if (($flags & self::ATTR_ACMODTIME) !== 0) {
+            $attrs['atime'] = self::readU32($data, $off);
+            $attrs['mtime'] = self::readU32($data, $off);
+        }
+        if (($flags & 0x80000000) !== 0) {
+            $count = self::readU32($data, $off);
+            for ($i = 0; $i < $count; $i++) {
+                self::readString($data, $off);
+                self::readString($data, $off);
+            }
+            $attrs['unsupported'] = true;
+        }
+        if (($flags & ~(self::ATTR_SIZE | self::ATTR_UIDGID | self::ATTR_PERMISSIONS | self::ATTR_ACMODTIME | 0x80000000)) !== 0) {
+            $attrs['unsupported'] = true;
+        }
+        return $attrs;
+    }
+
+    /** @param array{size:?int,permissions:?int,atime:?int,mtime:?int,unsupported:bool} $attrs */
+    private function setstat(int $id, string $data, int &$off, bool $handleBased): string
+    {
+        $handle = '';
+        $path = '';
+        if ($handleBased) {
+            $handle = self::readString($data, $off);
+        } else {
+            $path = self::readString($data, $off);
+        }
+        $attrs = $this->readAttrs($data, $off);
+        if ($attrs['unsupported']) {
+            throw new \RuntimeException('unsupported attribute');
+        }
+        if ($handleBased) {
+            if (!isset($this->handles[$handle])) {
+                throw new \RuntimeException('invalid handle');
+            }
+            $h = &$this->handles[$handle];
+            $type = (string) ($h['type'] ?? '');
+            if ($type === 'write') {
+                if ($attrs['size'] !== null) {
+                    if ($attrs['size'] < 0) {
+                        throw new \RuntimeException('invalid size');
+                    }
+                    if (!is_resource($h['fh'] ?? null)) {
+                        throw new \RuntimeException('invalid handle');
+                    }
+                    @fflush($h['fh']);
+                    if (!@ftruncate($h['fh'], $attrs['size'])) {
+                        throw new \RuntimeException('truncate failed');
+                    }
+                }
+                if ($attrs['permissions'] !== null) {
+                    $h['pending_perm'] = $attrs['permissions'] & 07777;
+                }
+                if ($attrs['mtime'] !== null) {
+                    $h['pending_mtime'] = (int) $attrs['mtime'];
+                }
+                return self::status($id, self::SFTP_OK);
+            }
+            $full = (string) ($h['path'] ?? '');
+            if ($full === '') {
+                throw new \RuntimeException('invalid handle');
+            }
+            $this->requireWritePath($full);
+            $obj = $this->app->fs->rawGet($full);
+            $this->applyPathAttrs($full, $obj, $attrs);
+            return self::status($id, self::SFTP_OK);
+        }
+        $full = $this->fullPath($path);
+        $this->requireWritePath($full);
+        $obj = $this->app->fs->rawGet($full);
+        $this->applyPathAttrs($full, $obj, $attrs);
+        return self::status($id, self::SFTP_OK);
+    }
+
+    /** @param array{size:?int,permissions:?int,atime:?int,mtime:?int,unsupported:bool} $attrs */
+    private function applyPathAttrs(string $full, Obj $obj, array $attrs): void
+    {
+        $needsLocal = $attrs['size'] !== null || $attrs['permissions'] !== null
+            || $attrs['mtime'] !== null || $attrs['atime'] !== null;
+        if (!$needsLocal) {
+            return;
+        }
+        $local = $this->resolveLocal($full);
+        if ($local === null) {
+            throw new \RuntimeException('setstat not supported for this storage');
+        }
+        $host = $local['host'];
+        if (!file_exists($host) && !is_link($host)) {
+            throw new \RuntimeException('object not found');
+        }
+        if ($attrs['size'] !== null) {
+            if ($obj->isDir) {
+                throw new \RuntimeException('is a directory');
+            }
+            if ($attrs['size'] < 0) {
+                throw new \RuntimeException('invalid size');
+            }
+            $fh = @fopen($host, 'r+b');
+            if ($fh === false) {
+                throw new \RuntimeException('failed to open file for truncate');
+            }
+            $ok = @ftruncate($fh, $attrs['size']);
+            @fclose($fh);
+            if (!$ok) {
+                throw new \RuntimeException('truncate failed');
+            }
+        }
+        if ($attrs['permissions'] !== null) {
+            $mode = $attrs['permissions'] & 07777;
+            if (!@chmod($host, $mode)) {
+                throw new \RuntimeException('chmod failed');
+            }
+            $this->permOverrides[$full] = $mode;
+        }
+        if ($attrs['mtime'] !== null || $attrs['atime'] !== null) {
+            $existing = @filemtime($host);
+            if ($existing === false) {
+                $existing = time();
+            }
+            $newMtime = $attrs['mtime'] !== null ? (int) $attrs['mtime'] : $existing;
+            $newAtime = $attrs['atime'] !== null ? (int) $attrs['atime'] : $existing;
+            if (!@touch($host, $newMtime, $newAtime)) {
+                throw new \RuntimeException('failed to set times');
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // Directory operations
     // ------------------------------------------------------------------
@@ -598,10 +1008,23 @@ final class SftpServer
                 continue;
             }
             $mtimeChild = $o->modified > 0 ? $o->modified : 0;
+            $childLocal = $this->resolveLocal($childFull);
+            if ($childLocal !== null && is_link($childLocal['host'])) {
+                $rawTarget = @readlink($childLocal['host']);
+                $lstat = @lstat($childLocal['host']);
+                $linkSize = is_string($rawTarget) ? strlen($rawTarget) : 0;
+                $linkMtime = is_array($lstat) ? (int) ($lstat['mtime'] ?? $mtimeChild) : $mtimeChild;
+                $entries[] = [
+                    'name' => $name,
+                    'longname' => self::longname($name, false, $linkSize, $linkMtime, 'lrwxrwxrwx'),
+                    'attrs' => $this->attrsRaw(false, $linkSize, $linkMtime, 0120777),
+                ];
+                continue;
+            }
             $entries[] = [
                 'name' => $name,
                 'longname' => self::longname($name, $o->isDir, (int) $o->size, $mtimeChild),
-                'attrs' => $this->attrsForObj($o),
+                'attrs' => $this->attrsForObj($o, $childFull),
             ];
         }
         $handle = $this->newHandle([
@@ -807,21 +1230,22 @@ final class SftpServer
         if ($type === 'dir') {
             $full = (string) $h['path'];
             $this->requireRead($full);
-            return $this->attrsForObj($this->app->fs->rawGet($full));
+            return $this->attrsForObj($this->app->fs->rawGet($full), $full);
         }
         if ($type === 'write') {
             $full = (string) $h['path'];
             try {
                 $this->requireRead($full);
-                return $this->attrsForObj($this->app->fs->rawGet($full));
+                return $this->attrsForObj($this->app->fs->rawGet($full), $full);
             } catch (\Throwable) {
                 $size = is_resource($h['fh'] ?? null) ? (int) (fstat($h['fh'])['size'] ?? 0) : 0;
-                return $this->attrsRaw(false, $size, time());
+                $mode = isset($h['pending_perm']) ? (0100000 | ((int) $h['pending_perm'] & 07777)) : null;
+                return $this->attrsRaw(false, $size, time(), $mode);
             }
         }
         $full = (string) ($h['path'] ?? '');
         $this->requireRead($full);
-        return $this->attrsForObj($this->app->fs->rawGet($full));
+        return $this->attrsForObj($this->app->fs->rawGet($full), $full);
     }
 
     private function readHandle(int $id, string $handle, int $offset, int $length): string
@@ -919,10 +1343,22 @@ final class SftpServer
                 @fflush($h['fh']);
                 @fclose($h['fh']);
             }
+            $mtime = isset($h['pending_mtime']) ? (int) $h['pending_mtime'] : time();
             try {
-                $this->app->fs->rawPut((string) $h['dir'], (string) $h['name'], (string) $h['tmp'], time());
+                $this->app->fs->rawPut((string) $h['dir'], (string) $h['name'], (string) $h['tmp'], $mtime);
             } finally {
                 @unlink((string) $h['tmp']);
+            }
+            if (isset($h['pending_perm'])) {
+                $full = (string) ($h['path'] ?? '');
+                $mode = (int) $h['pending_perm'] & 07777;
+                if ($full !== '') {
+                    $this->permOverrides[$full] = $mode;
+                    $local = $this->resolveLocal($full);
+                    if ($local !== null) {
+                        @chmod($local['host'], $mode);
+                    }
+                }
             }
             return self::status($id, self::SFTP_OK);
         }
@@ -1063,23 +1499,29 @@ final class SftpServer
         return $t > 0xFFFFFFFF ? 0xFFFFFFFF : $t;
     }
 
-    private function attrsRaw(bool $isDir, int $size, int $mtime): string
+    private function attrsRaw(bool $isDir, int $size, int $mtime, ?int $mode = null, ?int $atime = null): string
     {
         $flags = self::ATTR_SIZE | self::ATTR_UIDGID | self::ATTR_PERMISSIONS | self::ATTR_ACMODTIME;
-        $perms = $isDir ? 0040755 : 0100644;
+        $perms = $mode ?? ($isDir ? 0040755 : 0100644);
         $t = self::clampTime($mtime);
+        $at = self::clampTime($atime ?? $mtime);
         return pack('N', $flags)
             . $this->u64(max(0, $isDir ? 0 : $size))
             . pack('N', 0)
             . pack('N', 0)
             . pack('N', $perms)
-            . pack('N', $t)
+            . pack('N', $at)
             . pack('N', $t);
     }
 
-    private function attrsForObj(Obj $o): string
+    private function attrsForObj(Obj $o, string $full = ''): string
     {
-        return $this->attrsRaw($o->isDir, (int) $o->size, (int) $o->modified);
+        $mode = null;
+        if ($full !== '' && isset($this->permOverrides[$full])) {
+            $type = $o->isDir ? 0040000 : 0100000;
+            $mode = $type | ($this->permOverrides[$full] & 07777);
+        }
+        return $this->attrsRaw($o->isDir, (int) $o->size, (int) $o->modified, $mode);
     }
 
     private function u64(int $v): string
@@ -1097,9 +1539,9 @@ final class SftpServer
         return (int) (unpack($this->le64 ? 'P' : 'J', $chunk)[1] ?? 0);
     }
 
-    private static function longname(string $name, bool $isDir, int $size, int $mtime): string
+    private static function longname(string $name, bool $isDir, int $size, int $mtime, ?string $modeStr = null): string
     {
-        $mode = $isDir ? 'drwxr-xr-x' : '-rw-r--r--';
+        $mode = $modeStr ?? ($isDir ? 'drwxr-xr-x' : '-rw-r--r--');
         $time = $mtime > 0 ? $mtime : time();
         return sprintf('%s 1 openlist openlist %8d %s %s', $mode, $isDir ? 0 : $size, date('M d H:i', $time), $name);
     }

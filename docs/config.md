@@ -20,8 +20,10 @@
 | `OPENLIST_CORS_ALLOW_ORIGINS` / `_ALLOW_METHODS` / `_ALLOW_HEADERS` | 逗号分隔列表，覆盖 `cors.*` |
 | `OPENLIST_S3_ENABLE` / `_PORT` / `_SSL` / `_MULTIPART_TTL` | 覆盖 `s3.*`；`port=-1` 表示挂载到单端口 `/s3`，正数表示使用 `public/s3.php` 独立入口 |
 | `OPENLIST_FTP_ENABLE` / `_LISTEN` / `_FIND_PASV_PORT_ATTEMPTS` / `_ACTIVE_TRANSFER_PORT_NON_20` / `_IDLE_TIMEOUT` / `_CONNECTION_TIMEOUT` / `_DISABLE_ACTIVE_MODE` / `_DEFAULT_TRANSFER_BINARY` / `_ENABLE_ACTIVE_CONN_IP_CHECK` / `_ENABLE_PASV_CONN_IP_CHECK` | 覆盖 `ftp.*` |
+| `OPENLIST_FTP_PASV_PORTS` / `OPENLIST_FTP_LOGIN_MAX_FAILURES` / `OPENLIST_FTP_LOGIN_WINDOW` / `OPENLIST_FTP_LOGIN_LOCKOUT` / `OPENLIST_FTP_TLS_CERT` / `OPENLIST_FTP_TLS_KEY` | PHP 版独立 FTP 服务扩展：PASV 端口范围（`MIN-MAX`）、登录限流、显式 FTPS PEM 证书/私钥路径；也支持 `bin/ftp_server.php` 的 `--pasv-ports`、`--login-max-failures`、`--tls-cert`、`--tls-key` |
 | `OPENLIST_SFTP_ENABLE` / `_LISTEN` | 覆盖 `sftp.*` |
 | `OPENLIST_MCP_ENABLE` | 覆盖 `mcp.enable`，启用 `/mcp` MCP 服务端 |
+| `OPENLIST_MCP_SSE_TIMEOUT` / `OPENLIST_MCP_SSE_HEARTBEAT` | PHP 版扩展：MCP 持久 SSE 超时/心跳秒数（也支持 `config.json` 的 `mcp.sse_timeout`/`mcp.sse_heartbeat`，默认 60/15，最大 3600/300） |
 | `OPENLIST_PROXY_ADDRESS` / `OPENLIST_TLS_INSECURE_SKIP_VERIFY` / `OPENLIST_MAX_CONCURRENCY` / `OPENLIST_MAX_CONNECTIONS` / `OPENLIST_MAX_BLOCK_LIMIT` / `OPENLIST_MIN_FREE_MEMORY` / `OPENLIST_AUTO_MEMORY_LIMIT` / `OPENLIST_DELAYED_START` | 覆盖对应顶层字段 |
 | `OPENLIST_7Z` / `OPENLIST_UNRAR` | PHP 版扩展：rar/7z 压缩包预览/解压使用的外部工具路径；未设置时从 PATH 查找 `7z`/`7zz`/`7za`/`unrar`；rar 优先 unrar，缺失时回退支持 RAR 的 7z；需要 `proc_open` 可执行 |
 

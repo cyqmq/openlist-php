@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace OpenList\Protocol;
 
 use OpenList\App;
+use OpenList\Auth\Users;
+use OpenList\Support\EmbyAuth;
+use OpenList\Support\EmbyEventQueue;
 
 /**
  * Standalone pure-PHP WebSocket gateway for Emby clients.
@@ -29,10 +32,12 @@ final class EmbyWsServer
     public const DEFAULT_KEEPALIVE = 30.0;
     public const DEFAULT_READ_TIMEOUT = 90.0;
     public const DEFAULT_MAX_PAYLOAD = 4096;
+    public const DEFAULT_EVENT_POLL = 0.2;
 
     private const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
     private const MAX_HEADER_BYTES = 16384;
     private const MAX_CLIENT_WRITE_BUFFER = 262144;
+    private const MAX_EVENT_BYTES = 32768;
     private const SELECT_TICK_USEC = 100000;
 
     /** @var array<int,string> lower-case route paths handled by the gateway */
@@ -52,6 +57,11 @@ final class EmbyWsServer
     private float $readTimeout;
     private int $maxPayload;
     private bool $verbose;
+    private ?EmbyEventQueue $eventQueue = null;
+    private float $eventPoll;
+    private float $lastEventPoll = 0.0;
+    private int $eventsConsumed = 0;
+    private int $eventsSent = 0;
 
     /** @var resource|null */
     private $server = null;
@@ -66,7 +76,9 @@ final class EmbyWsServer
         float $keepalive = self::DEFAULT_KEEPALIVE,
         float $readTimeout = self::DEFAULT_READ_TIMEOUT,
         int $maxPayload = self::DEFAULT_MAX_PAYLOAD,
-        bool $verbose = true
+        bool $verbose = true,
+        ?EmbyEventQueue $eventQueue = null,
+        float $eventPoll = self::DEFAULT_EVENT_POLL
     ) {
         if ($keepalive <= 0) {
             throw new \InvalidArgumentException('keepalive interval must be > 0');
@@ -77,12 +89,25 @@ final class EmbyWsServer
         if ($maxPayload < 125) {
             throw new \InvalidArgumentException('max payload must be >= 125');
         }
+        if ($eventPoll <= 0) {
+            throw new \InvalidArgumentException('event poll interval must be > 0');
+        }
         $this->app = $app;
         $this->listen = $listen;
         $this->keepalive = $keepalive;
         $this->readTimeout = $readTimeout;
         $this->maxPayload = $maxPayload;
         $this->verbose = $verbose;
+        $this->eventQueue = $eventQueue;
+        $this->eventPoll = $eventPoll;
+    }
+
+    private function eventQueue(): EmbyEventQueue
+    {
+        if ($this->eventQueue === null) {
+            $this->eventQueue = new EmbyEventQueue($this->app->config->dataDir);
+        }
+        return $this->eventQueue;
     }
 
     /** Bind the listening TCP socket. Throws on invalid address or bind failure. */
@@ -153,6 +178,7 @@ final class EmbyWsServer
         while ($this->running) {
             $now = microtime(true);
             $this->runTimers($now);
+            $this->pollEvents($now);
 
             $read = [0 => $this->server];
             $write = [];
@@ -215,6 +241,12 @@ final class EmbyWsServer
         return $this->clients;
     }
 
+    /** @return array{consumed:int,sent:int} counters for debugging/tests */
+    public function eventStats(): array
+    {
+        return ['consumed' => $this->eventsConsumed, 'sent' => $this->eventsSent];
+    }
+
     private function log(string $message): void
     {
         if ($this->verbose) {
@@ -248,6 +280,14 @@ final class EmbyWsServer
                 'closeSent' => false,
                 'closeReason' => '',
                 'keepalives' => 0,
+                'authenticated' => false,
+                'userId' => 0,
+                'userName' => '',
+                'isAdmin' => false,
+                'sessionId' => '',
+                'deviceId' => '',
+                'clientName' => '',
+                'eventsSent' => 0,
             ];
             $this->log('client #' . $id . ' connected from ' . (string) $peer);
         }
@@ -274,6 +314,70 @@ final class EmbyWsServer
                 $this->clients[$id]['keepalives']++;
             }
         }
+    }
+
+    /**
+     * Claim queued Emby session events from the data-directory spool and push
+     * them to matching authenticated clients. Spool errors are logged and
+     * never interrupt the WebSocket loop.
+     */
+    private function pollEvents(float $now): void
+    {
+        if (($now - $this->lastEventPoll) < $this->eventPoll) {
+            return;
+        }
+        $this->lastEventPoll = $now;
+        try {
+            $events = $this->eventQueue()->consume((int) $now);
+        } catch (\Throwable $e) {
+            $this->log('event spool read failed: ' . $e->getMessage());
+            return;
+        }
+        foreach ($events as $event) {
+            try {
+                $this->broadcastEvent($event);
+            } catch (\Throwable $e) {
+                $this->log('event broadcast failed: ' . $e->getMessage());
+            }
+        }
+    }
+
+    /** @param array<string,mixed> $event */
+    private function broadcastEvent(array $event): void
+    {
+        $type = (string) ($event['type'] ?? '');
+        $message = $event['message'] ?? null;
+        $userId = (int) ($event['user_id'] ?? 0);
+        if (!is_array($message) || !in_array($type, EmbyEventQueue::TYPES, true)) {
+            return;
+        }
+        $payload = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (!is_string($payload) || $payload === '' || strlen($payload) > self::MAX_EVENT_BYTES) {
+            $this->log('dropped invalid/oversized event type=' . $type);
+            return;
+        }
+        $this->eventsConsumed++;
+        $sent = 0;
+        $frameSize = strlen($payload) + 10;
+        foreach (array_keys($this->clients) as $id) {
+            $id = (int) $id;
+            $c = $this->clients[$id] ?? null;
+            if ($c === null || !$c['handshaken'] || $c['closing'] || !$c['authenticated']) {
+                continue;
+            }
+            if ($userId !== 0 && (int) $c['userId'] !== $userId && !$c['isAdmin']) {
+                continue;
+            }
+            if (strlen($c['writeBuf']) + $frameSize > self::MAX_CLIENT_WRITE_BUFFER) {
+                $this->log('skipped event type=' . $type . ' for client #' . $id . ' (write buffer full)');
+                continue;
+            }
+            $this->queueFrame($id, self::OP_TEXT, $payload);
+            $this->clients[$id]['eventsSent']++;
+            $sent++;
+        }
+        $this->eventsSent += $sent;
+        $this->log('event ' . $type . ' user=' . $userId . ' -> ' . $sent . ' client(s)');
     }
 
     private function onReadable(int $id): void
@@ -427,6 +531,11 @@ final class EmbyWsServer
         if ($path === '') {
             $path = '/';
         }
+        $query = [];
+        $queryString = parse_url($target, PHP_URL_QUERY);
+        if (is_string($queryString) && $queryString !== '') {
+            parse_str($queryString, $query);
+        }
         if (strlen($path) > 1) {
             $path = rtrim($path, '/');
             if ($path === '') {
@@ -479,6 +588,21 @@ final class EmbyWsServer
             return;
         }
 
+        // Optional Emby authentication. Legacy/plain clients without a token
+        // still complete the upgrade (preserving the original gateway
+        // behaviour), but only authenticated connections receive session
+        // events. A supplied but invalid token is rejected with 401.
+        $token = EmbyAuth::tokenFromParts($headers, $query);
+        $user = null;
+        if ($token !== '') {
+            $user = EmbyAuth::userFromToken($this->app, $token);
+            if ($user === null) {
+                $this->httpError($id, 401, 'Unauthorized', 'Access token is invalid or expired');
+                return;
+            }
+        }
+        $clientInfo = EmbyAuth::clientInfoFromParts($headers, $query);
+
         $accept = base64_encode(sha1($key . self::WS_GUID, true));
         $handshake = "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\n"
@@ -486,11 +610,23 @@ final class EmbyWsServer
             . 'Sec-WebSocket-Accept: ' . $accept . "\r\n"
             . "\r\n";
         $now = microtime(true);
+        $userId = $user !== null ? (int) ($user['id'] ?? 0) : 0;
+        $deviceId = (string) $clientInfo['deviceId'];
         $this->clients[$id]['handshaken'] = true;
         $this->clients[$id]['lastRead'] = $now;
         $this->clients[$id]['lastKeepAlive'] = $now;
+        $this->clients[$id]['authenticated'] = $user !== null;
+        $this->clients[$id]['userId'] = $userId;
+        $this->clients[$id]['userName'] = $user !== null ? (string) ($user['username'] ?? '') : '';
+        $this->clients[$id]['isAdmin'] = $user !== null && Users::isAdmin($user);
+        $this->clients[$id]['sessionId'] = $user !== null ? EmbyAuth::sessionIdFor($userId, $deviceId) : '';
+        $this->clients[$id]['deviceId'] = $deviceId;
+        $this->clients[$id]['clientName'] = (string) $clientInfo['client'];
         $this->clients[$id]['writeBuf'] .= $handshake;
-        $this->log('client #' . $id . ' upgraded: GET ' . $path);
+        $this->log(
+            'client #' . $id . ' upgraded: GET ' . $path
+            . ($user !== null ? ' user=#' . $userId . ' session=' . $this->clients[$id]['sessionId'] : ' (anonymous)')
+        );
 
         // Frames pipelined in the same TCP segment as the upgrade request.
         if ($this->clients[$id]['readBuf'] !== '') {

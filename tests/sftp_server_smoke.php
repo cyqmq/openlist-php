@@ -403,7 +403,7 @@ try {
         scheck(!is_dir($fixtureDir . DIRECTORY_SEPARATOR . 'newdir'), 'rmdir removes empty directory');
 
         // --- Unsupported operations ----------------------------------------
-        scheck(sexpect_throw(fn () => $sftp->readlink('/hello.txt'), 'OP_UNSUPPORTED'), 'READLINK returns OP_UNSUPPORTED');
+        scheck(sexpect_throw(fn () => $sftp->readlink('/hello.txt'), 'FAILURE'), 'READLINK on a non-symlink returns FAILURE');
     } finally {
         if ($ssh !== null) {
             $ssh->close();

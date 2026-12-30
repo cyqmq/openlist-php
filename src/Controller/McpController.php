@@ -8,12 +8,14 @@ use OpenList\App;
 use OpenList\Auth\Users;
 use OpenList\Driver\DriverRegistry;
 use OpenList\Fs\Fs;
+use OpenList\Fs\MediaService;
 use OpenList\Fs\Obj;
 use OpenList\Fs\Policy;
 use OpenList\Fs\Types;
 use OpenList\Http\ApiException;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
+use OpenList\Support\McpEventStore;
 use OpenList\Support\McpSessionStore;
 use OpenList\Support\Path;
 use OpenList\Support\Util;
@@ -64,7 +66,7 @@ final class McpController
         $this->app->user = $user;
         $method = strtoupper($request->method);
         if ($method === 'GET') {
-            return $this->handleGet($request);
+            return $this->handleGet($request, $user);
         }
         if ($method === 'POST') {
             return $this->handlePost($request, $user);
@@ -240,12 +242,133 @@ final class McpController
     // GET / DELETE handlers
     // ------------------------------------------------------------------
 
-    private function handleGet(Request $request): Response
+    private function handleGet(Request $request, array $user): Response
     {
         if (!$this->validateOrigin($request)) {
             return $this->emptyResponse(403);
         }
-        return $this->emptyResponse(405, ['Allow' => 'POST, DELETE']);
+        $sid = trim($request->header(self::SESSION_HEADER));
+        if ($sid === '') {
+            return $this->emptyResponse(405, ['Allow' => 'POST, DELETE']);
+        }
+        $accept = self::acceptKinds($request->header('accept'));
+        if (!$accept['sse']) {
+            return $this->emptyResponse(406, ['Allow' => 'POST, DELETE']);
+        }
+        $session = $this->sessions()->get($sid);
+        if ($session === null) {
+            return $this->emptyResponse(404);
+        }
+        if ((int) ($session['user_id'] ?? 0) !== (int) ($user['id'] ?? 0)) {
+            return $this->emptyResponse(404);
+        }
+        $protocolHeader = trim($request->header(self::PROTOCOL_HEADER));
+        $negotiated = (string) ($session['protocol_version'] ?? '');
+        if (!$this->validateRequestProtocolVersion($protocolHeader, $negotiated)) {
+            return $this->jsonRpcError(400, null, -32000, 'missing or unsupported MCP protocol version');
+        }
+        $events = new McpEventStore($this->app->config);
+        $events->pruneExpired();
+        $timeout = $this->sseOption('sse_timeout', 'OPENLIST_MCP_SSE_TIMEOUT', 60, 1, 3600);
+        $heartbeat = $this->sseOption('sse_heartbeat', 'OPENLIST_MCP_SSE_HEARTBEAT', 15, 1, 300);
+        $response = $this->emptyResponse(200, [
+            'Content-Type' => 'text/event-stream; charset=utf-8',
+            'Cache-Control' => 'no-cache, no-transform',
+            'Connection' => 'keep-alive',
+            'X-Accel-Buffering' => 'no',
+            'MCP-Session-Id' => $sid,
+        ]);
+        $response->stream = function (Response $r) use ($events, $sid, $user, $timeout, $heartbeat): void {
+            $this->streamSse($events, $sid, $user, $timeout, $heartbeat);
+        };
+        return $response;
+    }
+
+    private function sseOption(string $cfgKey, string $envKey, int $default, int $min, int $max): int
+    {
+        $value = null;
+        $cfg = $this->app->config->get('mcp', []);
+        if (is_array($cfg) && array_key_exists($cfgKey, $cfg)) {
+            $value = $cfg[$cfgKey];
+        }
+        $env = getenv($envKey);
+        if ($env !== false && trim((string) $env) !== '') {
+            $value = trim((string) $env);
+        }
+        if ($value === null || $value === '' || !is_numeric($value)) {
+            return $default;
+        }
+        $n = (int) $value;
+        if ($n < $min) {
+            $n = $min;
+        }
+        if ($n > $max) {
+            $n = $max;
+        }
+        return $n;
+    }
+
+    /**
+     * Bounded persistent SSE stream for GET /mcp (session bound).
+     *
+     * Emits keep-alive comments and drains queued JSON-RPC notifications from
+     * McpEventStore. The stream terminates on client disconnect, timeout, or
+     * session deletion/expiry, and always removes its stream marker.
+     */
+    private function streamSse(McpEventStore $events, string $sid, array $user, int $timeout, int $heartbeat): void
+    {
+        @ini_set('zlib.output_compression', '0');
+        $events->markStream($sid);
+        $store = $this->sessions();
+        $deadline = microtime(true) + $timeout;
+        $lastBeat = microtime(true);
+        $lastSessionCheck = microtime(true);
+        try {
+            echo "retry: 3000\n\n";
+            echo ": connected\n\n";
+            if (ob_get_level() > 0) {
+                @ob_flush();
+            }
+            @flush();
+            while (true) {
+                if (connection_aborted()) {
+                    break;
+                }
+                $drained = $events->drain($sid, McpEventStore::MAX_BATCH);
+                if ($drained !== []) {
+                    foreach ($drained as $json) {
+                        echo "event: message\ndata: " . $json . "\n\n";
+                    }
+                    if (ob_get_level() > 0) {
+                        @ob_flush();
+                    }
+                    @flush();
+                    $lastBeat = microtime(true);
+                }
+                $now = microtime(true);
+                if ($now >= $deadline) {
+                    break;
+                }
+                if (($now - $lastSessionCheck) >= 1.0) {
+                    $session = $store->get($sid);
+                    if ($session === null || (int) ($session['user_id'] ?? 0) !== (int) ($user['id'] ?? 0)) {
+                        break;
+                    }
+                    $lastSessionCheck = $now;
+                }
+                if (($now - $lastBeat) >= $heartbeat) {
+                    echo ": keep-alive\n\n";
+                    if (ob_get_level() > 0) {
+                        @ob_flush();
+                    }
+                    @flush();
+                    $lastBeat = $now;
+                }
+                usleep(100000);
+            }
+        } finally {
+            $events->clearStream($sid);
+        }
     }
 
     private function handleDelete(Request $request, array $user): Response
@@ -262,6 +385,7 @@ final class McpController
             return $this->emptyResponse(404);
         }
         $this->sessions()->delete($sid);
+        (new McpEventStore($this->app->config))->clear($sid);
         return $this->emptyResponse(204);
     }
 
@@ -281,7 +405,7 @@ final class McpController
         $this->sse = self::wantsSse($acceptHeader);
         $raw = $request->rawBody();
         if (strlen($raw) > (1 << 20)) {
-            $raw = substr($raw, 0, 1 << 20);
+            return $this->jsonRpcError(413, null, -32600, 'request body too large');
         }
         $obj = json_decode($raw);
         if (!($obj instanceof \stdClass)) {
@@ -343,27 +467,27 @@ final class McpController
                 if (!$this->sessions()->sessionInitialized($sid)) {
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
                 }
-                return $this->jsonRpcResult(200, $reqId, ['resources' => []]);
+                return $this->handleResourcesList($reqId, $params);
             case 'resources/templates/list':
                 if (!$this->sessions()->sessionInitialized($sid)) {
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
                 }
-                return $this->jsonRpcResult(200, $reqId, ['resourceTemplates' => []]);
+                return $this->handleResourcesTemplatesList($reqId, $params);
             case 'resources/read':
                 if (!$this->sessions()->sessionInitialized($sid)) {
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
                 }
-                return $this->jsonRpcError(200, $reqId, -32002, 'resource not found');
+                return $this->handleResourcesRead($user, $reqId, $params);
             case 'prompts/list':
                 if (!$this->sessions()->sessionInitialized($sid)) {
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
                 }
-                return $this->jsonRpcResult(200, $reqId, ['prompts' => []]);
+                return $this->handlePromptsList($reqId, $params);
             case 'prompts/get':
                 if (!$this->sessions()->sessionInitialized($sid)) {
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
                 }
-                return $this->jsonRpcError(200, $reqId, -32602, 'unknown prompt');
+                return $this->handlePromptsGet($reqId, $params);
             default:
                 return $this->jsonRpcError(200, $reqId, -32601, 'method "' . $method . '" not implemented yet');
         }
@@ -396,7 +520,7 @@ final class McpController
                 'name' => 'OpenList MCP',
                 'version' => self::SERVER_VERSION,
             ],
-            'instructions' => 'Complete initialization with notifications/initialized, then use tools/list and tools/call. Available tools include openlist.fs.list, openlist.fs.get, and openlist.fs.link.',
+            'instructions' => 'Complete initialization with notifications/initialized, then use tools/list and tools/call. Available tools include openlist.fs.list, openlist.fs.get, and openlist.fs.link. Read-only resources and prompt templates are available via resources/list, resources/read, prompts/list and prompts/get.',
         ];
         return $this->jsonRpcResult(200, $reqId, $result, ['MCP-Session-Id' => (string) $session['id']]);
     }
@@ -461,6 +585,421 @@ final class McpController
             return $this->jsonRpcError(200, $reqId, -32602, 'invalid tools/list params');
         }
         return $this->jsonRpcResult(200, $reqId, ['tools' => $this->tools()]);
+    }
+
+    // ------------------------------------------------------------------
+    // resources/list, resources/templates/list, resources/read
+    // ------------------------------------------------------------------
+
+    /** @param array<string,mixed> $s */
+    private function storageResourceMeta(array $s): array
+    {
+        return [
+            'id' => (int) ($s['id'] ?? 0),
+            'mount_path' => (string) ($s['mount_path'] ?? ''),
+            'order' => (int) ($s['order'] ?? 0),
+            'driver' => (string) ($s['driver'] ?? ''),
+            'status' => (string) ($s['status'] ?? ''),
+            'remark' => (string) ($s['remark'] ?? ''),
+            'modified' => (string) ($s['modified'] ?? ''),
+            'disabled' => (bool) ($s['disabled'] ?? false),
+            'web_proxy' => (bool) ($s['web_proxy'] ?? false),
+            'webdav_policy' => (string) ($s['webdav_policy'] ?? ''),
+            'enable_sign' => (bool) ($s['enable_sign'] ?? false),
+        ];
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    private function resources(): array
+    {
+        $out = [
+            [
+                'uri' => 'openlist://server/info',
+                'name' => 'OpenList Server Info',
+                'description' => 'Read-only OpenList server, enabled storage and media library summary metadata.',
+                'mimeType' => 'application/json',
+            ],
+            [
+                'uri' => 'openlist://storages',
+                'name' => 'OpenList Storages',
+                'description' => 'Enabled OpenList storage mounts and non-sensitive storage metadata.',
+                'mimeType' => 'application/json',
+            ],
+            [
+                'uri' => 'openlist://media/scan-paths',
+                'name' => 'OpenList Media Scan Paths',
+                'description' => 'Configured media library scan paths (read-only).',
+                'mimeType' => 'application/json',
+            ],
+        ];
+        foreach ($this->app->store->enabledStorages() as $s) {
+            $mount = (string) ($s['mount_path'] ?? '/');
+            $driver = (string) ($s['driver'] ?? '');
+            $out[] = [
+                'uri' => 'openlist://storage/' . (int) ($s['id'] ?? 0),
+                'name' => 'Storage ' . $mount,
+                'description' => 'Read-only metadata for storage mount ' . $mount . ($driver !== '' ? ' (' . $driver . ')' : '') . '.',
+                'mimeType' => 'application/json',
+            ];
+        }
+        return $out;
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    private function resourceTemplates(): array
+    {
+        return [
+            [
+                'uriTemplate' => 'openlist://fs/{path}',
+                'name' => 'OpenList FS Path',
+                'description' => 'Read-only directory listing or file metadata for a virtual path, for example openlist://fs/mcpdata.',
+                'mimeType' => 'application/json',
+            ],
+            [
+                'uriTemplate' => 'openlist://storage/{id}',
+                'name' => 'OpenList Storage',
+                'description' => 'Read-only metadata for an enabled storage by numeric id.',
+                'mimeType' => 'application/json',
+            ],
+        ];
+    }
+
+    private function handleResourcesList(mixed $reqId, mixed $params): Response
+    {
+        if ($params !== null && (!is_array($params) || (array_is_list($params) && $params !== []))) {
+            return $this->jsonRpcError(200, $reqId, -32602, 'invalid resources/list params');
+        }
+        return $this->jsonRpcResult(200, $reqId, ['resources' => $this->resources()]);
+    }
+
+    private function handleResourcesTemplatesList(mixed $reqId, mixed $params): Response
+    {
+        if ($params !== null && (!is_array($params) || (array_is_list($params) && $params !== []))) {
+            return $this->jsonRpcError(200, $reqId, -32602, 'invalid resources/templates/list params');
+        }
+        return $this->jsonRpcResult(200, $reqId, ['resourceTemplates' => $this->resourceTemplates()]);
+    }
+
+    private function handleResourcesRead(array $user, mixed $reqId, mixed $params): Response
+    {
+        if (!is_array($params) || $params === [] || array_is_list($params)) {
+            return $this->jsonRpcError(400, $reqId, -32602, 'invalid resources/read params');
+        }
+        $uri = $params['uri'] ?? null;
+        if (!is_string($uri) || trim($uri) === '') {
+            return $this->jsonRpcError(400, $reqId, -32602, 'invalid resources/read params');
+        }
+        $uri = trim($uri);
+        $data = $this->readResource($user, $uri);
+        if ($data === null) {
+            return $this->jsonRpcError(200, $reqId, -32002, 'resource not found');
+        }
+        $json = (string) json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        return $this->jsonRpcResult(200, $reqId, [
+            'contents' => [[
+                'uri' => $uri,
+                'mimeType' => 'application/json',
+                'text' => $json,
+            ]],
+        ]);
+    }
+
+    /** @return array<string,mixed>|null */
+    private function readResource(array $user, string $uri): ?array
+    {
+        if ($uri === 'openlist://server/info') {
+            $storages = array_map(fn (array $s): array => $this->storageResourceMeta($s), $this->app->store->enabledStorages());
+            $media = ['scan_path_count' => 0, 'item_counts' => []];
+            try {
+                $svc = new MediaService($this->app);
+                $paths = $svc->scanPaths();
+                $counts = [];
+                foreach (MediaService::TYPES as $type) {
+                    $counts[$type] = $svc->countItems($type);
+                }
+                $media = ['scan_path_count' => count($paths), 'item_counts' => $counts];
+            } catch (\Throwable) {
+            }
+            return [
+                'name' => 'OpenList MCP',
+                'server_version' => self::SERVER_VERSION,
+                'protocol_version' => self::PROTOCOL_VERSION,
+                'storage_count' => count($storages),
+                'storages' => $storages,
+                'media' => $media,
+            ];
+        }
+        if ($uri === 'openlist://storages') {
+            $storages = array_map(fn (array $s): array => $this->storageResourceMeta($s), $this->app->store->enabledStorages());
+            return ['total' => count($storages), 'storages' => $storages];
+        }
+        if ($uri === 'openlist://media/scan-paths') {
+            try {
+                $paths = (new MediaService($this->app))->scanPaths();
+            } catch (\Throwable) {
+                return null;
+            }
+            return ['total' => count($paths), 'scan_paths' => $paths];
+        }
+        if (preg_match('#^openlist://storage/(\d+)$#', $uri, $m)) {
+            $id = (int) $m[1];
+            foreach ($this->app->store->enabledStorages() as $s) {
+                if ((int) ($s['id'] ?? 0) === $id) {
+                    return $this->storageResourceMeta($s);
+                }
+            }
+            return null;
+        }
+        if ($uri === 'openlist://fs' || str_starts_with($uri, 'openlist://fs/')) {
+            return $this->readFsResource($user, substr($uri, strlen('openlist://fs')));
+        }
+        return null;
+    }
+
+    /** @return array<string,mixed>|null */
+    private function readFsResource(array $user, string $rawPath): ?array
+    {
+        $path = rawurldecode($rawPath);
+        if ($path === '') {
+            $path = '/';
+        }
+        $reqPath = self::userPath($user, $path, $err);
+        if ($reqPath === null) {
+            return null;
+        }
+        $meta = $this->app->fs->nearestMeta($reqPath);
+        if (!Policy::canRead($user, $meta, $reqPath) || !Policy::canAccess($user, $meta, $reqPath, '')) {
+            return null;
+        }
+        $this->app->meta = $meta;
+        try {
+            $obj = $this->app->fs->rawGet($reqPath, false);
+            if (!$obj->isDir) {
+                return [
+                    'path' => $reqPath,
+                    'type' => 'file',
+                    'name' => $obj->name,
+                    'size' => $obj->size,
+                    'is_dir' => false,
+                    'modified' => Util::rfc3339($obj->modified),
+                    'created' => Util::rfc3339($obj->created ?: $obj->modified),
+                    'file_type' => Types::objType($obj->name, false),
+                    'provider' => $obj->provider,
+                ];
+            }
+            $objs = $this->app->fs->rawList($reqPath, false);
+            if (Policy::shouldHideByMeta($user, $meta, $reqPath)) {
+                $hide = (string) ($meta['hide'] ?? '');
+                if ($hide !== '') {
+                    $objs = array_values(array_filter($objs, static fn (Obj $o): bool => !Policy::matchesHide($o->name, $hide)));
+                }
+            }
+            $items = [];
+            $total = 0;
+            foreach ($objs as $o) {
+                $objPath = Path::join($reqPath, $o->name);
+                $objMeta = $o->isDir ? $this->app->fs->nearestMeta($objPath) : $meta;
+                if (!Policy::canRead($user, $objMeta, $objPath)) {
+                    continue;
+                }
+                $total++;
+                if (count($items) < 500) {
+                    $items[] = [
+                        'name' => $o->name,
+                        'is_dir' => $o->isDir,
+                        'size' => $o->size,
+                        'modified' => Util::rfc3339($o->modified),
+                        'type' => Types::objType($o->name, $o->isDir),
+                    ];
+                }
+            }
+            return [
+                'path' => $reqPath,
+                'type' => 'directory',
+                'is_dir' => true,
+                'total' => $total,
+                'truncated' => $total > count($items),
+                'content' => $items,
+            ];
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // prompts/list, prompts/get
+    // ------------------------------------------------------------------
+
+    /** @return array<int,array<string,mixed>> */
+    private function prompts(): array
+    {
+        return [
+            [
+                'name' => 'openlist_explore',
+                'title' => 'Explore OpenList Path',
+                'description' => 'Guide the model to browse an OpenList directory with openlist.fs.list and summarize what is available.',
+                'arguments' => [
+                    ['name' => 'path', 'description' => 'Virtual path to explore, for example / or /mcpdata.', 'required' => true],
+                    ['name' => 'goal', 'description' => 'Optional focus for the exploration.', 'required' => false],
+                ],
+            ],
+            [
+                'name' => 'openlist_file_info',
+                'title' => 'Inspect OpenList File',
+                'description' => 'Guide the model to inspect a file or directory with openlist.fs.get.',
+                'arguments' => [
+                    ['name' => 'path', 'description' => 'Virtual path to inspect, for example /mcpdata/hello.txt.', 'required' => true],
+                ],
+            ],
+            [
+                'name' => 'openlist_share_link',
+                'title' => 'Get OpenList File Link',
+                'description' => 'Guide the model to obtain a usable link with openlist.fs.link.',
+                'arguments' => [
+                    ['name' => 'path', 'description' => 'Virtual file path, for example /mcpdata/hello.txt.', 'required' => true],
+                ],
+            ],
+            [
+                'name' => 'openlist_storage_overview',
+                'title' => 'OpenList Storage Overview',
+                'description' => 'Summarize enabled storage mounts and media library scan paths using read-only resources.',
+                'arguments' => [
+                    ['name' => 'mount_path', 'description' => 'Optional mount path to focus on.', 'required' => false],
+                ],
+            ],
+        ];
+    }
+
+    private function handlePromptsList(mixed $reqId, mixed $params): Response
+    {
+        if ($params !== null && (!is_array($params) || (array_is_list($params) && $params !== []))) {
+            return $this->jsonRpcError(200, $reqId, -32602, 'invalid prompts/list params');
+        }
+        return $this->jsonRpcResult(200, $reqId, ['prompts' => $this->prompts()]);
+    }
+
+    private function handlePromptsGet(mixed $reqId, mixed $params): Response
+    {
+        if (!is_array($params) || $params === [] || array_is_list($params)) {
+            return $this->jsonRpcError(400, $reqId, -32602, 'invalid prompts/get params');
+        }
+        $name = $params['name'] ?? null;
+        if (!is_string($name) || $name === '') {
+            return $this->jsonRpcError(400, $reqId, -32602, 'invalid prompts/get params');
+        }
+        $args = array_key_exists('arguments', $params) ? $params['arguments'] : null;
+        if ($args === null) {
+            $args = [];
+        }
+        if (!is_array($args) || (array_is_list($args) && $args !== [])) {
+            return $this->jsonRpcError(400, $reqId, -32602, 'invalid prompts/get params');
+        }
+        foreach ($args as $key => $value) {
+            if (!is_string($key) || !is_string($value)) {
+                return $this->jsonRpcError(400, $reqId, -32602, 'invalid prompts/get params');
+            }
+        }
+        $errCode = null;
+        $errMessage = null;
+        $result = $this->buildPrompt($name, $args, $errCode, $errMessage);
+        if ($result === null) {
+            return $this->jsonRpcError(200, $reqId, $errCode, $errMessage);
+        }
+        return $this->jsonRpcResult(200, $reqId, $result);
+    }
+
+    /** @param array<string,string> $args */
+    private function promptPath(array $args, string &$error): ?string
+    {
+        $raw = trim((string) ($args['path'] ?? ''));
+        if ($raw === '') {
+            $error = 'missing required prompt argument: path';
+            return null;
+        }
+        if (str_contains($raw, "\0")) {
+            $error = 'invalid prompt argument: path';
+            return null;
+        }
+        return Path::fixAndClean($raw);
+    }
+
+    /**
+     * @param array<string,string> $args
+     * @return array<string,mixed>|null
+     */
+    private function buildPrompt(string $name, array $args, ?int &$errCode = null, ?string &$errMessage = null): ?array
+    {
+        $errCode = -32602;
+        $errMessage = 'unknown prompt';
+        switch ($name) {
+            case 'openlist_explore':
+                $error = '';
+                $path = $this->promptPath($args, $error);
+                if ($path === null) {
+                    $errMessage = $error;
+                    return null;
+                }
+                $goal = trim((string) ($args['goal'] ?? ''));
+                $goalLine = $goal !== '' ? "\nFocus on this goal: " . $goal : '';
+                $text = "Use the OpenList MCP tools to explore the virtual directory \"{$path}\".\n"
+                    . "1. Call openlist.fs.list with path \"{$path}\".\n"
+                    . "2. Summarize the directories and files (names, sizes and types), and mention pagination when the total exceeds the returned items.{$goalLine}\n"
+                    . 'Only describe entries present in the tool results; do not invent files.';
+                return [
+                    'description' => 'Explore OpenList directory ' . $path,
+                    'messages' => [[
+                        'role' => 'user',
+                        'content' => ['type' => 'text', 'text' => $text],
+                    ]],
+                ];
+            case 'openlist_file_info':
+                $error = '';
+                $path = $this->promptPath($args, $error);
+                if ($path === null) {
+                    $errMessage = $error;
+                    return null;
+                }
+                $text = "Inspect the OpenList path \"{$path}\" by calling openlist.fs.get with path \"{$path}\".\n"
+                    . 'Report whether it is a file or directory, its size and modified time, the provider, and any related sidecar files. '
+                    . 'If the tool returns an error, explain the error instead of guessing.';
+                return [
+                    'description' => 'Inspect OpenList path ' . $path,
+                    'messages' => [[
+                        'role' => 'user',
+                        'content' => ['type' => 'text', 'text' => $text],
+                    ]],
+                ];
+            case 'openlist_share_link':
+                $error = '';
+                $path = $this->promptPath($args, $error);
+                if ($path === null) {
+                    $errMessage = $error;
+                    return null;
+                }
+                $text = "Call openlist.fs.link with path \"{$path}\" to obtain link information for this file.\n"
+                    . 'Explain the returned url_type, url, download_url and any optional proxy_url or header fields, and warn that links may expire.';
+                return [
+                    'description' => 'Get link for OpenList path ' . $path,
+                    'messages' => [[
+                        'role' => 'user',
+                        'content' => ['type' => 'text', 'text' => $text],
+                    ]],
+                ];
+            case 'openlist_storage_overview':
+                $mount = trim((string) ($args['mount_path'] ?? ''));
+                $focus = $mount !== '' ? ' Focus on the mount path "' . Path::fixAndClean($mount) . '".' : '';
+                $text = "Read the OpenList resources openlist://server/info, openlist://storages and openlist://media/scan-paths, then summarize the enabled storage mounts, their drivers and statuses, and the configured media scan paths.{$focus}\n"
+                    . 'Do not fabricate credentials or storage additions; only report metadata returned by the resources.';
+                return [
+                    'description' => 'Summarize OpenList storage overview',
+                    'messages' => [[
+                        'role' => 'user',
+                        'content' => ['type' => 'text', 'text' => $text],
+                    ]],
+                ];
+            default:
+                return null;
+        }
     }
 
     // ------------------------------------------------------------------

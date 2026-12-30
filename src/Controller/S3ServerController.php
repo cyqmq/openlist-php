@@ -295,6 +295,165 @@ final class S3ServerController
     // Bucket versioning (optional extension; upstream Go disables versioning)
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // Object metadata (x-amz-meta-* and HTTP response headers)
+    // ------------------------------------------------------------------
+
+    /** Standard headers persisted per object (lower-case request header names). */
+    private const METADATA_HEADER_NAMES = [
+        'content-type' => 'Content-Type',
+        'cache-control' => 'Cache-Control',
+        'content-disposition' => 'Content-Disposition',
+        'content-encoding' => 'Content-Encoding',
+        'content-language' => 'Content-Language',
+        'expires' => 'Expires',
+    ];
+
+    /**
+     * Normalize a metadata map: lower-case keys, keep the supported response
+     * headers plus x-amz-meta-* entries and drop empty / malformed values.
+     *
+     * @return array<string,string>
+     */
+    private function normalizeMetadata(mixed $meta): array
+    {
+        if (!is_array($meta)) {
+            return [];
+        }
+        $out = [];
+        foreach ($meta as $k => $v) {
+            if (!is_string($k) && !is_int($k)) {
+                continue;
+            }
+            if (is_array($v) || is_object($v) || is_bool($v)) {
+                continue;
+            }
+            $key = strtolower(trim((string) $k));
+            if ($key === '') {
+                continue;
+            }
+            $allowed = isset(self::METADATA_HEADER_NAMES[$key])
+                || (str_starts_with($key, 'x-amz-meta-') && strlen($key) > strlen('x-amz-meta-'));
+            if (!$allowed) {
+                continue;
+            }
+            // Header names/values must not contain CR/LF (response splitting).
+            if (preg_match('/[\r\n]/', $key . (string) $v)) {
+                continue;
+            }
+            $value = trim((string) $v);
+            if ($value === '') {
+                continue;
+            }
+            $out[$key] = $value;
+        }
+        ksort($out, SORT_STRING);
+        return $out;
+    }
+
+    /**
+     * Collect persisted object metadata from a PUT / CreateMultipartUpload request.
+     *
+     * @return array<string,string>
+     */
+    private function metadataFromRequest(Request $request): array
+    {
+        $meta = [];
+        foreach (array_keys(self::METADATA_HEADER_NAMES) as $name) {
+            $value = trim($request->header($name));
+            if ($value !== '') {
+                $meta[$name] = $value;
+            }
+        }
+        foreach ($request->headers as $k => $v) {
+            $key = strtolower((string) $k);
+            if (str_starts_with($key, 'x-amz-meta-') && strlen($key) > strlen('x-amz-meta-')) {
+                $value = trim((string) $v);
+                if ($value !== '') {
+                    $meta[$key] = $value;
+                }
+            }
+        }
+        return $this->normalizeMetadata($meta);
+    }
+
+    /**
+     * Normalize metadata stored on a version manifest entry. Older entries only
+     * have contentType, so preserve that as the content-type fallback.
+     *
+     * @param array<string,mixed> $entry
+     * @return array<string,string>
+     */
+    private function entryMetadata(array $entry): array
+    {
+        $meta = $this->normalizeMetadata($entry['metadata'] ?? []);
+        if (!isset($meta['content-type'])) {
+            $ct = trim((string) ($entry['contentType'] ?? ''));
+            if ($ct !== '') {
+                $meta['content-type'] = $ct;
+            }
+        }
+        return $this->normalizeMetadata($meta);
+    }
+
+    /**
+     * Build response headers for an object from persisted metadata.
+     * Metadata is optional: legacy objects without metadata fall back to the
+     * MIME type inferred from the key extension.
+     *
+     * @param array<string,mixed> $meta
+     * @return array<string,string>
+     */
+    private function metadataResponseHeaders(array $meta, string $key, bool $defaultDisposition): array
+    {
+        $meta = $this->normalizeMetadata($meta);
+        $headers = [];
+        $ct = (string) ($meta['content-type'] ?? '');
+        $headers['Content-Type'] = $ct !== '' ? $ct : StaticController::mimeType($key);
+        foreach (self::METADATA_HEADER_NAMES as $name => $header) {
+            if ($name === 'content-type') {
+                continue;
+            }
+            if (isset($meta[$name])) {
+                $headers[$header] = $meta[$name];
+            }
+        }
+        if (!isset($headers['Content-Disposition']) && $defaultDisposition) {
+            $headers['Content-Disposition'] = self::contentDisposition(Path::base($key));
+        }
+        foreach ($meta as $name => $value) {
+            if (str_starts_with($name, 'x-amz-meta-')) {
+                $headers[$name] = $value;
+            }
+        }
+        return $headers;
+    }
+
+    /**
+     * Metadata for the current VFS object at $key. When versioning tracks the
+     * current version the manifest entry is authoritative; otherwise (never
+     * versioned or pre-versioning null object) fall back to the unversioned
+     * metadata map.
+     *
+     * @return array<string,string>
+     */
+    private function currentMetadata(array $bucket, string $key): array
+    {
+        $state = $this->readVersionState($bucket);
+        $cur = $state['current'][$key] ?? null;
+        if (is_string($cur) && $cur !== '') {
+            foreach (($state['entries'][$key] ?? []) as $e) {
+                if ((string) ($e['versionId'] ?? '') === $cur) {
+                    if (!empty($e['deleteMarker'])) {
+                        return [];
+                    }
+                    return $this->entryMetadata($e);
+                }
+            }
+        }
+        return $this->normalizeMetadata($state['metadata'][$key] ?? []);
+    }
+
     private function versionDir(array $bucket): string
     {
         return $this->app->config->dataDir . DIRECTORY_SEPARATOR . 's3_versions' . DIRECTORY_SEPARATOR . sha1((string) $bucket['name']);
@@ -364,10 +523,10 @@ final class S3ServerController
         return Response::raw('', 'application/xml', 200);
     }
 
-    /** @return array{entries:array<string,array<int,array<string,mixed>>>,current:array<string,string>} */
+    /** @return array{entries:array<string,array<int,array<string,mixed>>>,current:array<string,string>,metadata:array<string,array<string,string>>} */
     private function emptyVersionState(): array
     {
-        return ['entries' => [], 'current' => []];
+        return ['entries' => [], 'current' => [], 'metadata' => []];
     }
 
     private function normalizeVersionState(mixed $data): array
@@ -391,14 +550,24 @@ final class S3ServerController
                     if ($vid === '') {
                         continue;
                     }
+                    $contentType = (string) ($e['contentType'] ?? '');
+                    $meta = $e['metadata'] ?? null;
+                    if (!is_array($meta)) {
+                        $meta = $contentType !== '' ? ['content-type' => $contentType] : [];
+                    }
+                    $meta = $this->normalizeMetadata($meta);
+                    if ($contentType === '' && isset($meta['content-type'])) {
+                        $contentType = $meta['content-type'];
+                    }
                     $clean[] = [
                         'versionId' => $vid,
                         'deleteMarker' => !empty($e['deleteMarker']),
                         'etag' => (string) ($e['etag'] ?? ''),
                         'size' => (int) ($e['size'] ?? 0),
                         'lastModified' => (int) ($e['lastModified'] ?? 0),
-                        'contentType' => (string) ($e['contentType'] ?? ''),
+                        'contentType' => $contentType,
                         'contentFile' => (string) ($e['contentFile'] ?? ''),
+                        'metadata' => $meta,
                     ];
                 }
                 if ($clean !== []) {
@@ -411,6 +580,15 @@ final class S3ServerController
             foreach ($current as $key => $vid) {
                 if (is_string($vid) && $vid !== '') {
                     $state['current'][(string) $key] = $vid;
+                }
+            }
+        }
+        $metadata = $data['metadata'] ?? [];
+        if (is_array($metadata)) {
+            foreach ($metadata as $key => $meta) {
+                $clean = $this->normalizeMetadata($meta);
+                if ($clean !== []) {
+                    $state['metadata'][(string) $key] = $clean;
                 }
             }
         }
@@ -481,57 +659,110 @@ final class S3ServerController
         return $id;
     }
 
-    private function hasCurrentObjectEntry(array $state, string $key): bool
+    /** Find the manifest entry (object or delete marker) referenced by current[key]. */
+    private function findCurrentEntry(array $state, string $key): ?array
     {
         $cur = $state['current'][$key] ?? null;
-        if (!is_string($cur) || $cur === '' || $cur === 'null') {
-            return false;
+        if (!is_string($cur) || $cur === '') {
+            return null;
         }
         foreach (($state['entries'][$key] ?? []) as $e) {
-            if ((string) ($e['versionId'] ?? '') === $cur && empty($e['deleteMarker'])) {
-                return true;
+            if ((string) ($e['versionId'] ?? '') === $cur) {
+                return $e;
             }
         }
-        return false;
+        return null;
     }
 
-    private function archiveCurrentVersion(array &$state, string $dir, array $bucket, string $key, string $virtual): void
+    /** Whether the VFS currently holds an object at $key (files, or placeholder dirs). */
+    private function vfsObjectExists(array $bucket, string $key, ?string $virtual = null): bool
     {
+        $virtual ??= $this->resolveKey($bucket, $key);
+        try {
+            $node = $this->app->fs->rawGet($virtual);
+        } catch (\Throwable) {
+            return false;
+        }
+        return str_ends_with($key, '/') ? $node->isDir : !$node->isDir;
+    }
+
+    /**
+     * Snapshot an untracked VFS object before it is overwritten/deleted. Objects
+     * created before versioning was enabled become the literal "null" version.
+     */
+    private function archiveCurrentVersion(array &$state, string $dir, array $bucket, string $key, string $virtual, string $versionId = 'null', array $metadata = []): void
+    {
+        $placeholder = str_ends_with($key, '/');
         try {
             $node = $this->app->fs->rawGet($virtual);
         } catch (\Throwable) {
             return;
         }
-        if ($node->isDir) {
+        if (!$placeholder && $node->isDir) {
             return;
         }
-        [$srcFile, $cleanup] = $this->materialize($virtual);
-        try {
-            $vid = $this->generateVersionId($state, $key);
-            $contentFile = $vid . '.bin';
-            if (!@copy($srcFile, $dir . DIRECTORY_SEPARATOR . $contentFile)) {
-                throw new \RuntimeException('failed to archive current object version');
+        if ($placeholder && !$node->isDir) {
+            return;
+        }
+        $metadata = $this->normalizeMetadata($metadata);
+        $entryMeta = $metadata;
+        // Remove an existing entry with the same version id (only "null" may repeat).
+        $existing = $state['entries'][$key] ?? [];
+        if ($existing !== []) {
+            $kept = [];
+            foreach ($existing as $e) {
+                if ((string) ($e['versionId'] ?? '') === $versionId) {
+                    if (empty($e['deleteMarker']) && !empty($e['contentFile'])) {
+                        @unlink($dir . DIRECTORY_SEPARATOR . (string) $e['contentFile']);
+                    }
+                    continue;
+                }
+                $kept[] = $e;
             }
-            $etag = '"' . md5_file($srcFile) . '"';
-            $size = @filesize($srcFile);
-            $mtime = (int) $node->modified;
-            if ($mtime <= 0) {
-                $mtime = time();
-            }
-            $state['entries'][$key][] = [
-                'versionId' => $vid,
-                'deleteMarker' => false,
-                'etag' => $etag,
-                'size' => $size === false ? 0 : (int) $size,
-                'lastModified' => $mtime,
-                'contentType' => StaticController::mimeType($key),
-                'contentFile' => $contentFile,
-            ];
-        } finally {
-            if ($cleanup && is_file($srcFile)) {
-                @unlink($srcFile);
+            if ($kept === []) {
+                unset($state['entries'][$key]);
+            } else {
+                $state['entries'][$key] = array_values($kept);
             }
         }
+        $contentFile = $versionId . '.bin';
+        $contentPath = $dir . DIRECTORY_SEPARATOR . $contentFile;
+        $mtime = (int) $node->modified;
+        if ($mtime <= 0) {
+            $mtime = time();
+        }
+        if ($placeholder) {
+            if (@file_put_contents($contentPath, '') === false) {
+                throw new \RuntimeException('failed to archive placeholder version');
+            }
+            $etag = '"' . md5('') . '"';
+            $size = 0;
+        } else {
+            [$srcFile, $cleanup] = $this->materialize($virtual);
+            try {
+                if (!@copy($srcFile, $contentPath)) {
+                    throw new \RuntimeException('failed to archive current object version');
+                }
+                $etag = '"' . md5_file($srcFile) . '"';
+                $fileSize = @filesize($srcFile);
+                $size = $fileSize === false ? 0 : (int) $fileSize;
+            } finally {
+                if ($cleanup && is_file($srcFile)) {
+                    @unlink($srcFile);
+                }
+            }
+        }
+        $state['entries'][$key][] = [
+            'versionId' => $versionId,
+            'deleteMarker' => false,
+            'etag' => $etag,
+            'size' => $size,
+            'lastModified' => $mtime,
+            'contentType' => (string) ($entryMeta['content-type'] ?? ''),
+            'contentFile' => $contentFile,
+            'metadata' => $entryMeta,
+        ];
+        unset($state['metadata'][$key]);
     }
 
     private function restoreVersionToVfs(array $bucket, string $key, array $entry, string $dir): void
@@ -549,19 +780,44 @@ final class S3ServerController
     }
 
     /**
-     * Write an object to the current VFS path while maintaining version history.
-     * Returns the x-amz-version-id header value when versioning applies.
+     * Write an object to the current VFS path while maintaining version history
+     * and per-object metadata. Returns the x-amz-version-id value when applicable.
+     *
+     * @param array<string,mixed> $metadata persisted response headers / x-amz-meta-*
      */
-    private function persistObject(array $bucket, string $key, string $sourceFile, string $etag, int $mtime, string $contentType, string $status, bool $isMultipart = false): ?string
+    private function persistObject(array $bucket, string $key, string $sourceFile, string $etag, int $mtime, string $contentType, string $status, array $metadata = [], bool $isMultipart = false): ?string
     {
-        if ($status === '' || $key === '' || str_ends_with($key, '/')) {
+        if ($key === '') {
             $this->putFile($bucket, $key, $sourceFile, $mtime, $contentType);
             return null;
         }
+        $metadata = $this->normalizeMetadata($metadata);
+        $contentType = trim($contentType);
+        if ($contentType === '' && isset($metadata['content-type'])) {
+            $contentType = $metadata['content-type'];
+        }
+        if ($contentType !== '' && !isset($metadata['content-type'])) {
+            $metadata['content-type'] = $contentType;
+            $metadata = $this->normalizeMetadata($metadata);
+        }
+        $placeholder = str_ends_with($key, '/');
+        if ($status === '') {
+            $this->putFile($bucket, $key, $sourceFile, $mtime, $contentType);
+            $this->mutateVersionState($bucket, function (array &$state) use ($key, $metadata): void {
+                if ($metadata === []) {
+                    unset($state['metadata'][$key]);
+                } else {
+                    $state['metadata'][$key] = $metadata;
+                }
+            });
+            return null;
+        }
         $size = @filesize($sourceFile);
-        $size = $size === false ? 0 : (int) $size;
+        $size = ($placeholder || $size === false) ? 0 : (int) $size;
+        $entryEtag = $placeholder ? '"' . md5('') . '"' : $etag;
         if ($status === 'Suspended') {
-            return $this->mutateVersionState($bucket, function (array &$state, string $dir) use ($bucket, $key, $sourceFile, $mtime, $contentType): string {
+            return $this->mutateVersionState($bucket, function (array &$state, string $dir) use ($bucket, $key, $sourceFile, $mtime, $contentType, $metadata, $size, $entryEtag, $placeholder): string {
+                // Suspended writes replace the existing "null" version.
                 $entries = $state['entries'][$key] ?? [];
                 if ($entries !== []) {
                     $kept = [];
@@ -580,38 +836,59 @@ final class S3ServerController
                         $state['entries'][$key] = array_values($kept);
                     }
                 }
+                $contentFile = 'null.bin';
+                $contentPath = $dir . DIRECTORY_SEPARATOR . $contentFile;
+                if ($placeholder) {
+                    if (@file_put_contents($contentPath, '') === false) {
+                        throw new \RuntimeException('failed to store null placeholder version');
+                    }
+                } elseif (!@copy($sourceFile, $contentPath)) {
+                    throw new \RuntimeException('failed to store null object version');
+                }
                 $this->putFile($bucket, $key, $sourceFile, $mtime, $contentType);
+                $state['entries'][$key][] = [
+                    'versionId' => 'null',
+                    'deleteMarker' => false,
+                    'etag' => $entryEtag,
+                    'size' => $size,
+                    'lastModified' => $mtime > 0 ? $mtime : time(),
+                    'contentType' => $contentType,
+                    'contentFile' => $contentFile,
+                    'metadata' => $metadata,
+                ];
                 $state['current'][$key] = 'null';
+                unset($state['metadata'][$key]);
                 return 'null';
             });
         }
-        return $this->mutateVersionState($bucket, function (array &$state, string $dir) use ($bucket, $key, $sourceFile, $etag, $mtime, $contentType, $size): string {
+        return $this->mutateVersionState($bucket, function (array &$state, string $dir) use ($bucket, $key, $sourceFile, $etag, $mtime, $contentType, $metadata, $size, $entryEtag, $placeholder): string {
             $virtual = $this->resolveKey($bucket, $key);
-            $vfsExists = false;
-            try {
-                $node = $this->app->fs->rawGet($virtual);
-                $vfsExists = !$node->isDir;
-            } catch (\Throwable) {
-            }
-            if ($vfsExists && !$this->hasCurrentObjectEntry($state, $key)) {
-                $this->archiveCurrentVersion($state, $dir, $bucket, $key, $virtual);
+            if ($this->vfsObjectExists($bucket, $key, $virtual) && $this->findCurrentEntry($state, $key) === null) {
+                $this->archiveCurrentVersion($state, $dir, $bucket, $key, $virtual, 'null', $state['metadata'][$key] ?? []);
             }
             $vid = $this->generateVersionId($state, $key);
             $contentFile = $vid . '.bin';
-            if (!@copy($sourceFile, $dir . DIRECTORY_SEPARATOR . $contentFile)) {
+            $contentPath = $dir . DIRECTORY_SEPARATOR . $contentFile;
+            if ($placeholder) {
+                if (@file_put_contents($contentPath, '') === false) {
+                    throw new \RuntimeException('failed to store placeholder version');
+                }
+            } elseif (!@copy($sourceFile, $contentPath)) {
                 throw new \RuntimeException('failed to store object version');
             }
             $this->putFile($bucket, $key, $sourceFile, $mtime, $contentType);
             $state['entries'][$key][] = [
                 'versionId' => $vid,
                 'deleteMarker' => false,
-                'etag' => $etag,
+                'etag' => $entryEtag,
                 'size' => $size,
                 'lastModified' => $mtime > 0 ? $mtime : time(),
                 'contentType' => $contentType,
                 'contentFile' => $contentFile,
+                'metadata' => $metadata,
             ];
             $state['current'][$key] = $vid;
+            unset($state['metadata'][$key]);
             return $vid;
         });
     }
@@ -620,14 +897,8 @@ final class S3ServerController
     {
         return $this->mutateVersionState($bucket, function (array &$state, string $dir) use ($bucket, $key): string {
             $virtual = $this->resolveKey($bucket, $key);
-            $vfsExists = false;
-            try {
-                $node = $this->app->fs->rawGet($virtual);
-                $vfsExists = !$node->isDir;
-            } catch (\Throwable) {
-            }
-            if ($vfsExists && !$this->hasCurrentObjectEntry($state, $key)) {
-                $this->archiveCurrentVersion($state, $dir, $bucket, $key, $virtual);
+            if ($this->vfsObjectExists($bucket, $key, $virtual) && $this->findCurrentEntry($state, $key) === null) {
+                $this->archiveCurrentVersion($state, $dir, $bucket, $key, $virtual, 'null', $state['metadata'][$key] ?? []);
             }
             $markerId = $this->generateVersionId($state, $key);
             $state['entries'][$key][] = [
@@ -638,8 +909,10 @@ final class S3ServerController
                 'lastModified' => time(),
                 'contentType' => '',
                 'contentFile' => '',
+                'metadata' => [],
             ];
             $state['current'][$key] = $markerId;
+            unset($state['metadata'][$key]);
             try {
                 $this->deleteKeyInternal($bucket, $key);
             } catch (\Throwable $e) {
@@ -673,9 +946,11 @@ final class S3ServerController
                 'lastModified' => time(),
                 'contentType' => '',
                 'contentFile' => '',
+                'metadata' => [],
             ];
             $state['entries'][$key] = array_values($kept);
             $state['current'][$key] = 'null';
+            unset($state['metadata'][$key]);
             try {
                 $this->deleteKeyInternal($bucket, $key);
             } catch (\Throwable $e) {
@@ -718,7 +993,13 @@ final class S3ServerController
                 }
             }
             $wasCurrent = $currentId !== null && (string) $currentId === $versionId;
-            $nullCurrentObject = $versionId === 'null' && $currentId === 'null' && $foundIndex === null;
+            $nullCurrentObject = false;
+            if ($versionId === 'null' && $foundIndex === null && ($currentId === null || (string) $currentId === 'null')) {
+                // Pre-versioning / legacy null current object lives only in the VFS.
+                if ($this->vfsObjectExists($bucket, $key)) {
+                    $nullCurrentObject = true;
+                }
+            }
             if ($nullCurrentObject) {
                 try {
                     $this->deleteKeyInternal($bucket, $key);
@@ -732,7 +1013,7 @@ final class S3ServerController
             if ($wasCurrent) {
                 $rest = $state['entries'][$key] ?? [];
                 if ($rest === []) {
-                    unset($state['current'][$key]);
+                    unset($state['current'][$key], $state['metadata'][$key]);
                     try {
                         $this->deleteKeyInternal($bucket, $key);
                     } catch (\Throwable $e) {
@@ -746,6 +1027,7 @@ final class S3ServerController
                     if ($newCur !== '') {
                         $state['current'][$key] = $newCur;
                     }
+                    unset($state['metadata'][$key]);
                     if (!empty($last['deleteMarker'])) {
                         try {
                             $this->deleteKeyInternal($bucket, $key);
@@ -767,7 +1049,7 @@ final class S3ServerController
     private function deleteObjectCore(array $bucket, string $key, ?string $versionId): array
     {
         $status = $this->bucketVersioningStatus($bucket);
-        $versionable = $key !== '' && !str_ends_with($key, '/');
+        $versionable = $key !== '';
         if ($versionable && $versionId !== null && $versionId !== '') {
             return $this->deleteVersionById($bucket, $key, $versionId);
         }
@@ -780,6 +1062,11 @@ final class S3ServerController
             return ['versionId' => 'null', 'deleteMarker' => true];
         }
         $this->deleteKeyInternal($bucket, $key);
+        if ($key !== '') {
+            $this->mutateVersionState($bucket, function (array &$state) use ($key): void {
+                unset($state['metadata'][$key]);
+            });
+        }
         return ['versionId' => null, 'deleteMarker' => false];
     }
 
@@ -837,7 +1124,7 @@ final class S3ServerController
                 try {
                     $virtual = $this->resolveKey($bucket, $key);
                     $node = $this->app->fs->rawGet($virtual);
-                    if (!$node->isDir) {
+                    if (!$node->isDir || str_ends_with($key, '/')) {
                         return ['entry' => null, 'vfs' => true];
                     }
                 } catch (\Throwable) {
@@ -885,17 +1172,16 @@ final class S3ServerController
         if ($modified <= 0) {
             $modified = time();
         }
-        $ct = (string) ($entry['contentType'] ?? '');
-        if ($ct === '') {
-            $ct = StaticController::mimeType($key);
-        }
+        $metaHeaders = $this->metadataResponseHeaders($this->entryMetadata($entry), $key, !$head);
         $etag = (string) ($entry['etag'] ?? '');
         if ($etag === '') {
             $etag = '"' . md5_file($file) . '"';
         }
         if ($head) {
             $r = new Response();
-            $r->headers['Content-Type'] = $ct;
+            foreach ($metaHeaders as $hk => $hv) {
+                $r->headers[$hk] = $hv;
+            }
             $r->headers['Content-Length'] = (string) $size;
             $r->headers['Last-Modified'] = self::httpDate($modified);
             $r->headers['Accept-Ranges'] = 'bytes';
@@ -936,8 +1222,9 @@ final class S3ServerController
         $length = $end - $start + 1;
         $resp = new Response();
         $resp->status = $status;
-        $resp->headers['Content-Type'] = $ct;
-        $resp->headers['Content-Disposition'] = self::contentDisposition(Path::base($key));
+        foreach ($metaHeaders as $hk => $hv) {
+            $resp->headers[$hk] = $hv;
+        }
         $resp->headers['Accept-Ranges'] = 'bytes';
         $resp->headers['Last-Modified'] = self::httpDate($modified);
         $resp->headers['ETag'] = $etag;
@@ -1004,6 +1291,8 @@ final class S3ServerController
         $prefix = (string) ($q['prefix'] ?? '');
         $delimiter = (string) ($q['delimiter'] ?? '');
         $encoding = ($q['encoding-type'] ?? '') === 'url';
+        $keyMarker = (string) ($q['key-marker'] ?? '');
+        $versionIdMarker = (string) ($q['version-id-marker'] ?? '');
         $maxKeys = isset($q['max-keys']) ? (int) $q['max-keys'] : 1000;
         if ($maxKeys <= 0 || $maxKeys > 1000) {
             $maxKeys = 1000;
@@ -1027,7 +1316,6 @@ final class S3ServerController
         $keys = array_keys($allKeys);
         sort($keys, SORT_STRING);
         $items = [];
-        $prefixes = [];
         $seenPrefixes = [];
         foreach ($keys as $key) {
             $key = (string) $key;
@@ -1041,7 +1329,13 @@ final class S3ServerController
                     $cp = $prefix . substr($rest, 0, $pos + strlen($delimiter));
                     if (!isset($seenPrefixes[$cp])) {
                         $seenPrefixes[$cp] = true;
-                        $prefixes[] = $cp;
+                        $items[] = [
+                            'kind' => 'prefix',
+                            'key' => $cp,
+                            'versionId' => '',
+                            'isLatest' => false,
+                            'lastModified' => 0,
+                        ];
                     }
                     continue;
                 }
@@ -1049,18 +1343,27 @@ final class S3ServerController
             $entryList = $entriesMap[$key] ?? [];
             $curId = $currentMap[$key] ?? null;
             $vfs = $vfsObjects[$key] ?? null;
-            $currentIsManifestObject = false;
-            if (is_string($curId) && $curId !== '' && $curId !== 'null') {
-                foreach ($entryList as $e) {
-                    if ((string) ($e['versionId'] ?? '') === $curId && empty($e['deleteMarker'])) {
-                        $currentIsManifestObject = true;
-                        break;
-                    }
+            $hasNullEntry = false;
+            $currentEntryFound = false;
+            foreach ($entryList as $e) {
+                $vid = (string) ($e['versionId'] ?? '');
+                if ($vid === 'null') {
+                    $hasNullEntry = true;
+                }
+                if (is_string($curId) && $curId !== '' && $vid === $curId) {
+                    $currentEntryFound = true;
                 }
             }
             $synthNull = false;
             if ($vfs !== null) {
-                if ($curId === null || $curId === 'null' || !$currentIsManifestObject) {
+                if (is_string($curId) && $curId !== '') {
+                    // Current manifest entry is authoritative; only synthesize a
+                    // null version when the VFS object is not tracked (legacy state).
+                    if (!$currentEntryFound && !$hasNullEntry) {
+                        $synthNull = true;
+                    }
+                } elseif (!$hasNullEntry) {
+                    // Never versioned or pre-versioning null object.
                     $synthNull = true;
                 }
             }
@@ -1087,12 +1390,19 @@ final class S3ServerController
             $count = count($entryList);
             for ($i = $count - 1; $i >= 0; $i--) {
                 $e = $entryList[$i];
-                $isLatest = !$synthNull && $i === $count - 1;
+                $vid = (string) ($e['versionId'] ?? '');
+                if ($synthNull) {
+                    $isLatest = false;
+                } elseif (is_string($curId) && $curId !== '') {
+                    $isLatest = $vid === $curId;
+                } else {
+                    $isLatest = $i === $count - 1;
+                }
                 if (!empty($e['deleteMarker'])) {
                     $items[] = [
                         'kind' => 'marker',
                         'key' => $key,
-                        'versionId' => (string) ($e['versionId'] ?? ''),
+                        'versionId' => $vid,
                         'isLatest' => $isLatest,
                         'lastModified' => (int) ($e['lastModified'] ?? 0),
                     ];
@@ -1100,7 +1410,7 @@ final class S3ServerController
                     $items[] = [
                         'kind' => 'version',
                         'key' => $key,
-                        'versionId' => (string) ($e['versionId'] ?? ''),
+                        'versionId' => $vid,
                         'isLatest' => $isLatest,
                         'lastModified' => (int) ($e['lastModified'] ?? 0),
                         'etag' => (string) ($e['etag'] ?? ''),
@@ -1109,14 +1419,61 @@ final class S3ServerController
                 }
             }
         }
+
+        // Apply key-marker / version-id-marker pagination. Items are ordered by
+        // key ascending and, within a key, newest version first (S3 order).
+        if ($keyMarker !== '') {
+            $filtered = [];
+            if ($versionIdMarker === '') {
+                foreach ($items as $it) {
+                    if (strcmp($it['key'], $keyMarker) <= 0) {
+                        continue;
+                    }
+                    $filtered[] = $it;
+                }
+            } else {
+                $passedMarkerVersion = false;
+                foreach ($items as $it) {
+                    $cmp = strcmp($it['key'], $keyMarker);
+                    if ($cmp < 0) {
+                        continue;
+                    }
+                    if ($cmp > 0) {
+                        $filtered[] = $it;
+                        continue;
+                    }
+                    if ($passedMarkerVersion) {
+                        $filtered[] = $it;
+                        continue;
+                    }
+                    if ($it['kind'] !== 'prefix' && $it['versionId'] === $versionIdMarker) {
+                        $passedMarkerVersion = true;
+                    }
+                }
+            }
+            $items = $filtered;
+        }
+
         $truncated = false;
+        $nextKeyMarker = '';
+        $nextVersionIdMarker = '';
         if (count($items) > $maxKeys) {
             $truncated = true;
             $items = array_slice($items, 0, $maxKeys);
+            if ($items !== []) {
+                $last = $items[count($items) - 1];
+                $nextKeyMarker = (string) $last['key'];
+                $nextVersionIdMarker = $last['kind'] === 'prefix' ? '' : (string) $last['versionId'];
+            }
         }
         $enc = static fn (string $s): string => $encoding ? rawurlencode($s) : $s;
         $itemsXml = '';
+        $prefixesXml = '';
         foreach ($items as $it) {
+            if ($it['kind'] === 'prefix') {
+                $prefixesXml .= '<CommonPrefixes><Prefix>' . self::xml($enc($it['key'])) . '</Prefix></CommonPrefixes>';
+                continue;
+            }
             if ($it['kind'] === 'version') {
                 $itemsXml .= '<Version><Key>' . self::xml($enc($it['key'])) . '</Key>'
                     . '<VersionId>' . self::xml($it['versionId']) . '</VersionId>'
@@ -1131,19 +1488,18 @@ final class S3ServerController
                     . '<LastModified>' . self::isoDate((int) $it['lastModified']) . '</LastModified></DeleteMarker>';
             }
         }
-        foreach ($prefixes as $cp) {
-            $itemsXml .= '<CommonPrefixes><Prefix>' . self::xml($enc($cp)) . '</Prefix></CommonPrefixes>';
-        }
         $xml = '<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
             . '<Name>' . self::xml((string) $bucket['name']) . '</Name>'
             . '<Prefix>' . self::xml($enc($prefix)) . '</Prefix>'
-            . '<KeyMarker></KeyMarker><VersionIdMarker></VersionIdMarker>'
-            . '<NextKeyMarker></NextKeyMarker><NextVersionIdMarker></NextVersionIdMarker>'
+            . '<KeyMarker>' . self::xml($enc($keyMarker)) . '</KeyMarker>'
+            . '<VersionIdMarker>' . self::xml($versionIdMarker) . '</VersionIdMarker>'
+            . '<NextKeyMarker>' . self::xml($enc($nextKeyMarker)) . '</NextKeyMarker>'
+            . '<NextVersionIdMarker>' . self::xml($nextVersionIdMarker) . '</NextVersionIdMarker>'
             . '<MaxKeys>' . $maxKeys . '</MaxKeys>'
             . ($delimiter !== '' ? '<Delimiter>' . self::xml($enc($delimiter)) . '</Delimiter>' : '')
             . '<IsTruncated>' . ($truncated ? 'true' : 'false') . '</IsTruncated>'
             . ($encoding ? '<EncodingType>url</EncodingType>' : '')
-            . $itemsXml . '</ListVersionsResult>';
+            . $itemsXml . $prefixesXml . '</ListVersionsResult>';
         return $this->xmlResponse($xml);
     }
 
@@ -1589,10 +1945,31 @@ final class S3ServerController
             return $this->objectNotFoundError($request, $bucket, $key);
         }
         if ($node->isDir) {
-            return $this->objectNotFoundError($request, $bucket, $key);
+            if (!str_ends_with($key, '/')) {
+                return $this->objectNotFoundError($request, $bucket, $key);
+            }
+            // Placeholder object ("dir/") created via PUT: zero-byte object.
+            $dm = $this->deleteMarkerHeaders($bucket, $key);
+            if ($dm !== []) {
+                return $this->objectNotFoundError($request, $bucket, $key);
+            }
+            $r = new Response();
+            foreach ($this->metadataResponseHeaders($this->currentMetadata($bucket, $key), $key, false) as $hk => $hv) {
+                $r->headers[$hk] = $hv;
+            }
+            $r->headers['Content-Length'] = '0';
+            $r->headers['Last-Modified'] = self::httpDate($node->modified);
+            $r->headers['Accept-Ranges'] = 'bytes';
+            $r->headers['ETag'] = '"' . md5('') . '"';
+            foreach ($this->currentVersionHeaders($bucket, $key) as $vk => $vv) {
+                $r->headers[$vk] = $vv;
+            }
+            return $r;
         }
         $r = new Response();
-        $r->headers['Content-Type'] = StaticController::mimeType($key);
+        foreach ($this->metadataResponseHeaders($this->currentMetadata($bucket, $key), $key, false) as $hk => $hv) {
+            $r->headers[$hk] = $hv;
+        }
         $r->headers['Content-Length'] = (string) max(0, $node->size);
         $r->headers['Last-Modified'] = self::httpDate($node->modified);
         $r->headers['Accept-Ranges'] = 'bytes';
@@ -1615,7 +1992,25 @@ final class S3ServerController
             return $this->objectNotFoundError($request, $bucket, $key);
         }
         if ($node->isDir) {
-            return $this->objectNotFoundError($request, $bucket, $key);
+            if (!str_ends_with($key, '/')) {
+                return $this->objectNotFoundError($request, $bucket, $key);
+            }
+            $dm = $this->deleteMarkerHeaders($bucket, $key);
+            if ($dm !== []) {
+                return $this->objectNotFoundError($request, $bucket, $key);
+            }
+            $resp = new Response();
+            foreach ($this->metadataResponseHeaders($this->currentMetadata($bucket, $key), $key, true) as $hk => $hv) {
+                $resp->headers[$hk] = $hv;
+            }
+            $resp->headers['Accept-Ranges'] = 'bytes';
+            $resp->headers['Last-Modified'] = self::httpDate($node->modified);
+            $resp->headers['ETag'] = '"' . md5('') . '"';
+            $resp->headers['Content-Length'] = '0';
+            foreach ($this->currentVersionHeaders($bucket, $key) as $vk => $vv) {
+                $resp->headers[$vk] = $vv;
+            }
+            return $resp;
         }
         try {
             [$link] = $this->app->fs->rawLink($virtual, ['header' => $request->headers, 'ip' => $request->clientIp()]);
@@ -1657,14 +2052,14 @@ final class S3ServerController
             $end = -1;
         }
         $length = $end - $start + 1;
-        $filename = Path::base($key);
         $kind = (string) ($link['kind'] ?? '');
         if ($kind === 'local' && isset($link['path']) && is_file((string) $link['path'])) {
             $file = (string) $link['path'];
             $resp = new Response();
             $resp->status = $status;
-            $resp->headers['Content-Type'] = StaticController::mimeType($key);
-            $resp->headers['Content-Disposition'] = self::contentDisposition($filename);
+            foreach ($this->metadataResponseHeaders($this->currentMetadata($bucket, $key), $key, true) as $hk => $hv) {
+                $resp->headers[$hk] = $hv;
+            }
             $resp->headers['Accept-Ranges'] = 'bytes';
             $resp->headers['Last-Modified'] = self::httpDate($node->modified);
             $resp->headers['ETag'] = '"' . md5_file($file) . '"';
@@ -1709,8 +2104,9 @@ final class S3ServerController
         $upHeaders = (array) ($link['headers'] ?? []);
         $resp = new Response();
         $resp->status = $status;
-        $resp->headers['Content-Type'] = StaticController::mimeType($key);
-        $resp->headers['Content-Disposition'] = self::contentDisposition($filename);
+        foreach ($this->metadataResponseHeaders($this->currentMetadata($bucket, $key), $key, true) as $hk => $hv) {
+            $resp->headers[$hk] = $hv;
+        }
         $resp->headers['Accept-Ranges'] = 'bytes';
         $resp->headers['Last-Modified'] = self::httpDate($node->modified);
         if ($status === 206) {
@@ -1844,19 +2240,16 @@ final class S3ServerController
                     break;
                 }
             }
-            if (str_ends_with($key, '/')) {
-                $this->putFile($bucket, $key, '', $mtime);
-                $r = new Response();
-                $r->headers['ETag'] = '"' . md5('') . '"';
-                return $r;
-            }
+            $placeholder = str_ends_with($key, '/');
+            $data = $placeholder ? '' : $body;
             $tmp = tempnam($this->app->config->tempDir, 's3put_');
-            if ($tmp === false || file_put_contents($tmp, $body) === false) {
+            if ($tmp === false || file_put_contents($tmp, $data) === false) {
                 return $this->errorXml(500, 'InternalError', 'failed to buffer upload', $request, '/' . $key);
             }
-            $etag = '"' . md5($body) . '"';
+            $etag = '"' . md5($data) . '"';
             $status = $this->bucketVersioningStatus($bucket);
-            $versionId = $this->persistObject($bucket, $key, $tmp, $etag, $mtime, (string) $request->header('content-type'), $status);
+            $metadata = $this->metadataFromRequest($request);
+            $versionId = $this->persistObject($bucket, $key, $tmp, $etag, $mtime, (string) $request->header('content-type'), $status, $metadata);
             $r = new Response();
             $r->headers['ETag'] = $etag;
             if ($versionId !== null) {
@@ -1916,41 +2309,264 @@ final class S3ServerController
         return [$tmp, true];
     }
 
+    /** Parse a raw query string without losing percent-encoded key/value separators. */
+    private function parseRawQuery(string $raw): array
+    {
+        $out = [];
+        if ($raw === '') {
+            return $out;
+        }
+        foreach (explode('&', $raw) as $part) {
+            if ($part === '') {
+                continue;
+            }
+            $pos = strpos($part, '=');
+            if ($pos === false) {
+                $decoded = rawurldecode($part);
+                $eq = strpos($decoded, '=');
+                if ($eq !== false) {
+                    $k = substr($decoded, 0, $eq);
+                    $v = substr($decoded, $eq + 1);
+                } else {
+                    $k = $decoded;
+                    $v = '';
+                }
+            } else {
+                $k = rawurldecode(substr($part, 0, $pos));
+                $v = rawurldecode(substr($part, $pos + 1));
+            }
+            if ($k !== '') {
+                $out[$k] = $v;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Parse x-amz-copy-source: "/bucket/key" or "/bucket/key?versionId=...".
+     * Handles raw '?' plus percent-encoded '?versionId=' forms; the key path is
+     * decoded only after separating the version query so %3F in keys is safe.
+     *
+     * @return array{bucket:string,key:string,versionId:?string}|null
+     */
+    private function parseCopySource(string $raw): ?array
+    {
+        $raw = trim($raw);
+        if ($raw === '') {
+            return null;
+        }
+        $pathRaw = $raw;
+        $versionId = null;
+        $qpos = strpos($raw, '?');
+        if ($qpos !== false) {
+            $params = $this->parseRawQuery(substr($raw, $qpos + 1));
+            if (array_key_exists('versionId', $params)) {
+                $pathRaw = substr($raw, 0, $qpos);
+                $versionId = (string) $params['versionId'];
+            }
+        }
+        if ($versionId === null && preg_match('/^(.*?)%3[Ff]versionId(?:%3[Dd]|=)([^&]*)(?:&.*)?$/', $raw, $m)) {
+            // Whole copy source (including query) was percent-encoded by the client.
+            $pathRaw = $m[1];
+            $versionId = rawurldecode($m[2]);
+        }
+        $path = rawurldecode($pathRaw);
+        $path = ltrim($path, '/');
+        $slash = strpos($path, '/');
+        if ($slash === false) {
+            return null;
+        }
+        $bucket = substr($path, 0, $slash);
+        $key = substr($path, $slash + 1);
+        if ($bucket === '' || $key === '') {
+            return null;
+        }
+        if ($versionId !== null) {
+            $versionId = rawurldecode($versionId);
+            if ($versionId === '') {
+                $versionId = null;
+            }
+        }
+        return ['bucket' => $bucket, 'key' => $key, 'versionId' => $versionId];
+    }
+
+    /**
+     * Resolve a copy source (current object or a specific version) into a local
+     * file plus its metadata/etag/mtime.
+     *
+     * @return array<string,mixed>
+     */
+    private function resolveCopySource(array $srcBucket, string $srcKey, ?string $versionId): array
+    {
+        if ($versionId !== null) {
+            $found = $this->lookupVersion($srcBucket, $srcKey, $versionId);
+            if ($found === null) {
+                $code = $versionId === 'null' ? 'NoSuchKey' : 'NoSuchVersion';
+                return [
+                    'ok' => false,
+                    'status' => 404,
+                    'code' => $code,
+                    'message' => $versionId === 'null' ? 'The specified key does not exist.' : 'The specified version does not exist.',
+                ];
+            }
+            if ($found['vfs']) {
+                // Legacy / pre-versioning null object stored only in the VFS.
+                $virtual = $this->resolveKey($srcBucket, $srcKey);
+                try {
+                    $node = $this->app->fs->rawGet($virtual);
+                } catch (\Throwable) {
+                    return ['ok' => false, 'status' => 404, 'code' => 'NoSuchKey', 'message' => 'The specified copy source does not exist.'];
+                }
+                if ($node->isDir && !str_ends_with($srcKey, '/')) {
+                    return ['ok' => false, 'status' => 404, 'code' => 'NoSuchKey', 'message' => 'The specified copy source does not exist.'];
+                }
+                try {
+                    if ($node->isDir) {
+                        $file = tempnam($this->app->config->tempDir, 's3srcph_');
+                        if ($file === false || file_put_contents($file, '') === false) {
+                            throw new \RuntimeException('failed to create temp file');
+                        }
+                        $cleanup = true;
+                    } else {
+                        [$file, $cleanup] = $this->materialize($virtual);
+                    }
+                } catch (\Throwable $e) {
+                    return ['ok' => false, 'status' => 500, 'code' => 'InternalError', 'message' => $e->getMessage()];
+                }
+                $mtime = (int) $node->modified;
+                return [
+                    'ok' => true,
+                    'file' => $file,
+                    'cleanup' => $cleanup,
+                    'mtime' => $mtime > 0 ? $mtime : time(),
+                    'metadata' => $this->currentMetadata($srcBucket, $srcKey),
+                    'sourceVersionId' => 'null',
+                ];
+            }
+            $entry = (array) $found['entry'];
+            $entryVid = (string) ($entry['versionId'] ?? $versionId);
+            if (!empty($entry['deleteMarker'])) {
+                return [
+                    'ok' => false,
+                    'status' => 404,
+                    'code' => 'NoSuchKey',
+                    'message' => 'The specified key does not exist.',
+                    'headers' => ['x-amz-delete-marker' => 'true', 'x-amz-version-id' => $entryVid],
+                ];
+            }
+            $dir = $this->versionDir($srcBucket);
+            $contentFile = (string) ($entry['contentFile'] ?? '');
+            $file = $contentFile !== '' ? $dir . DIRECTORY_SEPARATOR . $contentFile : '';
+            if ($file === '' || !is_file($file)) {
+                return ['ok' => false, 'status' => 404, 'code' => 'NoSuchVersion', 'message' => 'The specified version does not exist.'];
+            }
+            $mtime = (int) ($entry['lastModified'] ?? time());
+            return [
+                'ok' => true,
+                'file' => $file,
+                'cleanup' => false,
+                'mtime' => $mtime > 0 ? $mtime : time(),
+                'metadata' => $this->entryMetadata($entry),
+                'sourceVersionId' => $entryVid,
+            ];
+        }
+        $dm = $this->deleteMarkerHeaders($srcBucket, $srcKey);
+        if ($dm !== []) {
+            return [
+                'ok' => false,
+                'status' => 404,
+                'code' => 'NoSuchKey',
+                'message' => 'The specified copy source does not exist.',
+                'headers' => $dm,
+            ];
+        }
+        try {
+            $virtual = $this->resolveKey($srcBucket, $srcKey);
+            $node = $this->app->fs->rawGet($virtual);
+        } catch (\Throwable) {
+            return ['ok' => false, 'status' => 404, 'code' => 'NoSuchKey', 'message' => 'The specified copy source does not exist.'];
+        }
+        $placeholder = str_ends_with($srcKey, '/');
+        if ($node->isDir && !$placeholder) {
+            return ['ok' => false, 'status' => 404, 'code' => 'NoSuchKey', 'message' => 'The specified copy source does not exist.'];
+        }
+        try {
+            if ($node->isDir) {
+                $file = tempnam($this->app->config->tempDir, 's3srcph_');
+                if ($file === false || file_put_contents($file, '') === false) {
+                    throw new \RuntimeException('failed to create temp file');
+                }
+                $cleanup = true;
+            } else {
+                [$file, $cleanup] = $this->materialize($virtual);
+            }
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'status' => 500, 'code' => 'InternalError', 'message' => $e->getMessage()];
+        }
+        $mtime = (int) $node->modified;
+        $versionHeaders = $this->currentVersionHeaders($srcBucket, $srcKey);
+        return [
+            'ok' => true,
+            'file' => $file,
+            'cleanup' => $cleanup,
+            'mtime' => $mtime > 0 ? $mtime : time(),
+            'metadata' => $this->currentMetadata($srcBucket, $srcKey),
+            'sourceVersionId' => $versionHeaders['x-amz-version-id'] ?? null,
+        ];
+    }
+
     private function copyObject(Request $request, array $dstBucket, string $dstKey): Response
     {
-        $rawSource = trim($request->header('x-amz-copy-source'));
-        $source = rawurldecode($rawSource);
-        $source = ltrim($source, '/');
-        $slash = strpos($source, '/');
-        if ($slash === false) {
+        $parsed = $this->parseCopySource((string) $request->header('x-amz-copy-source'));
+        if ($parsed === null) {
             return $this->errorXml(400, 'InvalidArgument', 'Invalid copy source', $request, '/' . $dstKey);
         }
-        $srcBucketName = substr($source, 0, $slash);
-        $srcKey = substr($source, $slash + 1);
-        $srcBucket = $this->bucketByName($srcBucketName);
+        $srcBucket = $this->bucketByName($parsed['bucket']);
         if ($srcBucket === null) {
-            return $this->errorXml(404, 'NoSuchBucket', 'The specified copy source bucket does not exist', $request, '/' . $srcKey);
+            return $this->errorXml(404, 'NoSuchBucket', 'The specified copy source bucket does not exist', $request, '/' . $parsed['key']);
         }
-        try {
-            $srcVirtual = $this->resolveKey($srcBucket, $srcKey);
-            $srcNode = $this->app->fs->rawGet($srcVirtual);
-            if ($srcNode->isDir) {
-                throw new \RuntimeException('object not found');
+        $srcKey = $parsed['key'];
+        $resolved = $this->resolveCopySource($srcBucket, $srcKey, $parsed['versionId']);
+        if (empty($resolved['ok'])) {
+            $resp = $this->errorXml((int) ($resolved['status'] ?? 404), (string) ($resolved['code'] ?? 'NoSuchKey'), (string) ($resolved['message'] ?? 'The specified copy source does not exist.'), $request, '/' . $srcKey);
+            foreach ((array) ($resolved['headers'] ?? []) as $hk => $hv) {
+                $resp->headers[$hk] = $hv;
             }
-        } catch (\Throwable) {
-            return $this->errorXml(404, 'NoSuchKey', 'The specified copy source does not exist.', $request, '/' . $srcKey);
+            return $resp;
         }
-        $tmp = null;
+        $directive = strtoupper(trim((string) $request->header('x-amz-metadata-directive')));
+        if ($directive === '') {
+            $directive = 'COPY';
+        }
+        if (!in_array($directive, ['COPY', 'REPLACE'], true)) {
+            if (!empty($resolved['cleanup']) && is_file((string) $resolved['file'])) {
+                @unlink((string) $resolved['file']);
+            }
+            return $this->errorXml(400, 'InvalidArgument', 'Unknown metadata directive.', $request, '/' . $dstKey);
+        }
+        $file = (string) $resolved['file'];
+        $tmp = !empty($resolved['cleanup']) ? $file : null;
         try {
-            [$file, $cleanup] = $this->materialize($srcVirtual);
-            $tmp = $cleanup ? $file : null;
-            $etag = '"' . md5_file($file) . '"';
-            $mtime = $srcNode->modified > 0 ? (int) $srcNode->modified : time();
+            $metadata = $directive === 'REPLACE'
+                ? $this->metadataFromRequest($request)
+                : $this->normalizeMetadata($resolved['metadata'] ?? []);
+            $mtime = (int) ($resolved['mtime'] ?? time());
+            if ($mtime <= 0) {
+                $mtime = time();
+            }
+            $etag = str_ends_with($dstKey, '/') ? '"' . md5('') . '"' : '"' . md5_file($file) . '"';
             $status = $this->bucketVersioningStatus($dstBucket);
-            $versionId = $this->persistObject($dstBucket, $dstKey, $file, $etag, $mtime, StaticController::mimeType($dstKey), $status);
+            $versionId = $this->persistObject($dstBucket, $dstKey, $file, $etag, $mtime, (string) ($metadata['content-type'] ?? ''), $status, $metadata);
             $xml = '<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
                 . '<LastModified>' . self::isoDate($mtime) . '</LastModified><ETag>' . self::xml($etag) . '</ETag></CopyObjectResult>';
-            $headers = $versionId !== null ? ['x-amz-version-id' => $versionId] : [];
+            $headers = [];
+            if ($versionId !== null) {
+                $headers['x-amz-version-id'] = $versionId;
+            }
+            $srcVid = $resolved['sourceVersionId'] ?? null;
+            if (is_string($srcVid) && $srcVid !== '') {
+                $headers['x-amz-copy-source-version-id'] = $srcVid;
+            }
             return $this->xmlResponse($xml, 200, $headers);
         } catch (\InvalidArgumentException $e) {
             return $this->errorXml(400, 'InvalidArgument', $e->getMessage(), $request, '/' . $dstKey);
@@ -1974,12 +2590,24 @@ final class S3ServerController
         }
         $virtual = $this->resolveKey($bucket, $trimmedKey);
         try {
-            $this->app->fs->rawGet($virtual);
+            $node = $this->app->fs->rawGet($virtual);
         } catch (\Throwable $e) {
             if (self::isNotFound($e)) {
                 return;
             }
             throw $e;
+        }
+        if (str_ends_with($key, '/') && $node->isDir) {
+            // A placeholder key maps to the VFS directory; only remove the empty
+            // placeholder itself, never recursively delete child objects.
+            try {
+                $children = $this->app->fs->rawList($virtual);
+            } catch (\Throwable) {
+                return;
+            }
+            if ($children !== []) {
+                return;
+            }
         }
         $this->app->fs->rawRemove($virtual);
     }
@@ -2182,12 +2810,7 @@ final class S3ServerController
 
     private function metaFromRequest(Request $request): array
     {
-        $meta = [];
-        $ct = trim($request->header('content-type'));
-        if ($ct !== '') {
-            $meta['content-type'] = $ct;
-        }
-        return $meta;
+        return $this->metadataFromRequest($request);
     }
 
     private function createMultipartUpload(Request $request, array $bucket, string $key): Response
@@ -2268,30 +2891,28 @@ final class S3ServerController
         if ($upload === null || ($upload['bucket'] ?? '') !== (string) $bucket['name'] || ($upload['key'] ?? '') !== $key) {
             return $this->errorXml(404, 'NoSuchUpload', 'The specified upload does not exist.', $request, '/' . $key);
         }
-        $source = ltrim(rawurldecode(trim($request->header('x-amz-copy-source'))), '/');
-        $slash = strpos($source, '/');
-        if ($slash === false) {
+        $parsed = $this->parseCopySource((string) $request->header('x-amz-copy-source'));
+        if ($parsed === null) {
             return $this->errorXml(400, 'InvalidArgument', 'Invalid copy source', $request, '/' . $key);
         }
-        $srcBucket = $this->bucketByName(substr($source, 0, $slash));
-        $srcKey = substr($source, $slash + 1);
+        $srcBucket = $this->bucketByName($parsed['bucket']);
+        $srcKey = $parsed['key'];
         if ($srcBucket === null) {
             return $this->errorXml(404, 'NoSuchBucket', 'The specified copy source bucket does not exist', $request, '/' . $srcKey);
         }
-        try {
-            $srcVirtual = $this->resolveKey($srcBucket, $srcKey);
-            $srcNode = $this->app->fs->rawGet($srcVirtual);
-            if ($srcNode->isDir) {
-                throw new \RuntimeException('object not found');
+        $resolved = $this->resolveCopySource($srcBucket, $srcKey, $parsed['versionId']);
+        if (empty($resolved['ok'])) {
+            $resp = $this->errorXml((int) ($resolved['status'] ?? 404), (string) ($resolved['code'] ?? 'NoSuchKey'), (string) ($resolved['message'] ?? 'The specified copy source does not exist.'), $request, '/' . $srcKey);
+            foreach ((array) ($resolved['headers'] ?? []) as $hk => $hv) {
+                $resp->headers[$hk] = $hv;
             }
-        } catch (\Throwable) {
-            return $this->errorXml(404, 'NoSuchKey', 'The specified copy source does not exist.', $request, '/' . $srcKey);
+            return $resp;
         }
         $range = trim($request->header('x-amz-copy-source-range'));
         $tmpCleanup = null;
         try {
-            [$file, $cleanup] = $this->materialize($srcVirtual);
-            if ($cleanup) {
+            $file = (string) $resolved['file'];
+            if (!empty($resolved['cleanup'])) {
                 $tmpCleanup = $file;
             }
             $data = (string) file_get_contents($file);
@@ -2404,10 +3025,11 @@ final class S3ServerController
                 $total += (int) $copied;
             }
             fclose($out);
-            $contentType = (string) (($upload['meta']['content-type'] ?? '') ?: '');
+            $uploadMeta = $this->normalizeMetadata($upload['meta'] ?? []);
+            $contentType = (string) (($uploadMeta['content-type'] ?? '') ?: '');
             $finalEtag = '"' . md5($concat) . '-' . count($ordered) . '"';
             $status = $this->bucketVersioningStatus($bucket);
-            $versionId = $this->persistObject($bucket, $key, $combined, $finalEtag, time(), $contentType, $status, true);
+            $versionId = $this->persistObject($bucket, $key, $combined, $finalEtag, time(), $contentType, $status, $uploadMeta, true);
             // Remove upload bookkeeping + temp dir
             $this->mutateUploads(function (array &$data) use ($uploadId): void {
                 unset($data[$uploadId]);

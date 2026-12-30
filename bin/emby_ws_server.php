@@ -13,6 +13,10 @@ declare(strict_types=1);
  * behind a reverse proxy that routes /@emby/embywebsocket and
  * /@mediabrowser/embywebsocket to this port).
  *
+ * It also polls <data>/emby_events.json for session events emitted by the
+ * HTTP Emby API (PlaybackStart/PlaybackProgress/PlaybackStopped/Sessions/
+ * UserDataChanged) and pushes them to authenticated WebSocket clients.
+ *
  * Usage:
  *   php bin/emby_ws_server.php [--data=DIR] [--listen=HOST:PORT]
  *                              [--keepalive=SECONDS] [--read-timeout=SECONDS]
