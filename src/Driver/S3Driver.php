@@ -41,6 +41,10 @@ final class S3Driver extends AbstractDriver
     private bool $enableDirectUpload = false;
     private string $directUploadHost = '';
     private string $userAgent = '';
+    private int $multipartThreshold = 5242880;          // 5 MiB hidden addition
+    private int $multipartPartSize = 5242880;           // 5 MiB S3 minimum
+    private int $copyMultipartThreshold = 5000000000;   // 5 GB (Go maxCopyObjectSize)
+    private int $copyPartSize = 104857600;              // 100 MiB (Go defaultCopyPartSize)
 
     public static function info(): array
     {
@@ -137,6 +141,16 @@ final class S3Driver extends AbstractDriver
         $this->enableDirectUpload = self::toBool($this->addition['enable_direct_upload'] ?? null, false);
         $this->directUploadHost = trim((string) ($this->addition['direct_upload_host'] ?? ''));
         $this->userAgent = trim((string) ($this->addition['user_agent'] ?? ''));
+        // Hidden tuning fields for large-upload thresholds (useful for proxies/tests);
+        // defaults mirror the Go S3/s3manager limits.
+        $mt = (int) ($this->addition['multipart_threshold'] ?? 5242880);
+        $this->multipartThreshold = $mt >= 0 ? $mt : 5242880;
+        $mp = (int) ($this->addition['multipart_part_size'] ?? 5242880);
+        $this->multipartPartSize = $mp > 0 ? $mp : 5242880;
+        $ct = (int) ($this->addition['copy_multipart_threshold'] ?? 5000000000);
+        $this->copyMultipartThreshold = $ct >= 0 ? $ct : 5000000000;
+        $cp = (int) ($this->addition['copy_part_size'] ?? 104857600);
+        $this->copyPartSize = $cp > 0 ? $cp : 104857600;
     }
 
     // ------------------------------------------------------------------
@@ -295,15 +309,27 @@ final class S3Driver extends AbstractDriver
      * @param array<string,string|int> $query
      * @return array{status:int,headers:array<string,string>,body:string}
      */
-    private function request(string $method, string $key, array $query = [], array $headers = [], ?string $body = null, ?string $uploadFile = null): array
-    {
+    private function request(
+        string $method,
+        string $key,
+        array $query = [],
+        array $headers = [],
+        ?string $body = null,
+        ?string $uploadFile = null,
+        ?int $fileOffset = null,
+        ?int $fileLength = null
+    ): array {
         $target = $this->buildTarget($key);
         $canonicalQuery = $query === [] ? '' : self::canonicalQuery($query);
         $url = $target['url'] . ($canonicalQuery !== '' ? '?' . $canonicalQuery : '');
 
-        $payloadHash = $uploadFile !== null
-            ? (string) hash_file('sha256', $uploadFile)
-            : hash('sha256', $body ?? '');
+        if ($uploadFile !== null) {
+            $payloadHash = $fileLength !== null
+                ? $this->hashFileSlice($uploadFile, $fileOffset ?? 0, $fileLength)
+                : (string) hash_file('sha256', $uploadFile);
+        } else {
+            $payloadHash = hash('sha256', $body ?? '');
+        }
         $amzDate = gmdate('Ymd\THis\Z');
 
         $signHeaders = [];
@@ -352,9 +378,13 @@ final class S3Driver extends AbstractDriver
                 curl_close($ch);
                 throw new \RuntimeException('failed to open upload file');
             }
+            $offset = $fileOffset ?? 0;
+            if ($offset > 0) {
+                fseek($fh, $offset);
+            }
             $opts[CURLOPT_UPLOAD] = true;
             $opts[CURLOPT_INFILE] = $fh;
-            $opts[CURLOPT_INFILESIZE] = (int) filesize($uploadFile);
+            $opts[CURLOPT_INFILESIZE] = $fileLength ?? (int) filesize($uploadFile);
             $opts[CURLOPT_TIMEOUT] = 0;
         } elseif ($body !== null) {
             $opts[CURLOPT_POSTFIELDS] = $body;
@@ -377,6 +407,56 @@ final class S3Driver extends AbstractDriver
             throw new \RuntimeException('s3 request failed: ' . $error);
         }
         return ['status' => $status, 'headers' => $respHeaders, 'body' => (string) $result];
+    }
+
+    private function hashFileSlice(string $file, int $offset, int $length): string
+    {
+        $fh = @fopen($file, 'rb');
+        if ($fh === false) {
+            throw new \RuntimeException('failed to open upload file');
+        }
+        try {
+            if ($offset > 0) {
+                fseek($fh, $offset);
+            }
+            $ctx = hash_init('sha256');
+            $remain = $length;
+            while ($remain > 0 && !feof($fh)) {
+                $chunk = fread($fh, min(1048576, $remain));
+                if ($chunk === false || $chunk === '') {
+                    break;
+                }
+                hash_update($ctx, $chunk);
+                $remain -= strlen($chunk);
+            }
+            if ($remain > 0) {
+                throw new \RuntimeException('unexpected end of file while hashing S3 part');
+            }
+            return hash_final($ctx);
+        } finally {
+            fclose($fh);
+        }
+    }
+
+    private static function xmlValue(string $xml, string $localName): string
+    {
+        if (trim($xml) === '') {
+            return '';
+        }
+        $prev = libxml_use_internal_errors(true);
+        $dom = new \DOMDocument();
+        $ok = $dom->loadXML($xml, LIBXML_NONET);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+        if (!$ok) {
+            return '';
+        }
+        $xp = new \DOMXPath($dom);
+        $nodes = $xp->query('//*[local-name()="' . $localName . '"]');
+        if ($nodes === false || $nodes->length === 0) {
+            return '';
+        }
+        return trim($nodes->item(0)->textContent);
     }
 
     private static function errorFromBody(string $body): string
@@ -824,10 +904,8 @@ final class S3Driver extends AbstractDriver
         $this->putEmptyObject($key);
     }
 
-    public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
+    private function detectContentType(string $sourceFile): string
     {
-        $remote = $this->remotePath(Path::join($dstDir, $name));
-        $key = $this->getKey($remote, false);
         $contentType = 'application/octet-stream';
         if (function_exists('finfo_open')) {
             $fi = @finfo_open(FILEINFO_MIME_TYPE);
@@ -838,6 +916,177 @@ final class S3Driver extends AbstractDriver
                     $contentType = $detected;
                 }
             }
+        }
+        return $contentType;
+    }
+
+    private function partSizeFor(int $size, int $base): int
+    {
+        $base = max(1, $base);
+        $parts = $size > 0 ? (int) ceil($size / $base) : 1;
+        if ($parts > 10000) {
+            $base = (int) ceil($size / 10000);
+        }
+        return max(1, $base);
+    }
+
+    /** @param array<string,string> $headers */
+    private function initiateMultipart(string $key, array $headers = []): string
+    {
+        $res = $this->request('POST', $key, ['uploads' => ''], $headers);
+        self::assertOk($res, 's3 initiate multipart upload');
+        $uploadId = self::xmlValue($res['body'], 'UploadId');
+        if ($uploadId === '') {
+            throw new \RuntimeException('s3 initiate multipart upload returned an empty UploadId');
+        }
+        return $uploadId;
+    }
+
+    /** @param array<int,array{0:int,1:string}> $parts */
+    private function completeMultipart(string $key, string $uploadId, array $parts): void
+    {
+        $xml = '<CompleteMultipartUpload>';
+        foreach ($parts as [$num, $etag]) {
+            $xml .= '<Part><PartNumber>' . $num . '</PartNumber><ETag>'
+                . htmlspecialchars($etag, ENT_XML1 | ENT_QUOTES, 'UTF-8')
+                . '</ETag></Part>';
+        }
+        $xml .= '</CompleteMultipartUpload>';
+        $res = $this->request('POST', $key, ['uploadId' => $uploadId], ['content-type' => 'application/xml'], $xml);
+        self::assertOk($res, 's3 complete multipart upload');
+        if (str_contains($res['body'], '<Error') || str_contains($res['body'], ':Error')) {
+            $detail = self::errorFromBody($res['body']);
+            throw new \RuntimeException('s3 complete multipart upload failed' . ($detail !== '' ? ': ' . $detail : ''));
+        }
+    }
+
+    private function abortMultipart(string $key, string $uploadId): void
+    {
+        try {
+            $this->request('DELETE', $key, ['uploadId' => $uploadId]);
+        } catch (\Throwable) {
+            // Best-effort cleanup; preserve the original upload error.
+        }
+    }
+
+    private function uploadMultipartPart(string $key, string $uploadId, int $partNumber, string $sourceFile, int $offset, int $length): string
+    {
+        $res = $this->request(
+            'PUT',
+            $key,
+            ['partNumber' => (string) $partNumber, 'uploadId' => $uploadId],
+            [],
+            null,
+            $sourceFile,
+            $offset,
+            $length
+        );
+        self::assertOk($res, 's3 upload part ' . $partNumber);
+        $etag = trim((string) ($res['headers']['etag'] ?? ''));
+        if ($etag === '') {
+            $etag = self::xmlValue($res['body'], 'ETag');
+        }
+        if ($etag === '') {
+            throw new \RuntimeException('s3 upload part ' . $partNumber . ' returned an empty ETag');
+        }
+        return $etag;
+    }
+
+    private function multipartUpload(string $key, string $sourceFile, int $size, string $contentType): void
+    {
+        $uploadId = $this->initiateMultipart($key, ['content-type' => $contentType]);
+        $done = false;
+        try {
+            $partSize = $this->partSizeFor($size, $this->multipartPartSize);
+            $parts = [];
+            $offset = 0;
+            $num = 0;
+            while ($offset < $size) {
+                $num++;
+                $len = min($partSize, $size - $offset);
+                $parts[] = [$num, $this->uploadMultipartPart($key, $uploadId, $num, $sourceFile, $offset, $len)];
+                $offset += $len;
+            }
+            $this->completeMultipart($key, $uploadId, $parts);
+            $done = true;
+        } finally {
+            if (!$done) {
+                $this->abortMultipart($key, $uploadId);
+            }
+        }
+    }
+
+    private function multipartCopy(string $srcKey, string $dstKey, int $size): void
+    {
+        $head = $this->request('HEAD', $srcKey);
+        self::assertOk($head, 's3 head copy source');
+        $contentType = trim((string) ($head['headers']['content-type'] ?? ''));
+        $headLen = trim((string) ($head['headers']['content-length'] ?? ''));
+        if ($headLen !== '' && ctype_digit($headLen)) {
+            $size = (int) $headLen;
+        }
+        if ($size <= 0) {
+            // Empty source: single CopyObject is enough.
+            $this->copyFileSingle($srcKey, $dstKey);
+            return;
+        }
+        $initHeaders = [];
+        if ($contentType !== '') {
+            $initHeaders['content-type'] = $contentType;
+        }
+        $uploadId = $this->initiateMultipart($dstKey, $initHeaders);
+        $done = false;
+        try {
+            $encodedSource = rawurlencode($this->bucket . '/' . $srcKey);
+            $partSize = $this->partSizeFor($size, $this->copyPartSize);
+            $parts = [];
+            $offset = 0;
+            $num = 0;
+            while ($offset < $size) {
+                $num++;
+                $end = min($offset + $partSize, $size) - 1;
+                $res = $this->request(
+                    'PUT',
+                    $dstKey,
+                    ['partNumber' => (string) $num, 'uploadId' => $uploadId],
+                    [
+                        'x-amz-copy-source' => $encodedSource,
+                        'x-amz-copy-source-range' => 'bytes=' . $offset . '-' . $end,
+                    ]
+                );
+                self::assertOk($res, 's3 multipart copy part ' . $num);
+                if (str_contains($res['body'], '<Error') || str_contains($res['body'], ':Error')) {
+                    $detail = self::errorFromBody($res['body']);
+                    throw new \RuntimeException('s3 multipart copy part ' . $num . ' failed' . ($detail !== '' ? ': ' . $detail : ''));
+                }
+                $etag = self::xmlValue($res['body'], 'ETag');
+                if ($etag === '') {
+                    $etag = trim((string) ($res['headers']['etag'] ?? ''));
+                }
+                if ($etag === '') {
+                    throw new \RuntimeException('s3 multipart copy part ' . $num . ' returned an empty ETag');
+                }
+                $parts[] = [$num, $etag];
+                $offset = $end + 1;
+            }
+            $this->completeMultipart($dstKey, $uploadId, $parts);
+            $done = true;
+        } finally {
+            if (!$done) {
+                $this->abortMultipart($dstKey, $uploadId);
+            }
+        }
+    }
+
+    public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
+    {
+        $remote = $this->remotePath(Path::join($dstDir, $name));
+        $key = $this->getKey($remote, false);
+        $contentType = $this->detectContentType($sourceFile);
+        $size = (int) filesize($sourceFile);
+        if ($size > 0 && $size > $this->multipartThreshold) {
+            $this->multipartUpload($key, $sourceFile, $size, $contentType);
+            return;
         }
         $res = $this->request('PUT', $key, [], ['content-type' => $contentType], null, $sourceFile);
         self::assertOk($res, 's3 put object');
@@ -879,10 +1128,19 @@ final class S3Driver extends AbstractDriver
         $this->deleteObject($this->getKey($this->remotePath($path), false));
     }
 
-    private function copyFile(string $srcPath, string $dstPath): void
+    private function copyFile(string $srcPath, string $dstPath, ?int $size = null): void
     {
         $srcKey = $this->getKey($this->remotePath($srcPath), false);
         $dstKey = $this->getKey($this->remotePath($dstPath), false);
+        if ($size !== null && $size > $this->copyMultipartThreshold) {
+            $this->multipartCopy($srcKey, $dstKey, $size);
+            return;
+        }
+        $this->copyFileSingle($srcKey, $dstKey);
+    }
+
+    private function copyFileSingle(string $srcKey, string $dstKey): void
+    {
         $copySource = rawurlencode($this->bucket . '/' . $srcKey);
         $res = $this->request('PUT', $dstKey, [], ['x-amz-copy-source' => $copySource]);
         self::assertOk($res, 's3 copy object');
@@ -903,7 +1161,7 @@ final class S3Driver extends AbstractDriver
             if ($child->isDir) {
                 $this->copyDirInternal($cSrc, $cDst);
             } else {
-                $this->copyFile($cSrc, $cDst);
+                $this->copyFile($cSrc, $cDst, (int) $child->size);
             }
         }
     }
@@ -916,7 +1174,7 @@ final class S3Driver extends AbstractDriver
         if ($obj->isDir) {
             $this->copyDirInternal($srcPath, $dstPath);
         } else {
-            $this->copyFile($srcPath, $dstPath);
+            $this->copyFile($srcPath, $dstPath, (int) $obj->size);
         }
     }
 

@@ -91,6 +91,15 @@ function sstate(): array
     $d = json_decode((string) @file_get_contents($stateFile), true);
     return is_array($d['objects'] ?? null) ? $d['objects'] : [];
 }
+function sfullstate(): array
+{
+    global $stateFile;
+    if (!is_file($stateFile)) {
+        return [];
+    }
+    $d = json_decode((string) @file_get_contents($stateFile), true);
+    return is_array($d) ? $d : [];
+}
 function swait(callable $cond, float $timeout = 25.0): bool
 {
     $deadline = microtime(true) + $timeout;
@@ -130,7 +139,7 @@ function sdeleteStorages(array $mounts): void
 @unlink($stateFile);
 @unlink($logFile);
 
-$mounts = ['/s3', '/s3v2', '/s3sub', '/s3custom', '/s3disp', '/s3bad'];
+$mounts = ['/s3', '/s3v2', '/s3sub', '/s3custom', '/s3disp', '/s3bad', '/s3mp'];
 sdeleteStorages($mounts);
 scheck(true, 'reset mock S3 state');
 
@@ -301,6 +310,43 @@ $raw = (string) ($r['json']['data']['raw_url'] ?? '');
 $q = [];
 parse_str((string) parse_url($raw, PHP_URL_QUERY), $q);
 scheck(($r['json']['code'] ?? 0) === 200 && ($q['response-content-disposition'] ?? '') === 'attachment; filename="hello.txt"; filename*=utf-8\'\'hello.txt', 'add_filename_to_disposition produces RFC5987 + quoted filename', $q);
+
+echo "== Multipart upload / multipart copy ==\n";
+$mpAddition = array_merge($baseAddition, [
+    'root_folder_path' => '/s3mp',
+    'multipart_threshold' => 10,
+    'multipart_part_size' => 8,
+    'copy_multipart_threshold' => 10,
+    'copy_part_size' => 8,
+]);
+$r = sapi('POST', '/api/admin/storage/create', ['mount_path' => '/s3mp', 'order' => 26, 'driver' => 'S3', 'addition' => json_encode($mpAddition), 'disabled' => false]);
+$s3mpid = (int) ($r['json']['data']['id'] ?? 0);
+scheck(($r['json']['code'] ?? 0) === 200 && $s3mpid > 0, 'create S3 storage with low multipart upload/copy thresholds', $r['json'] ?? $r['body']);
+
+$mpPayload = 'S3 multipart payload ' . str_repeat('0123456789', 5);
+$mpParts = (int) ceil(strlen($mpPayload) / 8);
+$r = sreq('PUT', $base . '/api/fs/put', null, ['Authorization' => $token, 'File-Path' => rawurlencode('/s3mp/big.bin'), 'Overwrite' => 'true', 'Content-Type' => 'application/octet-stream'], $mpPayload);
+$st = sstate();
+$full = sfullstate();
+$logs = array_values(array_filter($full['multipart_log'] ?? [], static fn (array $e): bool => ($e['key'] ?? '') === 's3mp/big.bin'));
+$actions = array_column($logs, 'action');
+$uploadIds = array_values(array_unique(array_column($logs, 'uploadId')));
+$partLogs = array_values(array_filter($logs, static fn (array $e): bool => ($e['action'] ?? '') === 'part'));
+scheck(($r['json']['code'] ?? 0) === 200 && isset($st['s3mp/big.bin']) && base64_decode((string) $st['s3mp/big.bin']['data']) === $mpPayload && $st['s3mp/big.bin']['size'] === strlen($mpPayload), 'large PUT uses multipart upload and reassembles content', $r['json'] ?? $r['body']);
+scheck(($actions[0] ?? '') === 'init' && ($actions[count($actions) - 1] ?? '') === 'complete' && count($partLogs) === $mpParts && count($uploadIds) === 1 && !in_array('abort', $actions, true), 'multipart upload initiated one upload, sent all parts and completed', ['parts' => $mpParts, 'logs' => $logs]);
+scheck(($full['multipart'] ?? []) === [], 'completed multipart upload removes server-side upload state');
+
+$r = sapi('POST', '/api/fs/rename', ['path' => '/s3mp/big.bin', 'name' => 'big-renamed.bin', 'overwrite' => false]);
+$st = sstate();
+$full = sfullstate();
+$clogs = array_values(array_filter($full['multipart_log'] ?? [], static fn (array $e): bool => ($e['key'] ?? '') === 's3mp/big-renamed.bin'));
+$cactions = array_column($clogs, 'action');
+$copyParts = array_values(array_filter($clogs, static fn (array $e): bool => ($e['action'] ?? '') === 'copy-part'));
+$cranges = array_column($copyParts, 'range');
+$sameUpload = count(array_unique(array_column($clogs, 'uploadId'))) === 1;
+scheck(($r['json']['code'] ?? 0) === 200 && !isset($st['s3mp/big.bin']) && isset($st['s3mp/big-renamed.bin']) && base64_decode((string) $st['s3mp/big-renamed.bin']['data']) === $mpPayload, 'rename above copy threshold uses multipart copy then deletes source', $r['json'] ?? $r['body']);
+scheck(($cactions[0] ?? '') === 'init' && ($cactions[count($cactions) - 1] ?? '') === 'complete' && count($copyParts) === $mpParts && $sameUpload && !in_array('abort', $cactions, true), 'multipart copy sends ranged copy parts and completes one upload', ['parts' => $mpParts, 'ranges' => $cranges, 'logs' => $clogs]);
+scheck(($cranges[0] ?? '') === 'bytes=0-7' && ($cranges[count($cranges) - 1] ?? '') === 'bytes=' . (($mpParts - 1) * 8) . '-' . (strlen($mpPayload) - 1), 'multipart copy ranges cover the full object in part-size slices', $cranges);
 
 echo "== Auth failure ==\n";
 $logBeforeBad = is_file($logFile) ? count(file($logFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) : 0;

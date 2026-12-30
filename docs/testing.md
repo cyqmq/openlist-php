@@ -37,8 +37,9 @@ $env:OPENLIST_DATA="$env:TEMP\olphp-smoke-b"; $env:OPENLIST_ADMIN_PASSWORD="admi
 php -S 127.0.0.1:5246 -t public public/index.php
 php tests/alist_v3_smoke.php http://127.0.0.1:5245 http://127.0.0.1:5246 admin123
 
-# 6) S3 存储驱动测试（48 项断言：对 mock S3 服务验证 SigV4、ListObjects v1/v2、
-#    预签名下载、上传/建目录/重命名/复制/移动/删除、root_folder_path、custom_host、错误密钥）
+# 6) S3 存储驱动测试（55 项断言：对 mock S3 服务验证 SigV4、ListObjects v1/v2、
+#    预签名下载、上传/建目录/重命名/复制/移动/删除、root_folder_path、custom_host、错误密钥；
+#    低阈值触发大文件 Multipart Upload 与 UploadPartCopy 分片复制并校验分片/范围/Abort 日志）
 $env:MOCK_S3_STATE="$env:TEMP\mock-s3-state"
 php -S 127.0.0.1:5249 tests/mock_s3.php
 php tests/priority2_s3_smoke.php http://127.0.0.1:5245 admin123
@@ -273,7 +274,7 @@ php tests/upload_checkpoint_smoke.php
 php tests/archive_external_smoke.php
 ```
 
-> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 48、S3 服务端 55、S3 高级 30、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 56、S3 独立端口 14、上传限速 7、FTP 服务端 81、SFTP 服务端 42、Emby WebSocket 网关 16、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26，累计约 **1687** 项。
+> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 55、S3 服务端 55、S3 高级 30、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 37、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 56、S3 独立端口 14、上传限速 7、FTP 服务端 81、SFTP 服务端 42、Emby WebSocket 网关 16、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26，累计约 **1694** 项。
 
 > S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` 的 `AWS4-HMAC-SHA256-TRAILER` 签名校验与 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 解码。独立端口通过 `public/s3.php`（`php -S 0.0.0.0:5246 -t public public/s3.php`，或 `start-s3.bat`/`start-s3.sh`；nginx/php-fpm 将 S3 端口 server block 全部交给该文件；主实例与独立入口需共用同一 `OPENLIST_DATA`）实现。PHP 扩展实现了基础版本控制（`?versioning`、`x-amz-version-id`、删除标记、`?versions`、`?versionId=` 读写删、版本文件存 `data/s3_versions/`，设置项 `s3_versioning`）；不持久化自定义对象元数据/Content-Type，GET 按扩展名推断 MIME；单次 PUT 与 UploadPart 在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
 

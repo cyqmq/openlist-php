@@ -115,11 +115,17 @@ function s3_error(int $status, string $code, string $message): void
 function s3_load(string $file): array
 {
     if (!is_file($file)) {
-        return ['objects' => []];
+        return ['objects' => [], 'multipart' => [], 'multipart_log' => []];
     }
     $data = json_decode((string) @file_get_contents($file), true);
     if (!is_array($data) || !isset($data['objects']) || !is_array($data['objects'])) {
-        return ['objects' => []];
+        return ['objects' => [], 'multipart' => [], 'multipart_log' => []];
+    }
+    if (!isset($data['multipart']) || !is_array($data['multipart'])) {
+        $data['multipart'] = [];
+    }
+    if (!isset($data['multipart_log']) || !is_array($data['multipart_log'])) {
+        $data['multipart_log'] = [];
     }
     return $data;
 }
@@ -272,6 +278,7 @@ if ($reqBucket !== $bucket) {
 
 $state = s3_load($stateFile);
 $objects = &$state['objects'];
+$multipart = &$state['multipart'];
 
 if ($method === 'GET' && $key === '') {
     $prefix = (string) ($qmap['prefix'] ?? ($qmap['Prefix'] ?? ''));
@@ -358,6 +365,130 @@ if ($method === 'GET' && $key === '') {
 
 if ($key === '') {
     s3_error(400, 'InvalidRequest', 'object key is required for ' . $method);
+}
+
+// ---- Multipart upload / multipart copy ----
+if ($method === 'POST' && array_key_exists('uploads', $qmap)) {
+    $uploadId = 'mp' . bin2hex(random_bytes(8));
+    $multipart[$uploadId] = [
+        'key' => $key,
+        'content_type' => $headers['content-type'] ?? 'application/octet-stream',
+        'parts' => [],
+        'created' => time(),
+    ];
+    $state['multipart_log'][] = ['action' => 'init', 'uploadId' => $uploadId, 'key' => $key];
+    s3_save($stateFile, $state);
+    header('Content-Type: application/xml');
+    echo '<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        . '<Bucket>' . s3_xml_escape($bucket) . '</Bucket><Key>' . s3_xml_escape($key)
+        . '</Key><UploadId>' . s3_xml_escape($uploadId) . '</UploadId></InitiateMultipartUploadResult>';
+    exit;
+}
+
+if ($method === 'PUT' && isset($qmap['partNumber'], $qmap['uploadId'])) {
+    $uploadId = (string) $qmap['uploadId'];
+    $partNumber = (int) $qmap['partNumber'];
+    if (!isset($multipart[$uploadId])) {
+        s3_error(404, 'NoSuchUpload', 'The specified multipart upload does not exist.');
+    }
+    if (($multipart[$uploadId]['key'] ?? '') !== $key) {
+        s3_error(400, 'InvalidArgument', 'multipart upload key mismatch');
+    }
+    if ($partNumber < 1 || $partNumber > 10000) {
+        s3_error(400, 'InvalidArgument', 'part number out of range');
+    }
+    $copySource = $headers['x-amz-copy-source'] ?? '';
+    if ($copySource !== '') {
+        $decoded = ltrim(rawurldecode($copySource), '/');
+        $slash = strpos($decoded, '/');
+        $srcKey = $slash === false ? $decoded : substr($decoded, $slash + 1);
+        if (!isset($objects[$srcKey])) {
+            s3_error(404, 'NoSuchKey', 'The specified copy source does not exist.');
+        }
+        $srcData = base64_decode((string) $objects[$srcKey]['data']);
+        $range = $headers['x-amz-copy-source-range'] ?? '';
+        $start = 0;
+        $end = strlen($srcData) - 1;
+        if ($range !== '') {
+            if (!preg_match('/^bytes=(\d+)-(\d+)$/', $range, $rm)) {
+                s3_error(400, 'InvalidArgument', 'invalid copy source range');
+            }
+            $start = (int) $rm[1];
+            $end = (int) $rm[2];
+        }
+        if ($start < 0 || $end < $start || $start >= strlen($srcData)) {
+            s3_error(416, 'InvalidRange', 'copy source range not satisfiable');
+        }
+        $end = min($end, strlen($srcData) - 1);
+        $partData = substr($srcData, $start, $end - $start + 1);
+        $etag = md5($partData);
+        $multipart[$uploadId]['parts'][(string) $partNumber] = ['etag' => $etag, 'data' => base64_encode($partData)];
+        $state['multipart_log'][] = ['action' => 'copy-part', 'uploadId' => $uploadId, 'part' => $partNumber, 'range' => $range, 'key' => $key];
+        s3_save($stateFile, $state);
+        header('Content-Type: application/xml');
+        echo '<?xml version="1.0" encoding="UTF-8"?><CopyPartResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            . '<LastModified>' . gmdate('Y-m-d\TH:i:s\Z') . '</LastModified><ETag>&quot;' . s3_xml_escape($etag) . '&quot;</ETag></CopyPartResult>';
+        exit;
+    }
+    $etag = md5($body);
+    $multipart[$uploadId]['parts'][(string) $partNumber] = ['etag' => $etag, 'data' => base64_encode($body)];
+    $state['multipart_log'][] = ['action' => 'part', 'uploadId' => $uploadId, 'part' => $partNumber, 'size' => strlen($body), 'key' => $key];
+    s3_save($stateFile, $state);
+    header('ETag: "' . $etag . '"');
+    http_response_code(200);
+    header('Content-Length: 0');
+    exit;
+}
+
+if ($method === 'POST' && isset($qmap['uploadId'])) {
+    $uploadId = (string) $qmap['uploadId'];
+    if (!isset($multipart[$uploadId])) {
+        s3_error(404, 'NoSuchUpload', 'The specified multipart upload does not exist.');
+    }
+    $up = $multipart[$uploadId];
+    if (($up['key'] ?? '') !== $key) {
+        s3_error(400, 'InvalidArgument', 'multipart upload key mismatch');
+    }
+    if (!preg_match_all('#<Part>\s*<PartNumber>(\d+)</PartNumber>\s*<ETag>([^<]+)</ETag>\s*</Part>#i', $body, $matches, PREG_SET_ORDER)) {
+        s3_error(400, 'MalformedXML', 'complete multipart body has no parts');
+    }
+    $content = '';
+    foreach ($matches as $m) {
+        $n = (string) (int) $m[1];
+        $etag = html_entity_decode(trim($m[2]), ENT_QUOTES | ENT_XML1, 'UTF-8');
+        if (!isset($up['parts'][$n])) {
+            s3_error(400, 'InvalidPart', 'missing uploaded part ' . $n);
+        }
+        if (trim((string) $up['parts'][$n]['etag'], '"') !== trim($etag, '"')) {
+            s3_error(400, 'InvalidPart', 'etag mismatch for part ' . $n);
+        }
+        $content .= base64_decode((string) $up['parts'][$n]['data']);
+    }
+    $etag = md5($content);
+    $objects[$key] = [
+        'size' => strlen($content),
+        'modified' => time(),
+        'content_type' => $up['content_type'] ?? 'application/octet-stream',
+        'etag' => $etag,
+        'data' => base64_encode($content),
+    ];
+    unset($multipart[$uploadId]);
+    $state['multipart_log'][] = ['action' => 'complete', 'uploadId' => $uploadId, 'key' => $key, 'parts' => count($matches)];
+    s3_save($stateFile, $state);
+    header('Content-Type: application/xml');
+    echo '<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        . '<Location>' . s3_xml_escape('/' . $bucket . '/' . $key) . '</Location><Bucket>' . s3_xml_escape($bucket)
+        . '</Bucket><Key>' . s3_xml_escape($key) . '</Key><ETag>&quot;' . s3_xml_escape($etag) . '&quot;</ETag></CompleteMultipartUploadResult>';
+    exit;
+}
+
+if ($method === 'DELETE' && isset($qmap['uploadId'])) {
+    $uploadId = (string) $qmap['uploadId'];
+    unset($multipart[$uploadId]);
+    $state['multipart_log'][] = ['action' => 'abort', 'uploadId' => $uploadId, 'key' => $key];
+    s3_save($stateFile, $state);
+    http_response_code(204);
+    exit;
 }
 
 if ($method === 'HEAD' || $method === 'GET') {
