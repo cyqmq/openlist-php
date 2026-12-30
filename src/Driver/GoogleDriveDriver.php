@@ -161,6 +161,7 @@ final class GoogleDriveDriver extends AbstractDriver
             }
             $this->accessToken = $access;
             $this->refreshToken = $refresh;
+            $this->persistAddition(['refresh_token' => $refresh]);
             return;
         }
         if ($this->clientId === '' || $this->clientSecret === '') {
@@ -186,6 +187,7 @@ final class GoogleDriveDriver extends AbstractDriver
         if (!empty($json['refresh_token'])) {
             $this->refreshToken = (string) $json['refresh_token'];
         }
+        $this->persistAddition(['refresh_token' => $this->refreshToken]);
     }
 
     private static function appendDriveParams(string $url): string

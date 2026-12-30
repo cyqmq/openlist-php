@@ -152,6 +152,50 @@ abstract class AbstractDriver implements DriverInterface
     }
 
     /**
+     * Best-effort persistence of rotated credentials/fields back into the
+     * storage row (port of op.MustSaveDriverStorage). Merges only the supplied
+     * keys into the current DB addition so concurrent fields are preserved.
+     *
+     * @param array<string,mixed> $fields
+     */
+    protected function persistAddition(array $fields, ?string $status = null): void
+    {
+        foreach ($fields as $k => $v) {
+            $this->addition[$k] = $v;
+        }
+        $this->storage['addition'] = json_encode($this->addition, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($status !== null) {
+            $this->storage['status'] = $status;
+        }
+        $id = (int) ($this->storage['id'] ?? 0);
+        if ($id <= 0) {
+            return;
+        }
+        try {
+            $cfg = \OpenList\Support\Config::load();
+            $store = new \OpenList\Support\Store($cfg);
+            $row = $store->storageById($id);
+            if ($row === null) {
+                return;
+            }
+            $existing = json_decode((string) ($row['addition'] ?? '{}'), true);
+            if (!is_array($existing)) {
+                $existing = [];
+            }
+            foreach ($fields as $k => $v) {
+                $existing[$k] = $v;
+            }
+            $row['addition'] = json_encode($existing, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($status !== null) {
+                $row['status'] = $status;
+            }
+            $store->updateStorage($row);
+        } catch (\Throwable) {
+            // persistence is best-effort; the in-memory token still works for this request
+        }
+    }
+
+    /**
      * Seed rapid-upload capability (port of driver.SeedRapidUploader).
      *
      * @return array<int,string> lowercase hash algorithm names accepted (e.g. md5, sha1)

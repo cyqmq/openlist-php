@@ -107,9 +107,9 @@ final class PikpakShareDriver extends AbstractDriver
         return in_array(strtolower((string) $v), ['1', 'true', 'yes', 'on'], true);
     }
 
-    private function persistAddition(): void
+    private function persistState(): void
     {
-        $this->storage['addition'] = (string) json_encode($this->addition, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        parent::persistAddition($this->addition);
     }
 
     public function init(array $storage): void
@@ -133,7 +133,7 @@ final class PikpakShareDriver extends AbstractDriver
         } else {
             $this->deviceId = md5($this->shareId . $this->sharePwd . (string) microtime(true));
             $this->addition['device_id'] = $this->deviceId;
-            $this->persistAddition();
+            $this->persistState();
         }
 
         if ($this->platform === 'android') {

@@ -180,6 +180,7 @@ final class Open123Driver extends AbstractDriver
             $this->accessToken = $access;
             $this->refreshToken = $refresh;
             $this->expiredAt = time() + $expiresIn;
+            $this->persistAddition(['AccessToken' => $access, 'RefreshToken' => $refresh]);
             return;
         }
         if ($this->clientId !== '' && $this->clientSecret !== '') {
@@ -202,6 +203,7 @@ final class Open123Driver extends AbstractDriver
             }
             $this->accessToken = $access;
             $this->expiredAt = $ts;
+            $this->persistAddition(['AccessToken' => $access]);
             return;
         }
         if ($this->accessToken !== '' && $this->expiredAt > time()) {

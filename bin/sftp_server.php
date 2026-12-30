@@ -184,6 +184,36 @@ while (true) {
     }
     stream_set_blocking($conn, true);
     stream_set_timeout($conn, 120);
+    // On Linux/Unix with pcntl each connection is handled in a forked child;
+    // Windows (no pcntl) falls back to sequential handling.
+    if (function_exists('pcntl_fork')) {
+        $pid = @pcntl_fork();
+        if ($pid === 0) {
+            @fclose($server);
+            $childApp = $app;
+            if (getenv('OPENLIST_DATA')) {
+                try {
+                    $childApp = App::boot();
+                } catch (Throwable) {
+                }
+            }
+            try {
+                $sftp = new SftpServer($childApp);
+                $sftp->serve($conn, $hostKeyPem);
+            } catch (Throwable $e) {
+                fwrite(STDERR, '[sftp] connection closed: ' . $e->getMessage() . "\n");
+            } finally {
+                @fclose($conn);
+            }
+            exit(0);
+        }
+        if ($pid > 0) {
+            @fclose($conn);
+            while (function_exists('pcntl_waitpid') && @pcntl_waitpid(-1, $status, WNOHANG) > 0) {
+            }
+            continue;
+        }
+    }
     try {
         $sftp = new SftpServer($app);
         $sftp->serve($conn, $hostKeyPem);

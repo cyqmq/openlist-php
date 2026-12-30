@@ -386,6 +386,7 @@ final class CloudreveV4Driver extends AbstractDriver
         $this->refreshToken = (string) ($t['refresh_token'] ?? '');
         $this->accessExpires = (string) ($t['access_expires'] ?? '');
         $this->refreshExpires = (string) ($t['refresh_expires'] ?? '');
+        $this->persistAddition(['access_token' => $this->accessToken, 'refresh_token' => $this->refreshToken]);
     }
 
     private function refreshToken(): void
@@ -428,6 +429,7 @@ final class CloudreveV4Driver extends AbstractDriver
         $this->refreshToken = (string) ($token['refresh_token'] ?? '');
         $this->accessExpires = (string) ($token['access_expires'] ?? '');
         $this->refreshExpires = (string) ($token['refresh_expires'] ?? '');
+        $this->persistAddition(['access_token' => $this->accessToken, 'refresh_token' => $this->refreshToken]);
     }
 
     /** @param array<string,mixed> $file */

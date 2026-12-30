@@ -172,8 +172,7 @@ final class AliyundriveOpenDriver extends AbstractDriver
         }
         $this->refreshToken = $refresh;
         $this->accessToken = $access;
-        $this->addition['refresh_token'] = $refresh;
-        $this->storage['addition'] = json_encode(array_merge($this->addition, ['access_token' => $access]), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $this->persistAddition(['refresh_token' => $refresh, 'access_token' => $access]);
     }
 
     /** @return array{0:string,1:string} */

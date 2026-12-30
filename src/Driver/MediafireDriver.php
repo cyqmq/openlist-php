@@ -60,11 +60,11 @@ final class MediafireDriver extends AbstractDriver
         return in_array(strtolower((string) $v), ['1', 'true', 'yes', 'on'], true);
     }
 
-    private function persistAddition(): void
+    private function persistState(): void
     {
         $this->addition['session_token'] = $this->sessionToken;
         $this->addition['cookie'] = $this->cookie;
-        $this->storage['addition'] = (string) json_encode($this->addition, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        parent::persistAddition($this->addition);
     }
 
     private function clearCache(): void
@@ -315,7 +315,7 @@ final class MediafireDriver extends AbstractDriver
             }
         }
         $this->sessionToken = $token;
-        $this->persistAddition();
+        $this->persistState();
         return $this->sessionToken;
     }
 
@@ -335,7 +335,7 @@ final class MediafireDriver extends AbstractDriver
             throw new \RuntimeException('MediaFire token renewal failed: ' . $result);
         }
         $this->sessionToken = (string) ($resp['response']['session_token'] ?? '');
-        $this->persistAddition();
+        $this->persistState();
     }
 
     // ------------------------------------------------------------------

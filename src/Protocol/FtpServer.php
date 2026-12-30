@@ -113,6 +113,37 @@ final class FtpServer
                 usleep(10000);
                 continue;
             }
+            // Concurrency: when pcntl is available (Linux/Unix), fork one child
+            // per control connection. Windows has no pcntl and stays sequential.
+            if (function_exists('pcntl_fork')) {
+                $pid = @pcntl_fork();
+                if ($pid === 0) {
+                    @fclose($server);
+                    $this->server = null;
+                    if (getenv('OPENLIST_DATA')) {
+                        try {
+                            $this->app = App::boot(dirname(__DIR__, 2));
+                        } catch (\Throwable) {
+                        }
+                    }
+                    try {
+                        $this->handleClient($conn);
+                    } catch (\Throwable $e) {
+                        error_log('[openlist-ftp] client error: ' . $e->getMessage());
+                    } finally {
+                        @fclose($conn);
+                    }
+                    exit(0);
+                }
+                if ($pid > 0) {
+                    @fclose($conn);
+                    while (function_exists('pcntl_waitpid') && @pcntl_waitpid(-1, $status, WNOHANG) > 0) {
+                        // reap finished children non-blockingly
+                    }
+                    continue;
+                }
+                // fork failed: fall through to sequential handling
+            }
             try {
                 $this->handleClient($conn);
             } catch (\Throwable $e) {

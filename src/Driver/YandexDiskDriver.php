@@ -176,6 +176,7 @@ final class YandexDiskDriver extends AbstractDriver
             }
             $this->accessToken = $access;
             $this->refreshToken = $refresh;
+            $this->persistAddition(['refresh_token' => $refresh]);
             return;
         }
         if ($this->clientId === '' || $this->clientSecret === '') {
@@ -199,6 +200,7 @@ final class YandexDiskDriver extends AbstractDriver
         }
         $this->accessToken = $access;
         $this->refreshToken = $refresh;
+        $this->persistAddition(['refresh_token' => $refresh]);
     }
 
     /**

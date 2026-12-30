@@ -105,6 +105,7 @@ final class DropboxDriver extends AbstractDriver
             }
             $this->accessToken = $access;
             $this->refreshToken = $refresh;
+            $this->persistAddition(['access_token' => $access, 'refresh_token' => $refresh]);
             return;
         }
         $form = http_build_query([
@@ -129,6 +130,7 @@ final class DropboxDriver extends AbstractDriver
         if (!empty($json['refresh_token'])) {
             $this->refreshToken = (string) $json['refresh_token'];
         }
+        $this->persistAddition(['access_token' => $this->accessToken, 'refresh_token' => $this->refreshToken]);
     }
 
     private function pathRootHeader(): ?string

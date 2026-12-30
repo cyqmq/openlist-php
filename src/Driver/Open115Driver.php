@@ -176,6 +176,7 @@ final class Open115Driver extends AbstractDriver
         }
         $this->accessToken = $access;
         $this->refreshToken = $refresh;
+        $this->persistAddition(['access_token' => $access, 'refresh_token' => $refresh]);
     }
 
     /**

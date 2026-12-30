@@ -133,8 +133,7 @@ final class WopanDriver extends AbstractDriver
         $this->accessToken = $access;
         $this->refreshToken = $refresh;
         // save rotated tokens back into storage info when possible
-        $this->addition['access_token'] = $access;
-        $this->addition['refresh_token'] = $refresh;
+        $this->persistAddition(['access_token' => $access, 'refresh_token' => $refresh]);
     }
 
     /**

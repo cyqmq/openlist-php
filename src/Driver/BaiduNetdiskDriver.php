@@ -132,6 +132,7 @@ final class BaiduNetdiskDriver extends AbstractDriver
             }
             $this->accessToken = $access;
             $this->refreshToken = $refresh;
+            $this->persistAddition(['access_token' => $access, 'refresh_token' => $refresh]);
             return;
         }
         if ($this->clientId === '' || $this->clientSecret === '') {
@@ -155,6 +156,7 @@ final class BaiduNetdiskDriver extends AbstractDriver
         }
         $this->accessToken = $access;
         $this->refreshToken = $refresh;
+        $this->persistAddition(['access_token' => $access, 'refresh_token' => $refresh]);
     }
 
     private function refreshToken(): void

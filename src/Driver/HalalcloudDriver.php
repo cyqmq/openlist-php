@@ -214,7 +214,7 @@ final class HalalcloudDriver extends AbstractDriver
                 $this->refreshToken = $refreshToken;
             }
             $this->refreshExpires = HalalcloudProto::firstInt($fields, 9);
-            $this->addition['refresh_token'] = $this->refreshToken;
+            $this->persistAddition(['refresh_token' => $this->refreshToken, 'access_token' => $this->accessToken]);
         }
     }
 

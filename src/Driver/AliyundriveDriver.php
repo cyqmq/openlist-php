@@ -153,6 +153,7 @@ final class AliyundriveDriver extends AbstractDriver
         }
         $this->refreshToken = $refresh;
         $this->accessToken = $access;
+        $this->persistAddition(['refresh_token' => $refresh, 'access_token' => $access]);
     }
 
     private static function uuidv4(): string

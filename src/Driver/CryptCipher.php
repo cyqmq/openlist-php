@@ -68,17 +68,73 @@ final class CryptCipher
         if (isset(self::$keyCache[$cacheKey])) {
             $key = self::$keyCache[$cacheKey];
         } else {
-            if ($password === '') {
-                $key = str_repeat("\0", 80);
-            } else {
-                $saltBytes = $salt === '' ? pack('C*', ...self::DEFAULT_SALT) : $salt;
-                $key = self::scrypt($password, $saltBytes, 16384, 8, 1, 80);
+            $key = null;
+            // Cross-request cache: pure-PHP scrypt takes several seconds per
+            // cold start. Cache the derived 80-byte key under the runtime data
+            // directory with 0600 permissions (data/ already stores secrets).
+            if ($password !== '' && ($cached = self::readDiskKey($cacheKey)) !== null) {
+                $key = $cached;
+            }
+            if ($key === null) {
+                if ($password === '') {
+                    $key = str_repeat("\0", 80);
+                } else {
+                    $saltBytes = $salt === '' ? pack('C*', ...self::DEFAULT_SALT) : $salt;
+                    $key = self::scrypt($password, $saltBytes, 16384, 8, 1, 80);
+                }
+                if ($password !== '') {
+                    self::writeDiskKey($cacheKey, $key);
+                }
             }
             self::$keyCache[$cacheKey] = $key;
         }
         $this->dataKey = substr($key, 0, 32);
         $this->nameKey = substr($key, 32, 32);
         $this->nameTweak = substr($key, 64, 16);
+    }
+
+    private static function keyCacheDir(): string
+    {
+        $data = getenv('OPENLIST_DATA');
+        if ($data === false || $data === '') {
+            $data = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'data';
+        }
+        return rtrim((string) $data, "/\\") . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . 'crypt_keys';
+    }
+
+    private static function readDiskKey(string $cacheKey): ?string
+    {
+        $file = self::keyCacheDir() . DIRECTORY_SEPARATOR . $cacheKey . '.key';
+        if (!is_file($file)) {
+            return null;
+        }
+        $raw = @file_get_contents($file);
+        if (!is_string($raw) || strlen($raw) !== 80) {
+            return null;
+        }
+        return $raw;
+    }
+
+    private static function writeDiskKey(string $cacheKey, string $key): void
+    {
+        try {
+            $dir = self::keyCacheDir();
+            if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+                return;
+            }
+            $file = $dir . DIRECTORY_SEPARATOR . $cacheKey . '.key';
+            $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
+            if (@file_put_contents($tmp, $key, LOCK_EX) !== false) {
+                @chmod($tmp, 0600);
+                if (!@rename($tmp, $file)) {
+                    @unlink($tmp);
+                } else {
+                    @chmod($file, 0600);
+                }
+            }
+        } catch (\Throwable) {
+            // caching is best-effort
+        }
     }
 
     // ------------------------------------------------------------------

@@ -116,9 +116,9 @@ final class PikpakDriver extends AbstractDriver
         return in_array(strtolower((string) $v), ['1', 'true', 'yes', 'on'], true);
     }
 
-    private function persistAddition(): void
+    private function persistState(): void
     {
-        $this->storage['addition'] = (string) json_encode($this->addition, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        parent::persistAddition($this->addition);
     }
 
     public function init(array $storage): void
@@ -184,7 +184,7 @@ final class PikpakDriver extends AbstractDriver
         } else {
             $this->deviceId = $credHash;
             $this->addition['device_id'] = $this->deviceId;
-            $this->persistAddition();
+            $this->persistState();
         }
 
         if ($this->refreshToken !== '') {
@@ -210,7 +210,7 @@ final class PikpakDriver extends AbstractDriver
         $this->addition['refresh_token'] = $this->refreshToken;
         $this->addition['device_id'] = $this->deviceId;
         $this->addition['captcha_token'] = $this->captchaToken;
-        $this->persistAddition();
+        $this->persistState();
     }
 
     private static function md5Hex(string $s): string
@@ -349,7 +349,7 @@ final class PikpakDriver extends AbstractDriver
         $this->accessToken = $access;
         $this->userId = (string) ($json['sub'] ?? '');
         $this->addition['refresh_token'] = $this->refreshToken;
-        $this->persistAddition();
+        $this->persistState();
     }
 
     private function refreshToken(string $refreshToken): void
@@ -390,7 +390,7 @@ final class PikpakDriver extends AbstractDriver
         $this->accessToken = $newAccess;
         $this->userId = (string) ($json['sub'] ?? '');
         $this->addition['refresh_token'] = $this->refreshToken;
-        $this->persistAddition();
+        $this->persistState();
     }
 
     /**
@@ -499,7 +499,7 @@ final class PikpakDriver extends AbstractDriver
         }
         $this->captchaToken = (string) ($json['captcha_token'] ?? '');
         $this->addition['captcha_token'] = $this->captchaToken;
-        $this->persistAddition();
+        $this->persistState();
     }
 
     /** @return array<int,array<string,mixed>> */

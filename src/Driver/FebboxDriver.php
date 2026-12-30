@@ -101,7 +101,7 @@ final class FebboxDriver extends AbstractDriver
         $expiresIn = (int) ($data['expires_in'] ?? 0);
         $this->tokenExpiry = time() + $expiresIn;
         $this->refreshToken = (string) ($data['refresh_token'] ?? '');
-        $this->addition['refresh_token'] = $this->refreshToken;
+        $this->persistAddition(['refresh_token' => $this->refreshToken, 'access_token' => $this->accessToken]);
         return $this->accessToken;
     }
 

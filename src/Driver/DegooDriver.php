@@ -131,6 +131,7 @@ final class DegooDriver extends AbstractDriver
             throw new \RuntimeException('empty access token received');
         }
         $this->accessToken = $token;
+        $this->persistAddition(['access_token' => $token, 'refresh_token' => $this->refreshToken]);
     }
 
     private function ensureValidToken(): void
@@ -194,6 +195,7 @@ final class DegooDriver extends AbstractDriver
         } else {
             throw new \RuntimeException('login failed, no valid token returned');
         }
+        $this->persistAddition(['access_token' => $this->accessToken, 'refresh_token' => $this->refreshToken]);
     }
 
     private function applyRateLimit(): void

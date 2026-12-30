@@ -133,8 +133,14 @@ final class DriverRegistry
     /**
      * @return array<string,array{common:array<int,array<string,mixed>>,additional:array<int,array<string,mixed>>,config:array<string,mixed>}>
      */
+    /** @var array<string,array{common:array<int,array<string,mixed>>,additional:array<int,array<string,mixed>>,config:array<string,mixed>}>|null */
+    private static ?array $infoMapCache = null;
+
     public static function infoMap(): array
     {
+        if (self::$infoMapCache !== null) {
+            return self::$infoMapCache;
+        }
         $map = [];
         foreach (self::DRIVERS as $name => $class) {
             $meta = $class::info();
@@ -144,6 +150,7 @@ final class DriverRegistry
                 'config' => $meta['config'],
             ];
         }
+        self::$infoMapCache = $map;
         return $map;
     }
 

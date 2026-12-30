@@ -275,7 +275,7 @@ final class HalalcloudOpenDriver extends AbstractDriver
         $refresh = (string) ($res['refresh_token'] ?? '');
         $this->accessToken = $access;
         $this->refreshToken = $refresh;
-        $this->addition['refresh_token'] = $refresh;
+        $this->persistAddition(['refresh_token' => $refresh, 'access_token' => $access]);
     }
 
     /** @param array<string,mixed> $f */
