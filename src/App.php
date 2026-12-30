@@ -8,6 +8,7 @@ use OpenList\Auth\Auth;
 use OpenList\Auth\Users;
 use OpenList\Controller\AdminController;
 use OpenList\Controller\ArchiveController;
+use OpenList\Controller\AuditController;
 use OpenList\Controller\AuthController;
 use OpenList\Controller\DownController;
 use OpenList\Controller\EmbyController;
@@ -20,6 +21,7 @@ use OpenList\Controller\S3ServerController;
 use OpenList\Controller\SubsonicController;
 use OpenList\Controller\ShareController;
 use OpenList\Controller\StaticController;
+use OpenList\Controller\SystemController;
 use OpenList\Controller\TaskController;
 use OpenList\Controller\TranscodeController;
 use OpenList\Controller\WebAuthnController;
@@ -30,6 +32,7 @@ use OpenList\Fs\Types;
 use OpenList\Http\ApiException;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
+use OpenList\Support\AuditLogStore;
 use OpenList\Support\Config;
 use OpenList\Support\Log;
 use OpenList\Support\Settings;
@@ -173,6 +176,7 @@ final class App
             '/api/public/offline_download_tools' => [['GET', 'POST'], 'none', $pub . '::offlineDownloadTools'],
             '/api/public/archive_extensions' => [['GET', 'POST'], 'none', $pub . '::archiveExtensions'],
             '/api/public/plugins' => [['GET'], 'none', $pub . '::plugins'],
+            '/api/public/env_check' => [['GET'], 'none', SystemController::class . '::envCheck'],
             '/api/public/init_status' => [['GET', 'POST'], 'none', $pub . '::initStatus'],
             '/api/public/init/setup' => [['POST'], 'none', $pub . '::initSetup'],
             '/api/me/sshkey/list' => [['GET'], 'auth', $auth . '::sshkeyList'],
@@ -276,6 +280,13 @@ final class App
             '/api/admin/plugin/toggle' => [['POST'], 'admin', PluginController::class . '::toggle'],
             '/api/admin/plugin/delete' => [['POST'], 'admin', PluginController::class . '::delete'],
             '/api/admin/plugin/batch_save' => [['POST'], 'admin', PluginController::class . '::batchSave'],
+            // admin: audit logs and Worker compatibility endpoints
+            '/api/admin/audit/logs' => [['GET'], 'admin', AuditController::class . '::logs'],
+            '/api/admin/audit/stats' => [['GET'], 'admin', AuditController::class . '::stats'],
+            '/api/admin/audit/cleanup' => [['POST'], 'admin', AuditController::class . '::cleanup'],
+            '/api/admin/kv/status' => [['GET'], 'admin', SystemController::class . '::kvStatus'],
+            '/api/admin/storage/refresh' => [['POST'], 'admin', SystemController::class . '::storageRefresh'],
+            '/api/admin/storage/refresh_one' => [['POST'], 'admin', SystemController::class . '::storageRefreshOne'],
             // admin: driver
             '/api/admin/driver/list' => [['GET'], 'admin', $admin . '::driverList'],
             '/api/admin/driver/names' => [['GET'], 'admin', $admin . '::driverNames'],
@@ -371,6 +382,35 @@ final class App
         $startedAt = microtime(true);
         $response = $this->dispatch($method, $path, $request);
         $response = $this->withCors($request, $response);
+        $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
+        if (in_array($method, ['POST', 'PUT', 'DELETE', 'PATCH'], true)) {
+            try {
+                $user = is_array($this->user) ? $this->user : null;
+                if ($user === null) {
+                    try {
+                        $user = $this->auth->authenticate($request, false);
+                    } catch (\Throwable) {
+                        $user = null;
+                    }
+                }
+                $statusCode = (int) $response->status;
+                (new AuditLogStore($this->config))->record([
+                    'user_id' => $user['id'] ?? null,
+                    'username' => (string) ($user['username'] ?? 'anonymous'),
+                    'ip' => $request->clientIp(),
+                    'action' => $method . ' ' . $path,
+                    'resource' => $path,
+                    'method' => $method,
+                    'status' => ($statusCode >= 200 && $statusCode < 400) ? 'success' : 'failure',
+                    'status_code' => $statusCode,
+                    'details' => (string) json_encode(['duration_ms' => $durationMs]),
+                    'user_agent' => $request->header('user-agent'),
+                    'duration_ms' => $durationMs,
+                ]);
+            } catch (\Throwable) {
+                // Audit failures must never affect the business response.
+            }
+        }
         try {
             Log::access($request, $method, $path, $response->status, $startedAt);
         } catch (\Throwable) {
@@ -384,6 +424,12 @@ final class App
         try {
             if ($method === 'OPTIONS' && !($path === '/dav' || str_starts_with($path, '/dav/'))) {
                 return new Response();
+            }
+            if ($path === '/health') {
+                return (new SystemController($this))->health($request);
+            }
+            if ($path === '/healthz') {
+                return (new SystemController($this))->healthz($request);
             }
             if ($path === '/ping') {
                 return Response::raw('pong');

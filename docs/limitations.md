@@ -18,6 +18,7 @@
 - **数据库**：仅 SQLite（通过 PDO SQLite）；`config.json` 的 MySQL/PostgreSQL 配置不支持；
 - **Token 生命周期**：JWT 为无状态校验 + `data/revoked_tokens.json` 吊销；服务重启后 token 仍然有效（Go 版重启后旧 token 因进程内白名单失效）。如需强制失效可在后台重置 `jwt_secret`/修改用户密码；
 - **配置与日志**：`config.json` 的 `log.*` 已接入（HTTP 访问日志 + PHP `error_log` 重定向、按大小轮转、按保留数量/天数清理旧备份、gzip 压缩、`filter` 按 CIDR/路径/方法过滤；访问日志格式与 Go gin 默认格式不同，`log.filter.filters` 环境变量映射不支持，仅 config.json）；完整 `OPENLIST_*` 配置环境变量映射已实现（顶层字段及 `DB_*`、`MEILISEARCH_*`、`SCHEME_*`、`LOG_*`、`TASKS_*`、`CORS_*`、`S3_*`、`FTP_*`、`SFTP_*`、`MCP_*` 等，运行时覆盖不写回 `config.json`；非法整数/布尔值忽略）。仍未实现 MySQL/PostgreSQL 实际连接与 Bleve 实际搜索后端（配置可映射，Bleve 仍使用内置 FTS）；
+- **OpenList-Worker 兼容**：已实现 Worker 的插件 API（见插件系统）、审计日志（`data/audit_logs.ndjson`，记录所有 POST/PUT/DELETE/PATCH 的 user/ip/action/status/status_code/details/UA/duration_ms；`/api/admin/audit/logs|stats|cleanup` 支持过滤、统计、保留期清理）、`/health`（原始 JSON）与 `/healthz`（SQLite 就绪探测，异常返回 503）、`/api/public/env_check`（ready/runtime/storage/jwt/issues）、`/api/admin/kv/status`（映射 SQLite 持久化状态）、`/api/admin/storage/refresh`/`refresh_one`（removed=0 兼容响应）；仍未实现 Worker 的 KV/JSON/D1/MySQL 持久化后端、Serverless 边缘运行时、`ip_limit`/`traffic_limit` 每 IP 限流设置、Worker 的 `guest` 匿名默认策略与部分 Emby 扩展路由；
 - **初始化**：首次启动直接创建 `admin`（密码 `OPENLIST_ADMIN_PASSWORD` 或 `admin`），不走安装向导（`/api/public/init/setup` 已实现，但仅在无管理员时生效）。
 
 性能方面：PHP 版每个请求都会重新加载已启用存储并初始化驱动（Local/Alias 几乎无开销；WebDav 只在操作时发请求，但 `init` 仍会执行）。高并发/大流量场景建议使用 nginx + PHP-FPM，或继续使用 Go 原版。
