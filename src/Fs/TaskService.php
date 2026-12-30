@@ -160,12 +160,16 @@ final class TaskService
     // Worker management
     // ------------------------------------------------------------------
 
-    /** Spawn the detached CLI worker (CLI-only, no HTTP dependency). */
-    public function ensureWorker(): void
+    /**
+     * Spawn the detached CLI worker (CLI-only, no HTTP dependency).
+     * Returns false when the environment disables the required spawn function;
+     * tasks remain queued and can be processed by running bin/worker.php via cron.
+     */
+    public function ensureWorker(): bool
     {
         $worker = $this->app->config->projectRoot . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'worker.php';
         if (!is_file($worker)) {
-            return;
+            return false;
         }
         $cmd = escapeshellarg(PHP_BINARY);
         $ini = function_exists('php_ini_loaded_file') ? php_ini_loaded_file() : false;
@@ -174,13 +178,24 @@ final class TaskService
         }
         $cmd .= ' ' . escapeshellarg($worker) . ' --data=' . escapeshellarg($this->app->config->dataDir);
         if (PHP_OS_FAMILY === 'Windows') {
-            $fp = @popen('start "" /B ' . $cmd . ' > NUL 2>&1', 'r');
-            if (is_resource($fp)) {
-                @pclose($fp);
+            if (!function_exists('popen')) {
+                error_log('[openlist-php] cannot spawn task worker: popen() is disabled; run bin/worker.php manually or via cron');
+                return false;
             }
-        } else {
-            @exec($cmd . ' > /dev/null 2>&1 &');
+            $fp = @popen('start "" /B ' . $cmd . ' > NUL 2>&1', 'r');
+            if (!is_resource($fp)) {
+                error_log('[openlist-php] failed to spawn task worker via popen(); run bin/worker.php manually or via cron');
+                return false;
+            }
+            @pclose($fp);
+            return true;
         }
+        if (!function_exists('exec')) {
+            error_log('[openlist-php] cannot spawn task worker: exec() is disabled; run bin/worker.php manually or via cron');
+            return false;
+        }
+        @exec($cmd . ' > /dev/null 2>&1 &');
+        return true;
     }
 
     /**
