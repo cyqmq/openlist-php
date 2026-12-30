@@ -6,6 +6,8 @@ namespace OpenList\Fs;
 
 use OpenList\App;
 use OpenList\Controller\StaticController;
+use OpenList\Support\ExifReader;
+use OpenList\Support\MediaThumbStore;
 use OpenList\Support\Path;
 use OpenList\Support\Util;
 
@@ -713,8 +715,10 @@ final class MediaService
     {
         $items = $this->items($mediaType !== null && $mediaType !== '' ? $mediaType : null, 1, 200, '', $scanPathId, '', true)['content'];
         $scraped = 0;
-        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "poster" = ?, "artist" = ?, "album" = ?, "updated_at" = ? WHERE "id" = ?');
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "poster" = ?, "artist" = ?, "album" = ?, "cover" = ?, "release_date" = ?, "genre" = ?, "updated_at" = ? WHERE "id" = ?');
         $tmdbKey = trim($this->app->settings->get('media_tmdb_key', ''));
+        $thumbMode = $this->thumbMode();
+        $thumbPath = $this->thumbPath();
         foreach ($items as $item) {
             $full = (string) $item['full_path'];
             $nfoPath = Path::join(Path::dir($full), pathinfo((string) $item['file_name'], PATHINFO_FILENAME) . '.nfo');
@@ -723,6 +727,9 @@ final class MediaService
             $year = 0;
             $rating = 0.0;
             $artist = $album = '';
+            $releaseDate = $genre = '';
+            $prevCover = (string) ($item['cover'] ?? '');
+            $cover = $prevCover;
             $scrapedAny = false;
             if ($raw !== null && trim($raw) !== '') {
                 $prev = libxml_use_internal_errors(true);
@@ -784,18 +791,85 @@ final class MediaService
                     $scrapedAny = $title !== '' || $desc !== '';
                 }
             }
+            if (!$scrapedAny && ($item['media_type'] ?? '') === 'image') {
+                $bytes = $this->readVirtualFile($full);
+                if ($bytes !== null && $bytes !== '') {
+                    // Go's ImageScraper marks the item scraped even when it only reads the image.
+                    $scrapedAny = true;
+                    if (!$this->app->settings->getBool('media_skip_file_metadata', false)) {
+                        $exif = ExifReader::read($bytes);
+                        if (!empty($exif['taken_at'])) {
+                            $releaseDate = substr((string) $exif['taken_at'], 0, 10);
+                        }
+                        $parts = [];
+                        foreach (['camera', 'aperture', 'exposure', 'focal_length'] as $k) {
+                            if (!empty($exif[$k])) {
+                                $parts[] = (string) $exif[$k];
+                            }
+                        }
+                        if (!empty($exif['iso'])) {
+                            $parts[] = 'ISO' . $exif['iso'];
+                        }
+                        if ($parts !== []) {
+                            $genre = implode(',', $parts);
+                        }
+                        if ($rating <= 0 && !empty($exif['rating']) && is_numeric($exif['rating'])) {
+                            $rating = (float) $exif['rating'];
+                        }
+                    }
+                    $overwriteCover = $this->app->settings->getBool('media_overwrite_cover', false);
+                    if ($this->app->settings->getBool('media_store_thumbnail', false) && ($prevCover === '' || $overwriteCover)) {
+                        $thumb = MediaThumbStore::makeJpegThumbnail($bytes);
+                        if ($thumb !== null) {
+                            $saved = MediaThumbStore::save($this->app, $thumbMode, $thumbPath, $full, 'image/jpeg', $thumb);
+                            if ($saved !== '') {
+                                $poster = $saved;
+                                $cover = $saved;
+                            }
+                        }
+                    }
+                }
+            }
             if (!$scrapedAny) {
                 continue;
             }
             if ($title === '') {
                 $title = (string) $item['title'];
             }
-            $upd->execute([$title, $desc, $year, $rating, $poster, $artist, $album, time(), (int) $item['id']]);
+            $overwriteCover = $this->app->settings->getBool('media_overwrite_cover', false);
+            if ($poster !== '' && ($item['media_type'] ?? '') !== 'image'
+                && preg_match('#^https?://#i', $poster)
+                && $this->app->settings->getBool('media_download_cover', false)) {
+                $saved = MediaThumbStore::downloadCover($this->app, $poster, $full, $thumbMode, $thumbPath);
+                if ($saved !== '') {
+                    $poster = $saved;
+                }
+            }
+            if ($overwriteCover || $prevCover === '') {
+                if ($poster !== '') {
+                    $cover = $poster;
+                }
+            } else {
+                $cover = $prevCover;
+            }
+            $releaseOut = $releaseDate !== '' ? $releaseDate : (string) ($item['release_date'] ?? '');
+            $genreOut = $genre !== '' ? $genre : (string) ($item['genre'] ?? '');
+            $upd->execute([$title, $desc, $year, $rating, $poster, $artist, $album, $cover, $releaseOut, $genreOut, time(), (int) $item['id']]);
             $scraped++;
         }
         $res = ['total' => count($items), 'scraped' => $scraped];
         $this->app->settings->set('media_scrape_stats', (string) json_encode($res + ['updated_at' => time()]));
         return $res;
+    }
+
+    private function thumbMode(): string
+    {
+        return MediaThumbStore::normalizeMode($this->app->settings->get('media_thumbnail_mode', 'runtime'));
+    }
+
+    private function thumbPath(): string
+    {
+        return $this->app->settings->get('media_thumbnail_path', '/imgs');
     }
 
     /**

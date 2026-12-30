@@ -56,7 +56,7 @@ php bin/emby_ws_server.php --data=/path/data --listen=127.0.0.1:8097  # Emby Web
 | 协议服务端 | WebDAV `/dav`（LOCK/PROPPATCH 持久化/策略）；S3 `/s3` + `public/s3.php` 独立端口（流式 SigV4+签名 trailer、bucket 增删、基础版本控制）；MCP `/mcp`（tools/fs + SSE 单事件 + resources/prompts）；独立 FTP/SFTP/Emby WS 服务 |
 | 离线下载 | 内置 Simple HTTP、aria2、qBittorrent、Transmission；115/115 Open/123Pan/123 Open/GuangYaPan/PikPak/Thunder/ThunderX/ThunderBrowser 原生离线工具 |
 | 种子 / Torrent | `.torrent`/OSS/CAS 解析生成互转、seed 诊断/更新、quick_save、transit_path、同源 SSRF 校验、云盘秒传、后台 `seed_generate`/`seed_save` |
-| 媒体 | 轻量媒体库、Emby `/@emby` 与 Subsonic `/@rest` 兼容子集、STRM 生成、NFO/ID3/EXIF 读取、TMDB/书籍刮削、封面上传/代理/缩略图、专辑/艺术家/批注/播放进度/收藏 |
+| 媒体 | 轻量媒体库、Emby `/@emby` 与 Subsonic `/@rest` 兼容子集、STRM 生成、NFO/ID3/EXIF 读取、TMDB/书籍刮削、封面上传/代理/缩略图、图片自动缩略图与封面存储模式（base64/runtime/local/samedir）、专辑/艺术家/批注/播放进度/收藏 |
 | 在线转码 | HLS/MP4/DASH + 远程 pull worker + 本地 `bin/transcode_worker.php`；HLS 分 chunk 并发、seek hint 优先、预取、LRU 淘汰与空闲回收 |
 | 后台任务与索引 | `x_php_tasks` + `bin/worker.php`（upload/copy/move/decompress/offline_download/seed_*）；SQLite FTS5 索引 + `bin/indexer.php`；`auto_update_index` + `handle_hook_after_writing` 列表/写入自动更新钩子 |
 | 管理增强 | 存储/用户/驱动/设置/元信息管理；驱动交互消息 `message/get|send`、手动递归扫描 `scan/start|stop|progress`（`bin/manual_scan.php`）、`setting/set_115|set_115_open|set_123_pan|set_123_open|set_pikpak|set_thunder|set_thunderx|set_thunder_browser|set_guangyapan` 辅助配置；`config.json` 日志轮转/访问过滤与完整 `OPENLIST_*` 环境变量映射 |
@@ -90,9 +90,10 @@ php tests/upload_checkpoint_smoke.php  # 上传 init 检查点/跨请求续传�
 php tests/archive_external_smoke.php   # RAR/7z 外部工具解压（26 项，fake 7z/unrar）
 php tests/index_auto_update_smoke.php  # 索引自动更新钩子（20 项）
 php tests/strm_sign_smoke.php          # Strm withSign 链接签名（8 项）
+php tests/media_thumb_smoke.php        # 媒体缩略图/封面存储模式（21 项）
 ```
 
-完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1722** 项断言）见 [docs/testing.md](docs/testing.md)。
+完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1743** 项断言）见 [docs/testing.md](docs/testing.md)。
 
 ---
 

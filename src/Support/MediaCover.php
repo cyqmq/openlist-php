@@ -7,7 +7,7 @@ namespace OpenList\Support;
 use OpenList\App;
 use OpenList\Http\Response;
 
-/** Shared cover image response helper for Emby / Subsonic image endpoints. */
+/** Cover image response helper for Emby / Subsonic image endpoints. */
 final class MediaCover
 {
     /** @param array<string,mixed> $item */
@@ -39,6 +39,19 @@ final class MediaCover
                 return null;
             }
             return Response::raw((string) file_get_contents($real), $mimes[$ext]);
+        }
+        if (preg_match('#^data:image/(jpeg|png|gif|webp);base64,(.+)$#is', $cover, $m)) {
+            $bytes = base64_decode(preg_replace('/\s+/', '', $m[2]) ?? '', true);
+            if ($bytes === false || $bytes === '') {
+                return null;
+            }
+            $mime = ['jpeg' => 'image/jpeg', 'png' => 'image/png', 'gif' => 'image/gif', 'webp' => 'image/webp'][strtolower($m[1])];
+            $resp = Response::raw($bytes, $mime);
+            $resp->withHeader('X-Content-Type-Options', 'nosniff');
+            return $resp;
+        }
+        if (str_starts_with($cover, '/d/')) {
+            return Response::redirect($cover, 302);
         }
         if (preg_match('#^https?://#i', $cover)) {
             return Response::redirect($cover, 302);
