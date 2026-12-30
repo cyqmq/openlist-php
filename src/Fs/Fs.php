@@ -10,6 +10,7 @@ use OpenList\Support\Config;
 use OpenList\Support\Log;
 use OpenList\Support\Path;
 use OpenList\Support\Settings;
+use OpenList\Support\Sign;
 use OpenList\Support\Store;
 
 /**
@@ -28,6 +29,8 @@ final class Fs
     private array $instances = [];
     private bool $loaded = false;
     private int $depth = 0;
+    private ?SearchIndexSync $indexSync = null;
+    private bool $skipIndexHook = false;
     private const MAX_DEPTH = 8;
 
     public function __construct(Store $store, Settings $settings, Config $config)
@@ -74,6 +77,35 @@ final class Fs
     private function leave(): void
     {
         $this->depth--;
+    }
+
+    private function indexSync(): SearchIndexSync
+    {
+        if ($this->indexSync === null) {
+            $this->indexSync = new SearchIndexSync($this, $this->store, $this->settings, $this->config);
+        }
+        return $this->indexSync;
+    }
+
+    /** Sign a virtual path using the current server token/settings (used by Strm withSign). */
+    public function signData(string $data): string
+    {
+        return (new Sign($this->settings))->sign($data);
+    }
+
+    /**
+     * List for SearchIndexSync without re-triggering the list hook.
+     * @return array<int,Obj>
+     */
+    public function rawListForIndex(string $path): array
+    {
+        $prev = $this->skipIndexHook;
+        $this->skipIndexHook = true;
+        try {
+            return $this->rawList($path, false, true);
+        } finally {
+            $this->skipIndexHook = $prev;
+        }
     }
 
     /** Provider (driver) name for a storage row. */
@@ -285,7 +317,15 @@ final class Fs
                     $objs[] = $v;
                 }
             }
-            return array_values($objs);
+            $result = array_values($objs);
+            if (!$this->skipIndexHook) {
+                try {
+                    $this->indexSync()->maybeHookList($path);
+                } catch (\Throwable) {
+                    // Index hook failures must never break listing.
+                }
+            }
+            return $result;
         } finally {
             $this->leave();
         }
@@ -620,6 +660,7 @@ final class Fs
         [$driver, $actualDir, $storage] = $this->resolve($dirPath);
         $driver->put($actualDir, $name, $sourceFile, $mtime);
         $this->invalidateStorageCache($storage);
+        $this->indexSync()->maybeHookWrite($dirPath, false);
     }
 
     public function rawRemove(string $path): void
@@ -647,8 +688,14 @@ final class Fs
             throw new \RuntimeException('cannot rename a storage mount point');
         }
         [$driver, $actual, $storage] = $this->resolve($path);
+        $wasDir = false;
+        try {
+            $wasDir = $driver->get($actual)->isDir;
+        } catch (\Throwable) {
+        }
         $driver->rename($actual, $newName);
         $this->invalidateStorageCache($storage);
+        $this->indexSync()->maybeHookWrite(Path::dir($path), $wasDir);
     }
 
     public function rawMove(string $srcPath, string $dstDirPath): void
@@ -687,6 +734,12 @@ final class Fs
             }
             $this->invalidateStorageCache($srcStorage);
             $this->invalidateStorageCache($dstStorage);
+            $sync = $this->indexSync();
+            $sync->maybeHookWrite(Path::dir($srcPath), false);
+            $sync->maybeHookWrite($dstDirPath, false);
+            if ($srcObj->isDir) {
+                $sync->maybeHookWrite($dstPath, true);
+            }
         } finally {
             $this->leave();
         }
@@ -716,6 +769,11 @@ final class Fs
                 $this->crossCopy($srcDriver, $srcActual, $srcObj, $dstDriver, $dstActualDir, $name);
             }
             $this->invalidateStorageCache($dstStorage);
+            $sync = $this->indexSync();
+            $sync->maybeHookWrite($dstDirPath, false);
+            if ($srcObj->isDir) {
+                $sync->maybeHookWrite($dstPath, true);
+            }
         } finally {
             $this->leave();
         }

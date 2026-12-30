@@ -175,8 +175,7 @@ final class StrmDriver extends AbstractDriver
             $finalPath = Path::encodePath($path);
         }
         if ($this->withSign) {
-            // Signing uses the server token which is not exposed to drivers; keep a stable placeholder-free path.
-            // When enabled without access to settings, leave the path unsigned.
+            $finalPath .= '?sign=' . $this->fs()->signData($path);
         }
         if ($this->pathPrefix !== '') {
             $finalPath = Path::join($this->pathPrefix, $finalPath);
