@@ -209,8 +209,22 @@ final class ArchiveController
         return true;
     }
 
-    /** GET/HEAD /ae/{archivePath}?inner=...&pass=...&sign=... */
-    public function extract(Request $request, string $rawPath): Response
+    /** @param array<string,mixed> $storage */
+    private function canProxy(array $storage, string $filename): bool
+    {
+        $cfg = \OpenList\Driver\DriverRegistry::infoMap()[$storage['driver'] ?? '']['config'] ?? [];
+        if (!empty($cfg['only_proxy']) || !empty($cfg['no_link_url']) || !empty($storage['web_proxy'])) {
+            return true;
+        }
+        $ext = Path::ext($filename);
+        if (in_array($ext, $this->app->settings->csv('proxy_types'), true)) {
+            return true;
+        }
+        return in_array($ext, $this->app->settings->csv('text_types'), true);
+    }
+
+    /** GET/HEAD /ae|ad|ap/{archivePath}?inner=...&pass=...&sign=... */
+    public function extract(Request $request, string $rawPath, bool $proxy = false): Response
     {
         $path = Path::fixAndClean($rawPath);
         $meta = $this->app->fs->nearestMeta($path);
@@ -227,6 +241,17 @@ final class ArchiveController
         $pass = (string) ($request->query['pass'] ?? '');
         if ($inner === '') {
             return Response::htmlError('inner path is required', 400);
+        }
+        if ($proxy) {
+            try {
+                [, , $storage] = $this->app->fs->resolve($path);
+            } catch (\Throwable $e) {
+                return Response::htmlError($e->getMessage(), 500);
+            }
+            $filename = Path::base(Path::fixAndClean($inner));
+            if (!$this->canProxy($storage, $filename)) {
+                return Response::htmlError('proxy not allowed', 403);
+            }
         }
         try {
             [$data, $name] = $this->service()->extractFile($path, $inner, $pass);

@@ -439,6 +439,142 @@ final class AdminController
         return Response::json('ok');
     }
 
+    /**
+     * Shared validation/save for cloud-native offline download tool settings
+     * (port of validateOfflineDownloadStorage + saveAndInitOfflineDownloadTool).
+     *
+     * @param array<int,string> $settingKeys
+     */
+    private function saveNativeOfflineTool(Request $request, string $nativeTool, array $settingKeys, bool $withCallback = false): Response
+    {
+        $tempDir = trim($request->str('temp_dir'));
+        if ($tempDir !== '') {
+            $path = Path::fixAndClean($tempDir);
+            try {
+                [, , $storage] = $this->app->fs->resolve($path);
+            } catch (\Throwable) {
+                return Response::error('storage does not exists', 400);
+            }
+            $cfg = DriverRegistry::infoMap()[$storage['driver'] ?? '']['config'] ?? [];
+            if (!empty($cfg['check_status']) && (string) ($storage['status'] ?? '') !== 'work') {
+                return Response::error('storage not init: ' . (string) ($storage['status'] ?? ''), 400);
+            }
+            if ((string) ($storage['driver'] ?? '') !== $nativeTool) {
+                return Response::error('unsupported storage driver for offline download, only ' . $nativeTool . ' is supported', 400);
+            }
+        }
+        $this->app->settings->set($settingKeys[0], $tempDir);
+        if ($withCallback && isset($settingKeys[1])) {
+            $this->app->settings->set($settingKeys[1], $request->str('callback_url'));
+        }
+        return Response::json('ok');
+    }
+
+    /** POST /api/admin/setting/set_115 */
+    public function set115(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, '115 Cloud', ['115_temp_dir']);
+    }
+
+    /** POST /api/admin/setting/set_115_open */
+    public function set115Open(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, '115 Open', ['115_open_temp_dir']);
+    }
+
+    /** POST /api/admin/setting/set_123_pan */
+    public function set123Pan(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, '123Pan', ['123_temp_dir']);
+    }
+
+    /** POST /api/admin/setting/set_123_open */
+    public function set123Open(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, '123 Open', ['123_open_temp_dir', '123_open_callback_url'], true);
+    }
+
+    /** POST /api/admin/setting/set_pikpak */
+    public function setPikPak(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, 'PikPak', ['pikpak_temp_dir']);
+    }
+
+    /** POST /api/admin/setting/set_thunder */
+    public function setThunder(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, 'Thunder', ['thunder_temp_dir']);
+    }
+
+    /** POST /api/admin/setting/set_thunderx */
+    public function setThunderX(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, 'ThunderX', ['thunderx_temp_dir']);
+    }
+
+    /** POST /api/admin/setting/set_thunder_browser */
+    public function setThunderBrowser(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, 'ThunderBrowser', ['thunder_browser_temp_dir']);
+    }
+
+    /** POST /api/admin/setting/set_guangyapan */
+    public function setGuangYaPan(Request $request): Response
+    {
+        return $this->saveNativeOfflineTool($request, 'GuangYaPan', ['guangyapan_temp_dir']);
+    }
+
+    // ==================================================================
+    // Driver interactive messages & manual scan
+    // ==================================================================
+
+    /** POST /api/admin/message/get */
+    public function messageGet(Request $request): Response
+    {
+        $msg = \OpenList\Support\MessageService::pullToWeb($this->app->config->dataDir);
+        if ($msg === null) {
+            return Response::error('no message', 404);
+        }
+        return Response::json($msg);
+    }
+
+    /** POST /api/admin/message/send */
+    public function messageSend(Request $request): Response
+    {
+        if (!\OpenList\Support\MessageService::webSend($request->str('message'), $this->app->config->dataDir)) {
+            return Response::error('nowhere needed', 500);
+        }
+        return Response::json(null);
+    }
+
+    /** POST /api/admin/scan/start */
+    public function scanStart(Request $request): Response
+    {
+        $path = $request->str('path');
+        $limit = (float) $request->param('limit', 0);
+        try {
+            (new \OpenList\Fs\ManualScanService($this->app))->start($path, $limit);
+        } catch (\Throwable $e) {
+            return Response::error($e->getMessage(), 400);
+        }
+        return Response::json(null);
+    }
+
+    /** POST /api/admin/scan/stop */
+    public function scanStop(Request $request): Response
+    {
+        if (!(new \OpenList\Fs\ManualScanService($this->app))->stop()) {
+            return Response::error('manual scan is not running', 400);
+        }
+        return Response::json(null);
+    }
+
+    /** GET/POST /api/admin/scan/progress */
+    public function scanProgress(Request $request): Response
+    {
+        return Response::json((new \OpenList\Fs\ManualScanService($this->app))->progress());
+    }
+
     public function userSshkeyList(Request $request): Response
     {
         $uid = $request->int('uid', 0);

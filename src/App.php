@@ -290,6 +290,20 @@ final class App
             '/api/admin/setting/set_aria2' => [['POST'], 'admin', $admin . '::setAria2'],
             '/api/admin/setting/set_qbit' => [['POST'], 'admin', $admin . '::setQbittorrent'],
             '/api/admin/setting/set_transmission' => [['POST'], 'admin', $admin . '::setTransmission'],
+            '/api/admin/setting/set_115' => [['POST'], 'admin', $admin . '::set115'],
+            '/api/admin/setting/set_115_open' => [['POST'], 'admin', $admin . '::set115Open'],
+            '/api/admin/setting/set_123_pan' => [['POST'], 'admin', $admin . '::set123Pan'],
+            '/api/admin/setting/set_123_open' => [['POST'], 'admin', $admin . '::set123Open'],
+            '/api/admin/setting/set_pikpak' => [['POST'], 'admin', $admin . '::setPikPak'],
+            '/api/admin/setting/set_thunder' => [['POST'], 'admin', $admin . '::setThunder'],
+            '/api/admin/setting/set_thunderx' => [['POST'], 'admin', $admin . '::setThunderX'],
+            '/api/admin/setting/set_thunder_browser' => [['POST'], 'admin', $admin . '::setThunderBrowser'],
+            '/api/admin/setting/set_guangyapan' => [['POST'], 'admin', $admin . '::setGuangYaPan'],
+            '/api/admin/message/get' => [['POST'], 'admin', $admin . '::messageGet'],
+            '/api/admin/message/send' => [['POST'], 'admin', $admin . '::messageSend'],
+            '/api/admin/scan/start' => [['POST'], 'admin', $admin . '::scanStart'],
+            '/api/admin/scan/stop' => [['POST'], 'admin', $admin . '::scanStop'],
+            '/api/admin/scan/progress' => [['GET'], 'admin', $admin . '::scanProgress'],
             // admin: meta
             '/api/admin/meta/list' => [['GET'], 'admin', $admin . '::metaList'],
             '/api/admin/meta/get' => [['GET'], 'admin', $admin . '::metaGet'],
@@ -369,8 +383,8 @@ final class App
             if (preg_match('#^/(d|p)/(.*)$#', $path, $m)) {
                 return (new DownController($this))->download($request, $m[1], $m[2]);
             }
-            if (preg_match('#^/(ae|ad)/(.*)$#', $path, $m)) {
-                return (new ArchiveController($this))->extract($request, $m[2]);
+            if (preg_match('#^/(ae|ad|ap)/(.*)$#', $path, $m)) {
+                return (new ArchiveController($this))->extract($request, $m[2], $m[1] === 'ap');
             }
             if (preg_match('#^/sd/([^/]+)(?:/(.*))?$#', $path, $m)) {
                 return (new DownController($this))->sharedDownload($request, $m[1], $m[2] ?? '');

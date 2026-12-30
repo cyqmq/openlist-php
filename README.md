@@ -59,6 +59,7 @@ php bin/emby_ws_server.php --data=/path/data --listen=127.0.0.1:8097  # Emby Web
 | 媒体 | 轻量媒体库、Emby `/@emby` 与 Subsonic `/@rest` 兼容子集、STRM 生成、NFO/ID3/EXIF 读取、TMDB/书籍刮削、封面上传/代理/缩略图、专辑/艺术家/批注/播放进度/收藏 |
 | 在线转码 | HLS/MP4/DASH + 远程 pull worker + 本地 `bin/transcode_worker.php`；HLS 分 chunk 并发、seek hint 优先、预取、LRU 淘汰与空闲回收 |
 | 后台任务与索引 | `x_php_tasks` + `bin/worker.php`（upload/copy/move/decompress/offline_download/seed_*）；SQLite FTS5 索引 + `bin/indexer.php` |
+| 管理增强 | 存储/用户/驱动/设置/元信息管理；驱动交互消息 `message/get|send`、手动递归扫描 `scan/start|stop|progress`（`bin/manual_scan.php`）、`setting/set_115|set_115_open|set_123_pan|set_123_open|set_pikpak|set_thunder|set_thunderx|set_thunder_browser|set_guangyapan` 辅助配置 |
 | 缓存与限速 | 目录缓存、链接缓存（`link_cache_ttl`，默认关闭）、下载/上传限速（含 `fs/put`、`fs/form`、分片 chunk）、并发连接槽 |
 
 ---
@@ -85,7 +86,7 @@ php tests/drivers_smoke.php        # 88 个驱动接入 + Virtual/Chunk/Strm/Cry
 php tests/token_persistence_smoke.php  # token 回写持久化（9 项）
 ```
 
-完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1526** 项断言）见 [docs/testing.md](docs/testing.md)。
+完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1547** 项断言）见 [docs/testing.md](docs/testing.md)。
 
 ---
 
