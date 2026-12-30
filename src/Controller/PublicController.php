@@ -105,7 +105,7 @@ final class PublicController
 
     public function plugins(Request $request): Response
     {
-        return Response::json([]);
+        return Response::json((new \OpenList\Support\PluginStore($this->app->store))->all(true));
     }
 
     public function mediaStatus(Request $request): Response

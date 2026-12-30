@@ -14,6 +14,7 @@ use OpenList\Controller\EmbyController;
 use OpenList\Controller\FsController;
 use OpenList\Controller\McpController;
 use OpenList\Controller\MediaController;
+use OpenList\Controller\PluginController;
 use OpenList\Controller\PublicController;
 use OpenList\Controller\S3ServerController;
 use OpenList\Controller\SubsonicController;
@@ -267,6 +268,14 @@ final class App
             '/api/admin/storage/enable' => [['POST'], 'admin', $admin . '::storageEnable'],
             '/api/admin/storage/disable' => [['POST'], 'admin', $admin . '::storageDisable'],
             '/api/admin/storage/load_all' => [['POST'], 'admin', $admin . '::storageLoadAll'],
+            // admin: plugins (OpenList-Worker compatible API)
+            '/api/admin/plugin/list' => [['GET'], 'admin', PluginController::class . '::list'],
+            '/api/admin/plugin/get' => [['GET'], 'admin', PluginController::class . '::get'],
+            '/api/admin/plugin/install' => [['POST'], 'admin', PluginController::class . '::install'],
+            '/api/admin/plugin/update' => [['POST'], 'admin', PluginController::class . '::update'],
+            '/api/admin/plugin/toggle' => [['POST'], 'admin', PluginController::class . '::toggle'],
+            '/api/admin/plugin/delete' => [['POST'], 'admin', PluginController::class . '::delete'],
+            '/api/admin/plugin/batch_save' => [['POST'], 'admin', PluginController::class . '::batchSave'],
             // admin: driver
             '/api/admin/driver/list' => [['GET'], 'admin', $admin . '::driverList'],
             '/api/admin/driver/names' => [['GET'], 'admin', $admin . '::driverNames'],
