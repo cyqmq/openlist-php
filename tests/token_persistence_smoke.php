@@ -13,6 +13,8 @@ require __DIR__ . '/../src/autoload.php';
 
 use OpenList\App;
 use OpenList\Driver\AbstractDriver;
+use OpenList\Driver\ProtonDriveDriver;
+use OpenList\Driver\WeiyunDriver;
 use OpenList\Fs\Obj;
 
 $passed = 0;
@@ -138,6 +140,49 @@ try {
     $noThrow = false;
 }
 tpck($noThrow, 'persistAddition for a missing/unknown storage id is a safe no-op');
+
+// Weiyun cookie rotation (setCookie) writes the merged cookie string back.
+$rpStorage = new ReflectionProperty(AbstractDriver::class, 'storage');
+$rpStorage->setAccessible(true);
+$rpAddition = new ReflectionProperty(AbstractDriver::class, 'addition');
+$rpAddition->setAccessible(true);
+$wy = new WeiyunDriver();
+$rpStorage->setValue($wy, ['id' => $id, 'addition' => '{}']);
+$rpAddition->setValue($wy, ['root_folder_id' => 'keep-root']);
+$setCookie = new ReflectionMethod(WeiyunDriver::class, 'setCookie');
+$setCookie->setAccessible(true);
+$setCookie->invoke($wy, 'wy_uf', '1');
+$rowWy = $app->store->storageById($id);
+$addWy = json_decode((string) ($rowWy['addition'] ?? '{}'), true);
+tpck(($addWy['cookies'] ?? '') === 'wy_uf=1' && ($addWy['keep_me'] ?? '') === 'yes' && ($addWy['refresh_token'] ?? '') === 'rotated-2', 'Weiyun rotated cookies persist and do not drop existing DB addition fields', $addWy);
+
+// Proton Drive reusable credentials are persisted as a JSON string with base64 salted key pass.
+$pd = new ProtonDriveDriver();
+$rpStorage->setValue($pd, ['id' => $id, 'addition' => '{}']);
+$rpAddition->setValue($pd, ['email' => 'keep@example.com']);
+foreach (['uid' => 'UID-1', 'accessToken' => 'ACCESS-1', 'refreshToken' => 'REFRESH-1'] as $prop => $val) {
+    $rp = new ReflectionProperty(ProtonDriveDriver::class, $prop);
+    $rp->setAccessible(true);
+    $rp->setValue($pd, $val);
+}
+$saltedProp = new ReflectionProperty(ProtonDriveDriver::class, 'saltedKeyPass');
+$saltedProp->setAccessible(true);
+$saltedProp->setValue($pd, str_repeat('k', 31));
+$persistCred = new ReflectionMethod(ProtonDriveDriver::class, 'persistReusableCredential');
+$persistCred->setAccessible(true);
+$persistCred->invoke($pd);
+$rowPd = $app->store->storageById($id);
+$addPd = json_decode((string) ($rowPd['addition'] ?? '{}'), true);
+$cred = json_decode((string) ($addPd['ReusableCredential'] ?? ''), true);
+tpck(is_array($cred)
+    && ($cred['uid'] ?? '') === 'UID-1'
+    && ($cred['access_token'] ?? '') === 'ACCESS-1'
+    && ($cred['refresh_token'] ?? '') === 'REFRESH-1'
+    && base64_decode((string) ($cred['salted_key_pass'] ?? ''), true) === str_repeat('k', 31)
+    && ($addPd['keep_me'] ?? '') === 'yes'
+    && ($addPd['cookies'] ?? '') === 'wy_uf=1',
+    'Proton Drive reusable credential is persisted without dropping existing DB addition fields',
+    $addPd);
 
 tprm($tmp);
 

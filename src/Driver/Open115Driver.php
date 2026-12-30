@@ -12,9 +12,11 @@ use OpenList\Support\Util;
  * Port of drivers/115_open (115 Open Platform API + Aliyun OSS upload).
  * Uses pure curl; token refresh on code 99 / 401*, root_folder_id path
  * resolution, paginated listing, download URLs, folder/delete/move/copy/rename,
- * rapid upload (status=2), two-way sign_check (status 6/7/8) and single-PUT OSS
- * upload with callback headers. Hidden additions api_base/auth_base override
- * https://proapi.115.com and https://passportapi.115.com for tests/proxies.
+ * rapid upload (status=2), two-way sign_check (status 6/7/8) and OSS upload:
+ * by default files use sequential OSS multipart with callback headers (Go
+ * parity); hidden additions api_base/auth_base override https://proapi.115.com
+ * and https://passportapi.115.com, and oss_multipart_threshold / oss_part_size /
+ * oss_concurrency tune the multipart path for tests/proxies.
  */
 final class Open115Driver extends AbstractDriver
 {
@@ -28,6 +30,9 @@ final class Open115Driver extends AbstractDriver
     private string $accessToken = '';
     private string $refreshToken = '';
     private int $lastRequestAt = 0;
+    private int $ossMultipartThreshold = 0;
+    private int $ossPartSize = 0;
+    private int $ossConcurrency = 1;
     /** @var array<string,array<string,mixed>> */
     private array $infoCache = [];
 
@@ -84,6 +89,10 @@ final class Open115Driver extends AbstractDriver
         $this->pageSize = $ps;
         $this->accessToken = trim((string) ($this->addition['access_token'] ?? ''));
         $this->refreshToken = trim((string) ($this->addition['refresh_token'] ?? ''));
+        $th = (int) ($this->addition['oss_multipart_threshold'] ?? 0);
+        $this->ossMultipartThreshold = $th >= 0 ? $th : 0;
+        $this->ossPartSize = max(0, (int) ($this->addition['oss_part_size'] ?? 0));
+        $this->ossConcurrency = max(1, min(16, (int) ($this->addition['oss_concurrency'] ?? 1)));
         if ($this->accessToken === '' && $this->refreshToken === '') {
             throw new \RuntimeException('access token or refresh token is required');
         }
@@ -492,10 +501,50 @@ final class Open115Driver extends AbstractDriver
         if ($endpoint === '' || $ak === '' || $sk === '' || $object === '') {
             throw new \RuntimeException('invalid OSS upload token/init response');
         }
+        $cbUpload = self::callbackOf($data);
+        if ($this->ossMultipartThreshold >= 0 && $size > $this->ossMultipartThreshold) {
+            $uploader = new \OpenList\Support\OssMultipartUploader([
+                'endpoint' => $endpoint,
+                'bucket' => $bucket,
+                'object' => $object,
+                'access_key_id' => $ak,
+                'access_key_secret' => $sk,
+                'security_token' => $sec,
+                'callback' => $cbUpload['callback'],
+                'callback_var' => $cbUpload['callback_var'],
+                'sequential' => true,
+                'enable_sha1' => false,
+                'concurrency' => $this->ossConcurrency,
+                'part_size' => $this->ossPartSize,
+                'resume_key' => '115open|' . (int) ($this->storage['id'] ?? 0) . '|' . $bucket . '|' . $object . '|' . $size,
+                'token_refresher' => function () use ($endpoint): array {
+                    $tr = $this->authRequest('GET', '/open/upload/get_token');
+                    $nt = is_array($tr['data'] ?? null) ? $tr['data'] : [];
+                    return [
+                        'access_key_id' => (string) ($nt['AccessKeyId'] ?? ''),
+                        'access_key_secret' => (string) ($nt['AccessKeySecret'] ?? ''),
+                        'security_token' => (string) ($nt['SecurityToken'] ?? ''),
+                        'endpoint' => (string) ($nt['endpoint'] ?? $endpoint),
+                    ];
+                },
+            ]);
+            $uploader->upload($sourceFile);
+            $this->infoCache = [];
+            return;
+        }
         $date = gmdate('D, d M Y H:i:s \G\M\T');
         $md5b64 = base64_encode((string) md5_file($sourceFile, true));
         $ctype = 'application/octet-stream';
-        $ossHeaders = 'x-oss-security-token:' . $sec . "\n";
+        $cb = self::callbackOf($data);
+        // Aliyun V1 CanonicalizedOSSHeaders includes callback headers too.
+        $ossHeaders = '';
+        if ($cb['callback'] !== '') {
+            $ossHeaders .= 'x-oss-callback:' . base64_encode($cb['callback']) . "\n";
+            if ($cb['callback_var'] !== '') {
+                $ossHeaders .= 'x-oss-callback-var:' . base64_encode($cb['callback_var']) . "\n";
+            }
+        }
+        $ossHeaders .= 'x-oss-security-token:' . $sec . "\n";
         $resource = '/' . $bucket . '/' . $object;
         $sts = "PUT\n" . $md5b64 . "\n" . $ctype . "\n" . $date . "\n" . $ossHeaders . $resource;
         $sig = base64_encode(hash_hmac('sha1', $sts, $sk, true));
@@ -508,14 +557,14 @@ final class Open115Driver extends AbstractDriver
             'x-oss-security-token: ' . $sec,
             'Expect:',
         ];
-        $cb = self::callbackOf($data);
         if ($cb['callback'] !== '') {
             $headers[] = 'x-oss-callback: ' . base64_encode($cb['callback']);
             if ($cb['callback_var'] !== '') {
                 $headers[] = 'x-oss-callback-var: ' . base64_encode($cb['callback_var']);
             }
         }
-        $res = $this->http('PUT', $endpoint . '/' . Path::encodePath($object), $headers, null, $sourceFile);
+        $putUrl = \OpenList\Support\OssMultipartUploader::objectUrl($endpoint, $bucket, $object);
+        $res = $this->http('PUT', $putUrl, $headers, null, $sourceFile);
         if ($res['status'] < 200 || $res['status'] >= 300) {
             throw new \RuntimeException('115 OSS upload failed, status: ' . $res['status'] . ' body: ' . substr($res['body'], 0, 200));
         }

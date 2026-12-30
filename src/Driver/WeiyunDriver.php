@@ -107,6 +107,7 @@ final class WeiyunDriver extends AbstractDriver
     {
         $this->cookieMap[$name] = $value;
         $this->addition['cookies'] = $this->cookieString();
+        $this->persistAddition(['cookies' => $this->addition['cookies']]);
     }
 
     private function updateCookiesFromHeaders(array $headers): void
@@ -132,6 +133,7 @@ final class WeiyunDriver extends AbstractDriver
             }
         }
         $this->addition['cookies'] = $this->cookieString();
+        $this->persistAddition(['cookies' => $this->addition['cookies']]);
     }
 
     private function loginType(): string

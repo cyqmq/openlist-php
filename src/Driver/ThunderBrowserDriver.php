@@ -382,6 +382,8 @@ HTML);
         if ((string) ($resp['refresh_token'] ?? '') === '') {
             throw new \RuntimeException('refresh token is empty');
         }
+        $this->refreshToken = (string) $resp['refresh_token'];
+        $this->persistAddition(['refresh_token' => $this->refreshToken]);
         return $resp;
     }
 
@@ -397,7 +399,12 @@ HTML);
             'provider' => self::SIGN_PROVIDER,
             'signin_token' => $sessionId,
         ]);
-        return $res['json'];
+        $token = is_array($res['json']) ? $res['json'] : [];
+        if ((string) ($token['refresh_token'] ?? '') !== '') {
+            $this->refreshToken = (string) $token['refresh_token'];
+            $this->persistAddition(['refresh_token' => $this->refreshToken]);
+        }
+        return $token;
     }
 
     private function coreLogin(string $username, string $password): string

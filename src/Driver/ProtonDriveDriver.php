@@ -220,6 +220,27 @@ final class ProtonDriveDriver extends AbstractDriver
         if ($this->rootFolderId === '') {
             throw new \RuntimeException('failed to determine root folder id');
         }
+        $this->persistReusableCredential();
+    }
+
+    private function persistReusableCredential(): void
+    {
+        if ($this->uid === '' || $this->accessToken === '' || $this->refreshToken === '' || $this->saltedKeyPass === '') {
+            return;
+        }
+        $json = (string) json_encode([
+            'uid' => $this->uid,
+            'access_token' => $this->accessToken,
+            'refresh_token' => $this->refreshToken,
+            'salted_key_pass' => base64_encode($this->saltedKeyPass),
+        ], JSON_UNESCAPED_SLASHES);
+        $cur = $this->addition['ReusableCredential'] ?? '';
+        if (is_array($cur)) {
+            $cur = (string) json_encode($cur, JSON_UNESCAPED_SLASHES);
+        }
+        if ((string) $cur !== $json) {
+            $this->persistAddition(['ReusableCredential' => $json]);
+        }
     }
 
     /** @return array<string,string> */
@@ -538,6 +559,7 @@ final class ProtonDriveDriver extends AbstractDriver
         if (!empty($json['UID'])) {
             $this->uid = (string) $json['UID'];
         }
+        $this->persistReusableCredential();
     }
 
     /** @return array<string,mixed> */

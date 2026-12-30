@@ -329,6 +329,8 @@ final class ThunderXDriver extends AbstractDriver
         if ((string) ($resp['refresh_token'] ?? '') === '') {
             throw new \RuntimeException('empty token');
         }
+        $this->refreshToken = (string) $resp['refresh_token'];
+        $this->persistAddition(['refresh_token' => $this->refreshToken]);
         $resp['user_id'] = (string) ($resp['sub'] ?? '');
         return $resp;
     }
@@ -346,6 +348,10 @@ final class ThunderXDriver extends AbstractDriver
             'password' => $password,
         ]);
         $resp = $res['json'];
+        if ((string) ($resp['refresh_token'] ?? '') !== '') {
+            $this->refreshToken = (string) $resp['refresh_token'];
+            $this->persistAddition(['refresh_token' => $this->refreshToken]);
+        }
         $resp['user_id'] = (string) ($resp['sub'] ?? '');
         return $resp;
     }

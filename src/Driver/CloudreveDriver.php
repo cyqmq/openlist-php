@@ -149,10 +149,17 @@ final class CloudreveDriver extends AbstractDriver
         if ($result === false) {
             throw new \RuntimeException('cloudreve request failed: ' . $error);
         }
+        $cookieChanged = false;
         foreach ($setCookies as $sc) {
             if (preg_match('/(?:^|;\s*)cloudreve-session=([^;]+)/', $sc, $m)) {
-                $this->cookie = $m[1];
+                if ($m[1] !== $this->cookie) {
+                    $this->cookie = $m[1];
+                    $cookieChanged = true;
+                }
             }
+        }
+        if ($cookieChanged && $this->cookie !== '' && isset($this->addition)) {
+            $this->persistAddition(['cookie' => $this->cookie]);
         }
         $decoded = json_decode((string) $result, true);
         return ['status' => $status, 'headers' => $respHeaders, 'body' => (string) $result, 'json' => $decoded];

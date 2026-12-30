@@ -18,9 +18,13 @@ use OpenList\Support\Path;
  * callback, quota details.
  *
  * Notes / simplifications:
- *  - Files larger than 10MB use a single OSS PutObject (up to 5GB) instead of
- *    the sequential OSS multipart upload.
- *  - Token/cookie updates (QR login, updated cookies) are kept in memory only.
+ *  - Files larger than oss_multipart_threshold (default 10MB, matching Go) use
+ *    the sequential OSS multipart uploader with callbacks; smaller files use a
+ *    single OSS PutObject (up to 5GB). Hidden additions oss_endpoint /
+ *    oss_multipart_threshold / oss_part_size / oss_concurrency exist for
+ *    proxies and tests.
+ *  - Rotated cookie/QR tokens are persisted through persistAddition(); long
+ *    running multipart uploads honour sequential mode (concurrency forced to 1).
  */
 final class Cloud115Driver extends AbstractDriver
 {
@@ -51,6 +55,10 @@ final class Cloud115Driver extends AbstractDriver
     private int $pageSize = 1000;
     private string $rootId = '0';
     private string $appVer = '35.6.0.3';
+    private string $ossEndpoint = '';
+    private int $ossMultipartThreshold = 10485760;
+    private int $ossPartSize = 0;
+    private int $ossConcurrency = 1;
 
     private int $userId = 0;
     private string $userkey = '';
@@ -81,6 +89,12 @@ final class Cloud115Driver extends AbstractDriver
         $this->pageSize = $ps > 0 ? $ps : 56;
         $root = trim((string) ($this->addition['root_folder_id'] ?? '0'));
         $this->rootId = $root !== '' ? $root : '0';
+        $ep = trim((string) ($this->addition['oss_endpoint'] ?? ''));
+        $this->ossEndpoint = $ep !== '' ? $ep : 'https://' . self::OSS_ENDPOINT;
+        $th = (int) ($this->addition['oss_multipart_threshold'] ?? 10485760);
+        $this->ossMultipartThreshold = $th >= 0 ? $th : 10485760;
+        $this->ossPartSize = max(0, (int) ($this->addition['oss_part_size'] ?? 0));
+        $this->ossConcurrency = max(1, min(16, (int) ($this->addition['oss_concurrency'] ?? 1)));
 
         $this->appVer = $this->fetchAppVersion();
         $this->login();
@@ -331,9 +345,13 @@ final class Cloud115Driver extends AbstractDriver
             $kid = (string) ($ck['KID'] ?? '');
             $this->cookie = 'UID=' . $uid . ';CID=' . $cid . ';SEID=' . $seid . ';KID=' . $kid;
             $this->qrToken = '';
+            $this->persistAddition(['cookie' => $this->cookie, 'qrcode_token' => '']);
         } elseif ($this->cookie !== '') {
             $parsed = self::parseCookie($this->cookie);
             $this->cookie = 'UID=' . $parsed['UID'] . ';CID=' . $parsed['CID'] . ';SEID=' . $parsed['SEID'] . ';KID=' . $parsed['KID'];
+            if ((string) ($this->addition['cookie'] ?? '') !== $this->cookie) {
+                $this->persistAddition(['cookie' => $this->cookie]);
+            }
         } else {
             throw new \RuntimeException('missing cookie or qrcode account');
         }
@@ -933,6 +951,10 @@ final class Cloud115Driver extends AbstractDriver
     /** @param array<string,mixed> $params */
     private function uploadByOss(array $params, string $sourceFile, int $size): void
     {
+        if ($this->ossMultipartThreshold >= 0 && $size > $this->ossMultipartThreshold) {
+            $this->uploadByOssMultipart($params, $sourceFile, $size);
+            return;
+        }
         if ($size > 5368709120) {
             throw new \RuntimeException('file too large for single PUT OSS upload (>5GB)');
         }
@@ -958,8 +980,14 @@ final class Cloud115Driver extends AbstractDriver
         $resource = '/' . $bucket . '/' . $object;
         $stringToSign = "PUT\n" . $md5b64 . "\n" . "\n" . $date . "\n" . $ossHeaders . $resource;
         $sig = base64_encode(hash_hmac('sha1', $stringToSign, $sk, true));
+        $url = \OpenList\Support\OssMultipartUploader::objectUrl($this->ossEndpoint, $bucket, $object);
+        $urlParts = parse_url($url);
+        $hostHeader = (string) ($urlParts['host'] ?? '');
+        if (isset($urlParts['port'])) {
+            $hostHeader .= ':' . (int) $urlParts['port'];
+        }
         $headers = [
-            'Host' => $bucket . '.' . self::OSS_ENDPOINT,
+            'Host' => $hostHeader,
             'Date' => $date,
             'Content-MD5' => $md5b64,
             'Content-Length' => (string) $size,
@@ -970,7 +998,6 @@ final class Cloud115Driver extends AbstractDriver
             'User-Agent' => self::OSS_UA,
             'Expect' => '',
         ];
-        $url = 'https://' . $bucket . '.' . self::OSS_ENDPOINT . '/' . Path::encodePath($object);
         $res = $this->rawHttp('PUT', $url, $headers, null, $sourceFile);
         if ($res['status'] !== 200) {
             throw new \RuntimeException('115 OSS upload failed, status: ' . $res['status'] . ', body: ' . mb_substr($res['body'], 0, 300));
@@ -980,6 +1007,55 @@ final class Cloud115Driver extends AbstractDriver
             throw new \RuntimeException('invalid OSS callback response: ' . mb_substr($res['body'], 0, 300));
         }
         self::checkBasic($json, $res['body']);
+    }
+
+    /**
+     * Multipart upload for large files (port of drivers/115/util.go UploadByMultipart).
+     * Uses sequential OSS multipart + SHA1 initiate + callback headers on complete.
+     *
+     * @param array<string,mixed> $params
+     */
+    private function uploadByOssMultipart(array $params, string $sourceFile, int $size): void
+    {
+        $bucket = (string) ($params['bucket'] ?? '');
+        $object = ltrim((string) ($params['object'] ?? ''), '/');
+        $cb = is_array($params['callback'] ?? null) ? $params['callback'] : [];
+        $callback = (string) ($cb['callback'] ?? '');
+        $callbackVar = (string) ($cb['callback_var'] ?? '');
+        if ($bucket === '' || $object === '') {
+            throw new \RuntimeException('invalid OSS upload params');
+        }
+        $token = $this->getOssToken();
+        $uploader = new \OpenList\Support\OssMultipartUploader([
+            'endpoint' => $this->ossEndpoint,
+            'bucket' => $bucket,
+            'object' => $object,
+            'access_key_id' => (string) ($token['AccessKeyID'] ?? ''),
+            'access_key_secret' => (string) ($token['AccessKeySecret'] ?? ''),
+            'security_token' => (string) ($token['SecurityToken'] ?? ''),
+            'user_agent' => self::OSS_UA,
+            'callback' => $callback,
+            'callback_var' => $callbackVar,
+            'sequential' => true,
+            'enable_sha1' => true,
+            'concurrency' => $this->ossConcurrency,
+            'part_size' => $this->ossPartSize,
+            'resume_key' => '115cloud|' . (int) ($this->storage['id'] ?? 0) . '|' . $bucket . '|' . $object . '|' . $size,
+            'token_refresher' => function (): array {
+                $t = $this->getOssToken();
+                return [
+                    'access_key_id' => (string) ($t['AccessKeyID'] ?? ''),
+                    'access_key_secret' => (string) ($t['AccessKeySecret'] ?? ''),
+                    'security_token' => (string) ($t['SecurityToken'] ?? ''),
+                ];
+            },
+        ]);
+        $res = $uploader->upload($sourceFile);
+        $json = $res['json'];
+        if (!is_array($json)) {
+            throw new \RuntimeException('invalid OSS callback response: ' . mb_substr((string) $res['body'], 0, 300));
+        }
+        self::checkBasic($json, (string) $res['body']);
     }
 
     public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
