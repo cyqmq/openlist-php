@@ -23,6 +23,7 @@
 | `OPENLIST_SFTP_ENABLE` / `_LISTEN` | 覆盖 `sftp.*` |
 | `OPENLIST_MCP_ENABLE` | 覆盖 `mcp.enable`，启用 `/mcp` MCP 服务端 |
 | `OPENLIST_PROXY_ADDRESS` / `OPENLIST_TLS_INSECURE_SKIP_VERIFY` / `OPENLIST_MAX_CONCURRENCY` / `OPENLIST_MAX_CONNECTIONS` / `OPENLIST_MAX_BLOCK_LIMIT` / `OPENLIST_MIN_FREE_MEMORY` / `OPENLIST_AUTO_MEMORY_LIMIT` / `OPENLIST_DELAYED_START` | 覆盖对应顶层字段 |
+| `OPENLIST_7Z` / `OPENLIST_UNRAR` | PHP 版扩展：rar/7z 压缩包预览/解压使用的外部工具路径；未设置时从 PATH 查找 `7z`/`7zz`/`7za`/`unrar`；rar 优先 unrar，缺失时回退支持 RAR 的 7z；需要 `proc_open` 可执行 |
 
 > 例如：`OPENLIST_LOG_ENABLE=true OPENLIST_LOG_NAME=/var/log/openlist.log OPENLIST_LOG_MAX_SIZE=20 OPENLIST_LOG_COMPRESS=true`。
 

@@ -6,15 +6,17 @@ namespace OpenList\Fs;
 
 use OpenList\App;
 use OpenList\Http\ApiException;
+use OpenList\Support\ExternalArchive;
 use OpenList\Support\Path;
 
 /**
  * Archive preview / extraction / decompression for the PHP port.
- * Supports zip (ext-zip) and tar / tar.gz / tgz (PharData).
+ * Supports zip (ext-zip), tar / tar.gz / tgz (PharData), and rar / 7z via
+ * external unrar/7z CLI tools (OPENLIST_UNRAR / OPENLIST_7Z or PATH).
  */
 final class ArchiveService
 {
-    public const EXTENSIONS = ['zip', 'tar', 'tar.gz', 'tgz'];
+    public const EXTENSIONS = ['zip', 'tar', 'tar.gz', 'tgz', 'rar', '7z'];
 
     private App $app;
 
@@ -42,6 +44,12 @@ final class ArchiveService
         }
         if (str_ends_with($lower, '.tar') || str_ends_with($lower, '.tar.gz') || str_ends_with($lower, '.tgz')) {
             return 'tar';
+        }
+        if (str_ends_with($lower, '.rar')) {
+            return 'rar';
+        }
+        if (str_ends_with($lower, '.7z')) {
+            return '7z';
         }
         throw new \RuntimeException('unsupported archive format');
     }
@@ -94,14 +102,42 @@ final class ArchiveService
     {
         [$local, $cleanup] = $this->materialize($virtualPath);
         try {
-            return self::kind($virtualPath) === 'zip'
-                ? $this->readZip($local, $archivePass)
-                : $this->readTar($local);
+            return $this->readEntriesFromLocal(self::kind($virtualPath), $local, $archivePass);
         } finally {
             if ($cleanup) {
                 @unlink($local);
             }
         }
+    }
+
+    /**
+     * @return array<int,array{path:string,size:int,modified:int,is_dir:bool,index:int}>
+     */
+    private function readEntriesFromLocal(string $kind, string $local, string $archivePass = ''): array
+    {
+        if ($kind === 'zip') {
+            return $this->readZip($local, $archivePass);
+        }
+        if ($kind === 'tar') {
+            return $this->readTar($local);
+        }
+        return $this->readExternal($kind, $local, $archivePass);
+    }
+
+    /**
+     * @return array<int,array{path:string,size:int,modified:int,is_dir:bool,index:int}>
+     */
+    private function readExternal(string $kind, string $local, string $pass): array
+    {
+        $entries = ExternalArchive::listEntries($kind, $local, $pass);
+        // Like zip, validate password/encryption by reading the first file entry.
+        foreach ($entries as $e) {
+            if (!$e['is_dir']) {
+                ExternalArchive::extractEntry($kind, $local, (string) $e['path'], $pass);
+                break;
+            }
+        }
+        return $entries;
     }
 
     /** @return array<int,array{path:string,size:int,modified:int,is_dir:bool,index:int}> */
@@ -344,6 +380,9 @@ final class ArchiveService
     /** @param array{path:string,size:int,modified:int,is_dir:bool,index:int} $entry */
     private function extractFromLocal(string $kind, string $local, array $entry, string $archivePass): string
     {
+        if ($kind === 'rar' || $kind === '7z') {
+            return ExternalArchive::extractEntry($kind, $local, (string) $entry['path'], $archivePass);
+        }
         if ($kind === 'zip') {
             $zip = new \ZipArchive();
             if ($archivePass !== '') {
@@ -377,11 +416,11 @@ final class ArchiveService
         $kind = self::kind($virtualPath);
         [$local, $cleanup] = $this->materialize($virtualPath);
         try {
-            $entries = $kind === 'zip' ? $this->readZip($local, $archivePass) : $this->readTar($local);
+            $entries = $this->readEntriesFromLocal($kind, $local, $archivePass);
             $inner = trim(Path::fixAndClean($innerPath), '/');
             $newDir = '';
             if ($putIntoNewDir) {
-                $newDir = (string) preg_replace('/(\.tar\.gz|\.tgz|\.tar|\.zip)$/i', '', Path::base($virtualPath));
+                $newDir = (string) preg_replace('/(\.tar\.gz|\.tgz|\.tar|\.zip|\.rar|\.7z)$/i', '', Path::base($virtualPath));
                 if ($inner !== '') {
                     $newDir .= '/' . Path::base($inner);
                 }

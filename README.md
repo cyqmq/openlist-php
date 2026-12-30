@@ -50,7 +50,7 @@ php bin/emby_ws_server.php --data=/path/data --listen=127.0.0.1:8097  # Emby Web
 | 模块 | 说明 |
 | --- | --- |
 | 认证 | 登录/哈希登录、2FA (TOTP)、LDAP (含 StartTLS/LDAPS)、OIDC/SSO 多平台、WebAuthn（ES/RS/Ed25519，none/packed/x5c）、媒体 AppKey、SSH 公钥 |
-| 文件服务 | `fs/list/get/dirs/search`、mkdir/rename/move/copy/remove、批量/正则重命名、递归移动、删除空目录、`fs/put`、`fs/form`、分片上传 `/api/fs/multipart/*`、`get_direct_upload_info`（S3/Onedrive 等） |
+| 文件服务 | `fs/list/get/dirs/search`、mkdir/rename/move/copy/remove、批量/正则重命名、递归移动、删除空目录、`fs/put`、`fs/form`、分片上传 `/api/fs/multipart/*`、`get_direct_upload_info`（S3/Onedrive 等）；归档预览/解压 zip/tar/rar/7z（rar/7z 需外部 7z/unrar） |
 | 下载与分享 | `/d`、`/p`（签名、Range/206、HEAD、本地/远程代理）、`/sd` 分享下载；目录/密码/过期/次数分享；下载限速与 `max_connections` |
 | 驱动 | Local、Alias、WebDav、AList V3、S3、YandexDisk、Onedrive、Cloudreve、123 Open、GoogleDrive、115 Open、UrlTree、OpenList 等全部 **88 个驱动**；含 13 个云盘种子秒传、9 个云盘离线下载、S3/OneDrive 直传、115 Cloud/Open 大文件 OSS 分片上传（V1 签名/重试/token 刷新/回调/检查点/跨请求断点续传）。详见 [docs/drivers.md](docs/drivers.md) |
 | 协议服务端 | WebDAV `/dav`（LOCK/PROPPATCH 持久化/策略）；S3 `/s3` + `public/s3.php` 独立端口（流式 SigV4+签名 trailer、bucket 增删、基础版本控制）；MCP `/mcp`（tools/fs + SSE 单事件 + resources/prompts）；独立 FTP/SFTP/Emby WS 服务 |
@@ -87,9 +87,10 @@ php tests/token_persistence_smoke.php  # token 回写持久化（11 项）
 php tests/config_env_log_smoke.php     # OPENLIST_* 环境变量 + 日志/过滤/轮转（36 项）
 php tests/balance_smoke.php            # .balance 多存储轮询均衡（13 项）
 php tests/upload_checkpoint_smoke.php  # 上传 init 检查点/跨请求续传基础（12 项）
+php tests/archive_external_smoke.php   # RAR/7z 外部工具解压（26 项，fake 7z/unrar）
 ```
 
-完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1661** 项断言）见 [docs/testing.md](docs/testing.md)。
+完整测试清单（FTP/SFTP/Emby WS/S3/MCP/转码/Torrent/媒体/SSO 等 mock 与多实例测试，累计约 **1687** 项断言）见 [docs/testing.md](docs/testing.md)。
 
 ---
 
