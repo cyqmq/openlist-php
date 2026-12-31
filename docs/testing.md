@@ -94,9 +94,11 @@ php tests/offline_download_smoke.php http://127.0.0.1:5245 admin123 http://127.0
 #     stream_url 签名播放、STRM 同目录/输出目录生成与覆盖策略、本地 .nfo/音乐 ID3v2 刮削/统计/清除、TMDB 测试单独见 18、export/import 与 delete_invalid、播放进度/收藏/继续观看/批 userdata、隐藏/删除/清空）
 php tests/media_smoke.php http://127.0.0.1:5245 admin123
 
-# 15) Emby + Subsonic 兼容接口测试（54 项断言：Emby 公开信息/System Ping/Endpoint、完整 UserDto/Policy/Configuration、
+# 15) Emby + Subsonic 兼容接口测试（84 项断言：Emby 公开信息/System Ping/Endpoint、完整 UserDto/Policy/Configuration、
 #     持久化设备令牌登录/按用户 ID 登录/Logout 失效、Users/Public/Query/Me/GUID、GET /Sessions、Items/Counts、
-#     PlaybackInfo/stream 重定向/Resume/FavoriteItems、System Info/Views/Latest/Settings/DisplayPreferences；
+#     PlaybackInfo/stream 重定向/Resume/FavoriteItems、System Info/Views/Latest/Settings/DisplayPreferences、
+#     Recommendations/Prefixes/根集合/Items 附加信息/Shows/Refresh 重扫/UserData 局部更新/旧版 delete 动作段/
+#     System Configuration/Library VirtualFolders/Search Hints；
 #     Subsonic ping/音乐目录/专辑/歌曲/getRandomSongs/getMusicDirectory/stream/star/scrobble/scanStatus，JSON 与 XML 响应）
 php tests/emby_subsonic_smoke.php http://127.0.0.1:5245 admin123
 
@@ -335,9 +337,33 @@ php tests/plugin_api_smoke.php
 #     审计中间件记录 POST 用户/IP/状态/详情/UA/duration、audit logs 过滤/limit/排序、audit stats、audit cleanup 保留期，
 #     以及未知非 API POST 的 405 failure 审计记录）
 php tests/worker_compat_smoke.php
+
+# 60) 云盘 token 刷新测试（47 项断言：自包含临时数据目录；Local 存储刷新成功并写 work 状态、
+#     data/cache/token_refresh_last.json、CLI --json/--quiet/--storage-id、WebDav 真实 init 失败记录状态、
+#     禁用存储跳过、cookie_expired、错误信息对 addition/token/JWT/Bearer 脱敏、cron 密钥 header/query/body/
+#     错误密钥/环境变量回退、控制器成功/失败(HTTP 500)/鉴权响应）
+php tests/token_refresh_smoke.php
+
+# 61) MCP FS 变更通知测试（17 项断言：自包含临时数据目录 + Local 存储；无 sessions 文件零开销、
+#     rawMakeDir/rawPut（普通、空格、中文路径及 URL 编码 URI）/rawRename/rawMoveTo/rawCopyTo/rawRemove
+#     通知路径与祖先目录、失败变更不通知、无关订阅者隔离）
+php tests/mcp_fs_notify_smoke.php
+
+# 62) PHP 调试/诊断接口测试（27 项断言：自包含临时应用；/api/debug/info 公开摘要与管理员 db_state/issues/
+#     last_token_refresh/身份、非管理员不泄露 db_state、/api/debug/diagnostics 管理员 PHP/扩展/OPcache/能力/
+#     路径/工具/store/任务/插件/审计/MCP/媒体/配置摘要与 issues、/api/debug/routes、/api/debug/logs 脱敏
+#     token/password/Bearer/api_key/AppKey/JWT 与行数上限、/api/task/refresh 管理员/cron 密钥与
+#     /api/admin/token/refresh 路由接线）
+php tests/debug_api_smoke.php
+
+# 63) 云盘分片上传跨请求检查点扩展测试（47 项断言：自包含临时数据目录 + 回环 mock 服务；
+#     UploadCheckpoint keyFor/forUpload 稳定键与隔离、TTL 过期/坏 JSON 清理、分片完成集合/下一分片、
+#     Open123Driver 失败保存 preuploadID/uploadDomain/已完成分片、跨请求续传跳过已传分片不重复 create、
+#     陈旧会话自动重新 create、完成后清理检查点）
+php tests/upload_checkpoint_more_smoke.php
 ```
 
-> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 55、S3 服务端 55、S3 高级 31、S3 版本/元数据 86、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 54、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 74、MCP 持久 SSE 25、S3 独立端口 14、上传限速 7、FTP 服务端 81、FTP 协议扩展 46、SFTP 服务端 42、SFTP 协议扩展 31、Emby WebSocket 网关 16、Emby 事件广播 47、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26、索引自动更新 20、Strm withSign 8、媒体缩略图/封面 21、Meilisearch 后端 27、插件管理 API 38、Worker 兼容接口 25，累计约 **2104** 项。
+> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 55、S3 服务端 55、S3 高级 31、S3 版本/元数据 86、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 84、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 74、MCP 持久 SSE 25、S3 独立端口 14、上传限速 7、FTP 服务端 81、FTP 协议扩展 46、SFTP 服务端 42、SFTP 协议扩展 31、Emby WebSocket 网关 16、Emby 事件广播 47、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26、索引自动更新 20、Strm withSign 8、媒体缩略图/封面 21、Meilisearch 后端 27、插件管理 API 38、Worker 兼容接口 25、云盘 token 刷新 47、MCP FS 变更通知 17、PHP 调试诊断 27、上传检查点扩展 47，累计约 **2272** 项。
 
 > S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` 的 `AWS4-HMAC-SHA256-TRAILER` 签名校验与 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 解码。独立端口通过 `public/s3.php`（`php -S 0.0.0.0:5246 -t public public/s3.php`，或 `start-s3.bat`/`start-s3.sh`；nginx/php-fpm 将 S3 端口 server block 全部交给该文件；主实例与独立入口需共用同一 `OPENLIST_DATA`）实现。PHP 扩展已补齐版本控制（`?versioning` Enabled/Suspended、`x-amz-version-id`、删除标记、`?versions`、`?versionId=` 读写删、CopyObject/UploadPartCopy 源 `?versionId=`、Pre-versioning/null 版本、ListObjectVersions 分页/截断/CommonPrefixes、目录占位 key 版本化，版本数据存 `data/s3_versions/`，设置项 `s3_versioning`）；自定义对象元数据与 Content-Type/Cache-Control/Content-Disposition/Content-Encoding/Content-Language/Expires/x-amz-meta-* 跨请求持久化并在 GET/HEAD 返回，旧对象无 metadata 时按扩展名推断 MIME（streaming trailer 中经签名校验的 x-amz-meta-* 与标准元数据头同样落库并在 GET/HEAD 返回）；单次 PUT 与 UploadPart 在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
 

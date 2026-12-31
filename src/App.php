@@ -10,6 +10,7 @@ use OpenList\Controller\AdminController;
 use OpenList\Controller\ArchiveController;
 use OpenList\Controller\AuditController;
 use OpenList\Controller\AuthController;
+use OpenList\Controller\DebugController;
 use OpenList\Controller\DownController;
 use OpenList\Controller\EmbyController;
 use OpenList\Controller\FsController;
@@ -23,6 +24,7 @@ use OpenList\Controller\ShareController;
 use OpenList\Controller\StaticController;
 use OpenList\Controller\SystemController;
 use OpenList\Controller\TaskController;
+use OpenList\Controller\TokenRefreshController;
 use OpenList\Controller\TranscodeController;
 use OpenList\Controller\WebAuthnController;
 use OpenList\Controller\WebDavController;
@@ -139,6 +141,26 @@ final class App
     }
 
     /**
+     * Static route table snapshot for GET /api/debug/routes.
+     *
+     * @return array<int,array{path:string,methods:array<int,string>,auth:string,handler:string}>
+     */
+    public function routeList(): array
+    {
+        $out = [];
+        foreach ($this->routes as $path => $route) {
+            $out[] = [
+                'path' => (string) $path,
+                'methods' => array_values($route[0]),
+                'auth' => (string) $route[1],
+                'handler' => (string) $route[2],
+            ];
+        }
+        usort($out, static fn (array $a, array $b): int => strcmp($a['path'], $b['path']));
+        return $out;
+    }
+
+    /**
      * @return array<string,array{0:array<int,string>,1:string,2:string,3?:bool}>
      */
     private function defineRoutes(): array
@@ -179,6 +201,11 @@ final class App
             '/api/public/env_check' => [['GET'], 'none', SystemController::class . '::envCheck'],
             '/api/public/init_status' => [['GET', 'POST'], 'none', $pub . '::initStatus'],
             '/api/public/init/setup' => [['POST'], 'none', $pub . '::initSetup'],
+            // PHP-specific debug / diagnostics (modeled after OpenList-Worker /api/debug/info)
+            '/api/debug/info' => [['GET'], 'none', DebugController::class . '::info'],
+            '/api/debug/diagnostics' => [['GET'], 'admin', DebugController::class . '::diagnostics'],
+            '/api/debug/routes' => [['GET'], 'admin', DebugController::class . '::routes'],
+            '/api/debug/logs' => [['GET'], 'admin', DebugController::class . '::logs'],
             '/api/me/sshkey/list' => [['GET'], 'auth', $auth . '::sshkeyList'],
             '/api/me/sshkey/add' => [['POST'], 'auth', $auth . '::sshkeyAdd'],
             '/api/me/sshkey/delete' => [['POST'], 'auth', $auth . '::sshkeyDelete'],
@@ -287,6 +314,9 @@ final class App
             '/api/admin/kv/status' => [['GET'], 'admin', SystemController::class . '::kvStatus'],
             '/api/admin/storage/refresh' => [['POST'], 'admin', SystemController::class . '::storageRefresh'],
             '/api/admin/storage/refresh_one' => [['POST'], 'admin', SystemController::class . '::storageRefreshOne'],
+            // token refresh (PHP port of Worker /api/task/refresh; admin or cron secret)
+            '/api/task/refresh' => [['POST'], 'none', TokenRefreshController::class . '::handle'],
+            '/api/admin/token/refresh' => [['POST'], 'admin', TokenRefreshController::class . '::refresh'],
             // admin: driver
             '/api/admin/driver/list' => [['GET'], 'admin', $admin . '::driverList'],
             '/api/admin/driver/names' => [['GET'], 'admin', $admin . '::driverNames'],

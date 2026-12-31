@@ -6,6 +6,7 @@ namespace OpenList\Driver;
 
 use OpenList\Fs\Obj;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -581,87 +582,137 @@ final class Open123Driver extends AbstractDriver
         } catch (\Throwable) {
             // fall through to normal upload
         }
-        // 2) create upload session (may also rapid-reuse by MD5)
-        $create = $this->request('POST', '/upload/v2/file/create', [
-            'parentFileId' => $parentId,
-            'filename' => $name,
-            'etag' => strtolower($md5),
-            'size' => $size,
-            'duplicate' => 2,
-            'containDir' => false,
-        ]);
-        $cdata = is_array($create['data'] ?? null) ? $create['data'] : [];
-        if (!empty($cdata['reuse']) && (int) ($cdata['fileID'] ?? 0) !== 0) {
-            $this->infoCache = [];
-            return;
-        }
-        $preuploadId = (string) ($cdata['preuploadID'] ?? '');
-        $sliceSize = (int) ($cdata['sliceSize'] ?? 0);
-        $servers = (array) ($cdata['servers'] ?? []);
-        $uploadDomain = rtrim((string) ($servers[0] ?? ''), '/');
-        if ($preuploadId === '' || $sliceSize <= 0 || $uploadDomain === '') {
-            throw new \RuntimeException('invalid upload create response');
-        }
-        // 3) upload slices
-        $fh = @fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
-        }
-        try {
-            $offset = 0;
-            $partNumber = 1;
-            while ($offset < $size) {
-                $len = min($sliceSize, $size - $offset);
-                fseek($fh, $offset);
-                $chunk = fread($fh, $len);
-                if ($chunk === false || strlen($chunk) !== $len) {
-                    throw new \RuntimeException('failed to read upload slice');
+        $checkpoint = UploadCheckpoint::forUpload(
+            '123open',
+            $this->storage,
+            Path::join($dstDir, $name),
+            $size,
+            $sha1 . ':' . $md5
+        );
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $state = null;
+            if ($attempt === 1 && is_array($saved)) {
+                $preuploadId = (string) ($saved['preupload_id'] ?? '');
+                $sliceSize = (int) ($saved['slice_size'] ?? 0);
+                $uploadDomain = rtrim((string) ($saved['upload_domain'] ?? ''), '/');
+                if ($preuploadId !== '' && $sliceSize > 0 && $uploadDomain !== ''
+                    && (int) ($saved['file_size'] ?? -1) === $size) {
+                    $resumed = true;
+                    $state = $saved;
+                } else {
+                    $checkpoint->delete();
                 }
-                $sliceMd5 = md5($chunk);
-                $boundary = '----OpenList123' . bin2hex(random_bytes(8));
-                $body = self::multipartBody($boundary, [
-                    'preuploadID' => $preuploadId,
-                    'sliceNo' => (string) $partNumber,
-                    'sliceMD5' => $sliceMd5,
-                ], 'slice', $name . '.part' . $partNumber, $chunk);
-                $ok = false;
-                $lastErr = '';
-                for ($attempt = 0; $attempt < 3; $attempt++) {
-                    $token = $this->getAccessToken(false);
-                    $res = $this->http('POST', $uploadDomain . '/upload/v2/file/slice', [
-                        'Authorization: Bearer ' . $token,
-                        'Content-Type: multipart/form-data; boundary=' . $boundary,
-                        'Platform: open_platform',
-                        'Content-Length: ' . strlen($body),
-                        'Expect:',
-                    ], $body);
-                    $json = $res['json'];
-                    if ($res['status'] === 200 && is_array($json) && (int) ($json['code'] ?? -1) === 0) {
-                        $ok = true;
-                        break;
+            }
+            if (!$resumed) {
+                // 2) create upload session (may also rapid-reuse by MD5)
+                $create = $this->request('POST', '/upload/v2/file/create', [
+                    'parentFileId' => $parentId,
+                    'filename' => $name,
+                    'etag' => strtolower($md5),
+                    'size' => $size,
+                    'duplicate' => 2,
+                    'containDir' => false,
+                ]);
+                $cdata = is_array($create['data'] ?? null) ? $create['data'] : [];
+                if (!empty($cdata['reuse']) && (int) ($cdata['fileID'] ?? 0) !== 0) {
+                    $checkpoint->delete();
+                    $this->infoCache = [];
+                    return;
+                }
+                $preuploadId = (string) ($cdata['preuploadID'] ?? '');
+                $sliceSize = (int) ($cdata['sliceSize'] ?? 0);
+                $servers = (array) ($cdata['servers'] ?? []);
+                $uploadDomain = rtrim((string) ($servers[0] ?? ''), '/');
+                if ($preuploadId === '' || $sliceSize <= 0 || $uploadDomain === '') {
+                    throw new \RuntimeException('invalid upload create response');
+                }
+                $state = [
+                    'preupload_id' => $preuploadId,
+                    'slice_size' => $sliceSize,
+                    'upload_domain' => $uploadDomain,
+                    'file_size' => $size,
+                    'done_parts' => [],
+                ];
+                $checkpoint->save($state);
+            }
+            try {
+                // 3) upload slices (skipping parts already stored in the checkpoint)
+                $fh = @fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
+                }
+                try {
+                    $offset = 0;
+                    $partNumber = 1;
+                    while ($offset < $size) {
+                        $len = min($sliceSize, $size - $offset);
+                        if (!UploadCheckpoint::isPartDone($state, (int) $partNumber)) {
+                            fseek($fh, $offset);
+                            $chunk = fread($fh, $len);
+                            if ($chunk === false || strlen($chunk) !== $len) {
+                                throw new \RuntimeException('failed to read upload slice');
+                            }
+                            $sliceMd5 = md5($chunk);
+                            $boundary = '----OpenList123' . bin2hex(random_bytes(8));
+                            $body = self::multipartBody($boundary, [
+                                'preuploadID' => $preuploadId,
+                                'sliceNo' => (string) $partNumber,
+                                'sliceMD5' => $sliceMd5,
+                            ], 'slice', $name . '.part' . $partNumber, $chunk);
+                            $ok = false;
+                            $lastErr = '';
+                            for ($attempt2 = 0; $attempt2 < 3; $attempt2++) {
+                                $token = $this->getAccessToken(false);
+                                $res = $this->http('POST', $uploadDomain . '/upload/v2/file/slice', [
+                                    'Authorization: Bearer ' . $token,
+                                    'Content-Type: multipart/form-data; boundary=' . $boundary,
+                                    'Platform: open_platform',
+                                    'Content-Length: ' . strlen($body),
+                                    'Expect:',
+                                ], $body);
+                                $json = $res['json'];
+                                if ($res['status'] === 200 && is_array($json) && (int) ($json['code'] ?? -1) === 0) {
+                                    $ok = true;
+                                    break;
+                                }
+                                $lastErr = is_array($json) ? (string) ($json['message'] ?? 'slice upload failed') : ('status ' . $res['status']);
+                            }
+                            if (!$ok) {
+                                throw new \RuntimeException('slice ' . $partNumber . ' upload failed: ' . $lastErr);
+                            }
+                            $state = UploadCheckpoint::markPartDone($state, (int) $partNumber);
+                            $checkpoint->save($state);
+                        }
+                        $offset += $len;
+                        $partNumber++;
                     }
-                    $lastErr = is_array($json) ? (string) ($json['message'] ?? 'slice upload failed') : ('status ' . $res['status']);
+                } finally {
+                    fclose($fh);
                 }
-                if (!$ok) {
-                    throw new \RuntimeException('slice ' . $partNumber . ' upload failed: ' . $lastErr);
+                // 4) complete (poll)
+                for ($i = 0; $i < 60; $i++) {
+                    $complete = $this->request('POST', '/upload/v2/file/upload_complete', ['preuploadID' => $preuploadId]);
+                    $data = is_array($complete['data'] ?? null) ? $complete['data'] : [];
+                    if (!empty($data['completed']) && (int) ($data['fileID'] ?? 0) !== 0) {
+                        $checkpoint->delete();
+                        $this->infoCache = [];
+                        return;
+                    }
+                    usleep(200000);
                 }
-                $offset += $len;
-                $partNumber++;
+                throw new \RuntimeException('upload complete timeout');
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt < 2) {
+                    // Saved session was rejected/expired; reset and start fresh.
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
             }
-        } finally {
-            fclose($fh);
         }
-        // 4) complete (poll)
-        for ($i = 0; $i < 60; $i++) {
-            $complete = $this->request('POST', '/upload/v2/file/upload_complete', ['preuploadID' => $preuploadId]);
-            $data = is_array($complete['data'] ?? null) ? $complete['data'] : [];
-            if (!empty($data['completed']) && (int) ($data['fileID'] ?? 0) !== 0) {
-                $this->infoCache = [];
-                return;
-            }
-            usleep(200000);
-        }
-        throw new \RuntimeException('upload complete timeout');
+        throw new \RuntimeException('upload failed');
     }
 
     public function details(): ?array

@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -420,84 +421,172 @@ final class QuarkOpenDriver extends AbstractDriver
         $md5 = md5_file($sourceFile);
         $sha1 = sha1_file($sourceFile);
         $mime = self::detectMime($sourceFile);
-        $nowMs = (int) floor(microtime(true) * 1000);
-        $path = '/open/v1/file/upload_pre';
-        [$tm, $xPanToken, $reqId] = $this->generateReqSign('POST', $path, $this->signKey);
-        $proof = $this->generateProof($sourceFile, $size, $xPanToken);
-        $pre = $this->request($path, 'POST', [
-            'file_name' => $name,
-            'size' => $size,
-            'format_type' => $mime,
-            'md5' => $md5,
-            'sha1' => $sha1,
-            'l_created_at' => $nowMs,
-            'l_updated_at' => $nowMs,
-            'pdir_fid' => $parentId,
-            'same_path_reuse' => true,
-            'proof_version' => $proof['version'],
-            'proof_seed1' => $proof['seed1'],
-            'proof_seed2' => $proof['seed2'],
-            'proof_code1' => $proof['code1'],
-            'proof_code2' => $proof['code2'],
-        ], [$tm, $xPanToken, $reqId]);
-        if ((bool) ($pre['data']['finish'] ?? false)) {
-            return;
-        }
-        $partSize = (int) ($pre['data']['part_size'] ?? 0);
-        if ($partSize <= 0) {
-            $partSize = 4 * 1024 * 1024;
-        }
-        $partInfo = [];
-        $left = $size;
-        $partNumber = 1;
-        while ($left > 0) {
-            $partSizeFor = $left < $partSize ? $left : $partSize;
-            $partInfo[] = ['part_number' => $partNumber, 'part_size' => $partSizeFor];
-            $left -= $partSizeFor;
-            $partNumber++;
-        }
-        $urlResp = $this->request('/open/v1/file/get_upload_urls', 'POST', [
-            'task_id' => (string) ($pre['data']['task_id'] ?? ''),
-            'part_info_list' => $partInfo,
-        ]);
-        $upUrlInfo = is_array($urlResp['data'] ?? null) ? $urlResp['data'] : [];
-        $uploadUrls = is_array($upUrlInfo['upload_urls'] ?? null) ? $upUrlInfo['upload_urls'] : [];
-        $etags = [];
-        $fh = @fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
-        }
-        try {
-            $count = count($uploadUrls);
-            for ($i = 0; $i < $count; $i++) {
-                $offset = $i * $partSize;
-                $len = min($partSize, $size - $offset);
-                fseek($fh, $offset);
-                $data = $len > 0 ? (string) fread($fh, $len) : '';
-                if ($len > 0 && strlen($data) !== $len) {
-                    throw new \RuntimeException('failed to read upload chunk');
+        $checkpoint = UploadCheckpoint::forUpload(
+            'quark_open',
+            $this->storage,
+            Path::join($dstDir, $name),
+            $size,
+            $md5 . ':' . $sha1
+        );
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $state = null;
+            $pre = null;
+            $partSize = 0;
+            if ($attempt === 1 && is_array($saved)) {
+                $preData = $saved['pre_data'] ?? null;
+                if (is_array($preData)
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && (int) ($saved['part_size'] ?? 0) > 0
+                    && (string) ($preData['task_id'] ?? '') !== '') {
+                    $resumed = true;
+                    $pre = ['data' => $preData];
+                    $state = $saved;
+                    $partSize = (int) $saved['part_size'];
+                } else {
+                    $checkpoint->delete();
                 }
-                $etag = '';
-                $lastErr = null;
-                for ($attempt = 0; $attempt < 3; $attempt++) {
-                    try {
-                        $etag = $this->upPart($upUrlInfo, $i, $data);
-                        $lastErr = null;
-                        break;
-                    } catch (\Throwable $e) {
-                        $lastErr = $e;
-                        usleep(1000000);
+            }
+            try {
+                if (!$resumed) {
+                    $nowMs = (int) floor(microtime(true) * 1000);
+                    $path = '/open/v1/file/upload_pre';
+                    [$tm, $xPanToken, $reqId] = $this->generateReqSign('POST', $path, $this->signKey);
+                    $proof = $this->generateProof($sourceFile, $size, $xPanToken);
+                    $pre = $this->request($path, 'POST', [
+                        'file_name' => $name,
+                        'size' => $size,
+                        'format_type' => $mime,
+                        'md5' => $md5,
+                        'sha1' => $sha1,
+                        'l_created_at' => $nowMs,
+                        'l_updated_at' => $nowMs,
+                        'pdir_fid' => $parentId,
+                        'same_path_reuse' => true,
+                        'proof_version' => $proof['version'],
+                        'proof_seed1' => $proof['seed1'],
+                        'proof_seed2' => $proof['seed2'],
+                        'proof_code1' => $proof['code1'],
+                        'proof_code2' => $proof['code2'],
+                    ], [$tm, $xPanToken, $reqId]);
+                    if ((bool) ($pre['data']['finish'] ?? false)) {
+                        $checkpoint->delete();
+                        return;
+                    }
+                    $partSize = (int) ($pre['data']['part_size'] ?? 0);
+                    if ($partSize <= 0) {
+                        $partSize = 4 * 1024 * 1024;
+                    }
+                    $state = [
+                        'file_size' => $size,
+                        'part_size' => $partSize,
+                        'pre_data' => is_array($pre['data'] ?? null) ? $pre['data'] : [],
+                        'parts' => [],
+                        'done_parts' => [],
+                    ];
+                    $checkpoint->save($state);
+                }
+                $fullPartInfo = [];
+                $left = $size;
+                $partNumber = 1;
+                while ($left > 0) {
+                    $partSizeFor = $left < $partSize ? $left : $partSize;
+                    $fullPartInfo[] = ['part_number' => $partNumber, 'part_size' => $partSizeFor];
+                    $left -= $partSizeFor;
+                    $partNumber++;
+                }
+                $totalParts = count($fullPartInfo);
+                $parts = [];
+                if (is_array($state['parts'] ?? null)) {
+                    foreach ($state['parts'] as $p) {
+                        if (is_array($p) && (int) ($p['number'] ?? 0) > 0) {
+                            $parts[(int) $p['number']] = (string) ($p['etag'] ?? '');
+                        }
                     }
                 }
-                if ($lastErr !== null) {
-                    throw new \RuntimeException('failed to upload part ' . $i . ': ' . $lastErr->getMessage());
+                $remainingInfo = [];
+                $remainingNumbers = [];
+                for ($pn = 1; $pn <= $totalParts; $pn++) {
+                    if (array_key_exists($pn, $parts)) {
+                        continue;
+                    }
+                    $remainingInfo[] = $fullPartInfo[$pn - 1];
+                    $remainingNumbers[] = $pn;
                 }
-                $etags[] = $etag;
+                if ($remainingInfo !== []) {
+                    $urlResp = $this->request('/open/v1/file/get_upload_urls', 'POST', [
+                        'task_id' => (string) ($pre['data']['task_id'] ?? ''),
+                        'part_info_list' => $remainingInfo,
+                    ]);
+                    $upUrlInfo = is_array($urlResp['data'] ?? null) ? $urlResp['data'] : [];
+                    $uploadUrls = is_array($upUrlInfo['upload_urls'] ?? null) ? $upUrlInfo['upload_urls'] : [];
+                    if (count($uploadUrls) < count($remainingNumbers)) {
+                        throw new \RuntimeException('missing upload urls for remaining parts');
+                    }
+                    $fh = @fopen($sourceFile, 'rb');
+                    if ($fh === false) {
+                        throw new \RuntimeException('failed to open upload file');
+                    }
+                    try {
+                        $count = count($remainingNumbers);
+                        for ($i = 0; $i < $count; $i++) {
+                            $pn = $remainingNumbers[$i];
+                            $offset = ($pn - 1) * $partSize;
+                            $len = min($partSize, $size - $offset);
+                            fseek($fh, $offset);
+                            $data = $len > 0 ? (string) fread($fh, $len) : '';
+                            if ($len > 0 && strlen($data) !== $len) {
+                                throw new \RuntimeException('failed to read upload chunk');
+                            }
+                            $etag = '';
+                            $lastErr = null;
+                            for ($attempt2 = 0; $attempt2 < 3; $attempt2++) {
+                                try {
+                                    $etag = $this->upPart($upUrlInfo, $i, $data);
+                                    $lastErr = null;
+                                    break;
+                                } catch (\Throwable $e) {
+                                    $lastErr = $e;
+                                    usleep(1000000);
+                                }
+                            }
+                            if ($lastErr !== null) {
+                                throw new \RuntimeException('failed to upload part ' . $i . ': ' . $lastErr->getMessage());
+                            }
+                            $parts[$pn] = $etag;
+                            ksort($parts);
+                            $state['parts'] = [];
+                            foreach ($parts as $num => $tag) {
+                                $state['parts'][] = ['number' => (int) $num, 'etag' => $tag];
+                            }
+                            $state['pre_data'] = is_array($pre['data'] ?? null) ? $pre['data'] : [];
+                            $state = UploadCheckpoint::markPartDone($state, $pn);
+                            $checkpoint->save($state);
+                        }
+                    } finally {
+                        fclose($fh);
+                    }
+                }
+                $etags = [];
+                for ($pn = 1; $pn <= $totalParts; $pn++) {
+                    if (!array_key_exists($pn, $parts)) {
+                        throw new \RuntimeException('missing etag for uploaded part ' . $pn);
+                    }
+                    $etags[] = $parts[$pn];
+                }
+                $this->upFinish($pre, $fullPartInfo, $etags);
+                $checkpoint->delete();
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt < 2) {
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
             }
-        } finally {
-            fclose($fh);
         }
-        $this->upFinish($pre, $partInfo, $etags);
+        throw new \RuntimeException('upload failed');
     }
 
     private static function detectMime(string $file): string

@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -400,38 +401,100 @@ final class Pan123Driver extends AbstractDriver
         $dstId = $this->resolveId($dstDir);
         $size = (int) filesize($sourceFile);
         $etag = strtolower((string) md5_file($sourceFile));
-        $resp = $this->request(self::MAIN_API . '/file/upload_request', 'POST', [
-            'driveId' => 0,
-            'duplicate' => 2,
-            'etag' => $etag,
-            'fileName' => $name,
-            'parentFileId' => $dstId,
-            'size' => $size,
-            'type' => 0,
-        ]);
-        $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
-        $reuse = !empty($data['Reuse']);
-        $key = (string) ($data['Key'] ?? '');
-        if ($reuse || $key === '') {
-            $this->clearCache();
-            return;
+        $checkpoint = UploadCheckpoint::forUpload(
+            '123pan',
+            $this->storage,
+            Path::join($dstDir, $name),
+            $size,
+            $etag
+        );
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $state = null;
+            $data = null;
+            if ($attempt === 1 && is_array($saved)) {
+                $upReq = $saved['upload'] ?? null;
+                if (is_array($upReq)
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && (string) ($upReq['Key'] ?? '') !== ''
+                    && (string) ($upReq['UploadId'] ?? '') !== ''
+                    && (string) ($upReq['Bucket'] ?? '') !== ''
+                    && ((string) ($upReq['AccessKeyId'] ?? '') === ''
+                        || (string) ($upReq['SecretAccessKey'] ?? '') === ''
+                        || (string) ($upReq['SessionToken'] ?? '') === '')) {
+                    $resumed = true;
+                    $data = $upReq;
+                    $state = $saved;
+                } else {
+                    $checkpoint->delete();
+                }
+            }
+            try {
+                if (!$resumed) {
+                    $resp = $this->request(self::MAIN_API . '/file/upload_request', 'POST', [
+                        'driveId' => 0,
+                        'duplicate' => 2,
+                        'etag' => $etag,
+                        'fileName' => $name,
+                        'parentFileId' => $dstId,
+                        'size' => $size,
+                        'type' => 0,
+                    ]);
+                    $data = is_array($resp['data'] ?? null) ? $resp['data'] : [];
+                    $reuse = !empty($data['Reuse']);
+                    $key = (string) ($data['Key'] ?? '');
+                    if ($reuse || $key === '') {
+                        $checkpoint->delete();
+                        $this->clearCache();
+                        return;
+                    }
+                    $ak = (string) ($data['AccessKeyId'] ?? '');
+                    $sk = (string) ($data['SecretAccessKey'] ?? '');
+                    $token = (string) ($data['SessionToken'] ?? '');
+                    if ($ak !== '' && $sk !== '' && $token !== '') {
+                        // Single SigV4 PutObject has no resumable upload session.
+                        $checkpoint->delete();
+                        $this->uploadS3Static($data, $sourceFile, $size);
+                        $this->request(self::MAIN_API . '/file/upload_complete', 'POST', [
+                            'fileId' => $data['FileId'] ?? 0,
+                        ]);
+                        $this->clearCache();
+                        return;
+                    }
+                    $state = [
+                        'file_size' => $size,
+                        'upload' => $data,
+                        'done_parts' => [],
+                    ];
+                }
+                $multi = $size > self::CHUNK_SIZE;
+                $this->uploadPresigned(
+                    $data,
+                    $sourceFile,
+                    $size,
+                    $multi ? $checkpoint : null,
+                    $state
+                );
+                $checkpoint->delete();
+                $this->clearCache();
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt < 2) {
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
+            }
         }
-        $ak = (string) ($data['AccessKeyId'] ?? '');
-        $sk = (string) ($data['SecretAccessKey'] ?? '');
-        $token = (string) ($data['SessionToken'] ?? '');
-        if ($ak !== '' && $sk !== '' && $token !== '') {
-            $this->uploadS3Static($data, $sourceFile, $size);
-            $this->request(self::MAIN_API . '/file/upload_complete', 'POST', [
-                'fileId' => $data['FileId'] ?? 0,
-            ]);
-        } else {
-            $this->uploadPresigned($data, $sourceFile, $size);
-        }
-        $this->clearCache();
+        throw new \RuntimeException('upload failed');
     }
 
-    /** @param array<string,mixed> $upReq */
-    private function uploadPresigned(array $upReq, string $sourceFile, int $size): void
+    /**
+     * @param array<string,mixed> $upReq
+     * @param array<string,mixed>|null $state
+     */
+    private function uploadPresigned(array $upReq, string $sourceFile, int $size, ?UploadCheckpoint $checkpoint = null, ?array &$state = null): void
     {
         $chunkSize = self::CHUNK_SIZE;
         $chunkCount = 1;
@@ -442,28 +505,41 @@ final class Pan123Driver extends AbstractDriver
         if ($lastChunkSize === 0) {
             $lastChunkSize = $chunkSize;
         }
-        $batchSize = 1;
         $multi = $chunkCount > 1;
-        if ($multi) {
-            $batchSize = 10;
+        if ($multi && $checkpoint !== null && is_array($state)) {
+            $state['file_size'] = $size;
+            $state['upload'] = $upReq;
+            if (!is_array($state['done_parts'] ?? null)) {
+                $state['done_parts'] = [];
+            }
+            $checkpoint->save($state);
+        }
+        $done = [];
+        if ($checkpoint !== null && is_array($state)) {
+            $done = array_flip(UploadCheckpoint::partsFromState($state));
         }
         $fh = @fopen($sourceFile, 'rb');
         if ($fh === false) {
             throw new \RuntimeException('failed to open upload file');
         }
         try {
-            for ($i = 1; $i <= $chunkCount; $i += $batchSize) {
-                $start = $i;
-                $end = min($i + $batchSize, $chunkCount + 1);
+            $cur = 1;
+            while ($cur <= $chunkCount) {
+                if (isset($done[$cur])) {
+                    $cur++;
+                    continue;
+                }
+                $start = $cur;
+                $end = $cur;
+                while ($end <= $chunkCount && !isset($done[$end]) && ($end - $start) < 10) {
+                    $end++;
+                }
                 $urls = $multi
                     ? $this->getS3Urls('/file/s3_repare_upload_parts_batch', $upReq, $start, $end)
                     : $this->getS3Urls('/file/s3_upload_object/auth', $upReq, $start, $end);
-                for ($cur = $start; $cur < $end; $cur++) {
-                    if ($cur > $chunkCount) {
-                        break;
-                    }
-                    $offset = ($cur - 1) * $chunkSize;
-                    $curSize = $cur === $chunkCount ? $lastChunkSize : $chunkSize;
+                for ($part = $start; $part < $end; $part++) {
+                    $offset = ($part - 1) * $chunkSize;
+                    $curSize = $part === $chunkCount ? $lastChunkSize : $chunkSize;
                     if ($offset + $curSize > $size) {
                         $curSize = max(0, $size - $offset);
                     }
@@ -475,7 +551,7 @@ final class Pan123Driver extends AbstractDriver
                     $attempt = 0;
                     while (true) {
                         $attempt++;
-                        $uploadUrl = (string) ($urls[(string) $cur] ?? '');
+                        $uploadUrl = (string) ($urls[(string) $part] ?? '');
                         if ($uploadUrl === '') {
                             throw new \RuntimeException('upload url is empty');
                         }
@@ -487,13 +563,18 @@ final class Pan123Driver extends AbstractDriver
                         }
                         if ($res['status'] === 403 && $attempt < 3) {
                             $urls = $multi
-                                ? $this->getS3Urls('/file/s3_repare_upload_parts_batch', $upReq, $cur, $end)
-                                : $this->getS3Urls('/file/s3_upload_object/auth', $upReq, $cur, $end);
+                                ? $this->getS3Urls('/file/s3_repare_upload_parts_batch', $upReq, $part, $end)
+                                : $this->getS3Urls('/file/s3_upload_object/auth', $upReq, $part, $end);
                             continue;
                         }
-                        throw new \RuntimeException('upload s3 chunk ' . $cur . ' failed, status code: ' . $res['status'] . ', body: ' . mb_substr($res['body'], 0, 300));
+                        throw new \RuntimeException('upload s3 chunk ' . $part . ' failed, status code: ' . $res['status'] . ', body: ' . mb_substr($res['body'], 0, 300));
+                    }
+                    if ($checkpoint !== null && is_array($state)) {
+                        $state = UploadCheckpoint::markPartDone($state, $part);
+                        $checkpoint->save($state);
                     }
                 }
+                $cur = $end;
             }
         } finally {
             fclose($fh);

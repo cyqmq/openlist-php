@@ -249,6 +249,101 @@ echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? false) === true, 'Em
 $r = ereq('DELETE', $base . '/@emby/Users/1/FavoriteItems/' . $movieId . '?api_key=' . rawurlencode($embyToken));
 echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? true) === false, 'Emby DELETE FavoriteItems removes favorite', $r['json'] ?? $r['body']);
 
+echo "== Emby advanced compatibility ==\n";
+$embyH = ['X-Emby-Token' => $embyToken];
+$r = ereq('GET', $base . '/@emby/Movies/Recommendations');
+echeck($r['status'] === 200 && $r['json'] === [], 'Emby public Movies/Recommendations returns empty list', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Items/Prefixes');
+echeck($r['status'] === 200 && $r['json'] === [], 'Emby public Items/Prefixes returns empty list', $r['json'] ?? $r['body']);
+$emptyRootsOk = true;
+foreach (['Genres', 'MusicGenres', 'Studios', 'Tags', 'OfficialRatings', 'Years', 'Collections', 'Playlists', 'Trailers', 'Channels'] as $rootName) {
+    $r = ereq('GET', $base . '/@emby/' . $rootName, null, $embyH);
+    if ($r['status'] !== 200 || !is_array($r['json'] ?? null) || ($r['json']['Items'] ?? null) !== []
+        || ($r['json']['TotalRecordCount'] ?? -1) !== 0 || ($r['json']['StartIndex'] ?? -1) !== 0) {
+        $emptyRootsOk = false;
+        echo '        root ' . $rootName . ': ' . $r['body'] . "\n";
+        break;
+    }
+}
+echeck($emptyRootsOk, 'Emby root collection endpoints return empty query results');
+$r = ereq('GET', $base . '/@emby/Items/' . $movieId . '/Similar', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['Items'] ?? null) === [] && ($r['json']['TotalRecordCount'] ?? -1) === 0 && ($r['json']['StartIndex'] ?? -1) === 0, 'Emby Items/{id}/Similar returns empty query result', $r['json'] ?? $r['body']);
+$auxListOk = true;
+foreach (['Suggestions', 'InstantMix', 'Intros'] as $auxName) {
+    $r = ereq('GET', $base . '/@emby/Items/' . $movieId . '/' . $auxName, null, $embyH);
+    if ($r['status'] !== 200 || ($r['json']['Items'] ?? null) !== [] || ($r['json']['TotalRecordCount'] ?? -1) !== 0) {
+        $auxListOk = false;
+    }
+}
+echeck($auxListOk, 'Emby item aux suggestion/mix/intros endpoints return empty query results');
+$auxRawOk = true;
+foreach (['LocalTrailers', 'SpecialFeatures', 'AdditionalParts', 'RemoteImages', 'ThemeMedia'] as $auxName) {
+    $r = ereq('GET', $base . '/@emby/Items/' . $movieId . '/' . $auxName, null, $embyH);
+    if ($r['status'] !== 200 || $r['json'] !== []) {
+        $auxRawOk = false;
+    }
+}
+echeck($auxRawOk, 'Emby item aux trailer/feature/image endpoints return empty arrays');
+$r = ereq('GET', $base . '/@emby/Items/' . $movieId . '/CriticReviews', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['Items'] ?? null) === [] && ($r['json']['TotalRecordCount'] ?? -1) === 0, 'Emby Items/{id}/CriticReviews returns empty result', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Shows/NextUp', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['Items'] ?? null) === [] && ($r['json']['TotalRecordCount'] ?? -1) === 0 && ($r['json']['StartIndex'] ?? -1) === 0, 'Emby Shows/NextUp returns empty query result', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Shows/' . $movieId . '/Seasons', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['Items'] ?? null) === [] && ($r['json']['TotalRecordCount'] ?? -1) === 0, 'Emby Shows/{id}/Seasons returns empty query result', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Shows/' . $movieId . '/Episodes', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['Items'] ?? null) === [] && ($r['json']['TotalRecordCount'] ?? -1) === 0, 'Emby Shows/{id}/Episodes returns empty query result', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Shows/' . $movieId, null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['Id'] ?? '') === $movieId && ($r['json']['Name'] ?? '') === 'movie', 'Emby Shows/{numeric-id} resolves existing media item', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Shows/999999', null, $embyH);
+echeck($r['status'] === 404, 'Emby Shows/{unknown-id} returns 404', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Items/' . $movieId . '/Refresh', null, $embyH);
+echeck($r['status'] === 204, 'Emby Items/{id}/Refresh rescans and returns 204', $r['status']);
+$r = ereq('POST', $base . '/@emby/Items/999999/Refresh', null, $embyH);
+echeck($r['status'] === 204, 'Emby refresh for unknown item still returns 204', $r['status']);
+file_put_contents($fixture . '/video/extra.mp4', 'extra movie bytes');
+$r = ereq('POST', $base . '/@emby/Items/' . $movieId . '/Refresh', null, $embyH);
+$r = ereq('GET', $base . '/@emby/Items?api_key=' . rawurlencode($embyToken));
+echeck($r['status'] === 200 && ($r['json']['TotalRecordCount'] ?? 0) === 3, 'Emby refresh picks up newly added media file', $r['json'] ?? $r['body']);
+@unlink($fixture . '/video/extra.mp4');
+ereq('POST', $base . '/@emby/Items/' . $movieId . '/Refresh', null, $embyH);
+$r = ereq('GET', $base . '/@emby/Items?api_key=' . rawurlencode($embyToken));
+echeck($r['status'] === 200 && ($r['json']['TotalRecordCount'] ?? 0) === 2, 'Emby refresh removes deleted media file', $r['json'] ?? $r['body']);
+
+$r = ereq('POST', $base . '/@emby/Users/1/Items/' . $movieId . '/UserData', ['Played' => true], $embyH);
+echeck($r['status'] === 200 && ($r['json']['Played'] ?? false) === true && ($r['json']['PlaybackPositionTicks'] ?? -1) === 0, 'Emby POST UserData marks Played and resets position', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/1/Items/' . $movieId . '/UserData', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['Played'] ?? false) === true, 'Emby GET UserData reflects Played update', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Users/1/Items/' . $movieId . '/UserData', ['IsFavorite' => true, 'PlaybackPositionTicks' => 777, 'PlayCount' => 3], $embyH);
+echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? false) === true && ($r['json']['PlaybackPositionTicks'] ?? -1) === 777 && ($r['json']['PlayCount'] ?? -1) === 3, 'Emby POST UserData partially updates favorite/position/play count', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/1/Items/' . $movieId . '/UserData', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? false) === true && ($r['json']['PlaybackPositionTicks'] ?? -1) === 777 && ($r['json']['PlayCount'] ?? -1) === 3 && ($r['json']['Played'] ?? false) === true, 'Emby GET UserData persists partial update', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Users/1/Items/' . $movieId . '/UserData', ['Played' => false], $embyH);
+echeck($r['status'] === 200 && ($r['json']['Played'] ?? true) === false && ($r['json']['IsFavorite'] ?? false) === true && ($r['json']['PlaybackPositionTicks'] ?? -1) === 777 && ($r['json']['PlayCount'] ?? -1) === 3, 'Emby POST UserData keeps untouched fields when unmarking Played', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Users/1/Items/999999/UserData', ['Played' => true], $embyH);
+echeck($r['status'] === 404, 'Emby POST UserData for unknown item returns 404', $r['json'] ?? $r['body']);
+
+$r = ereq('POST', $base . '/@emby/Users/1/FavoriteItems/' . $movieId . '/delete', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? true) === false, 'Emby POST FavoriteItems/{id}/delete removes favorite', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Users/1/FavoriteItems/' . $movieId, null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? false) === true, 'Emby POST FavoriteItems re-adds favorite', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Users/1/PlayedItems/' . $movieId, null, $embyH);
+$x = ereq('GET', $base . '/@emby/Users/1/Items/' . $movieId . '/UserData', null, $embyH);
+echeck($r['status'] === 200 && ($x['json']['Played'] ?? false) === true, 'Emby POST PlayedItems marks item played', $x['json'] ?? $x['body']);
+$r = ereq('POST', $base . '/@emby/Users/1/PlayedItems/' . $movieId . '/delete', null, $embyH);
+$x = ereq('GET', $base . '/@emby/Users/1/Items/' . $movieId . '/UserData', null, $embyH);
+echeck($r['status'] === 200 && ($x['json']['Played'] ?? true) === false, 'Emby POST PlayedItems/{id}/delete marks item unplayed', $x['json'] ?? $x['body']);
+
+$r = ereq('GET', $base . '/@emby/System/Configuration', null, $embyH);
+echeck($r['status'] === 200 && is_array($r['json'] ?? null) && ($r['json']['Version'] ?? '') === '4.8.0'
+    && !array_key_exists('addition', $r['json']) && !array_key_exists('Password', $r['json']), 'Emby System/Configuration returns safe public subset', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Library/VirtualFolders', null, $embyH);
+$rq = ereq('GET', $base . '/@emby/Library/VirtualFolders/Query', null, $embyH);
+echeck($r['status'] === 200 && $rq['status'] === 200 && count($r['json'] ?? []) === 2 && $r['json'] === $rq['json'], 'Emby Library/VirtualFolders mirrors Query result', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Search/Hints?SearchTerm=movie', null, $embyH);
+echeck($r['status'] === 200 && ($r['json']['TotalRecordCount'] ?? 0) >= 1 && ($r['json']['Items'][0]['Id'] ?? '') === $movieId, 'Emby Search/Hints returns matching media items', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@mediabrowser/Users/1/Items/' . $movieId . '/PlaybackInfo', [], $embyH);
+echeck($r['status'] === 200 && str_contains((string) ($r['json']['MediaSources'][0]['DirectStreamUrl'] ?? ''), '/p/media/video/movie.mp4?sign='), 'Emby user-scoped PlaybackInfo works under /@mediabrowser prefix', $r['json'] ?? $r['body']);
+
 echo "== Emby device token lifecycle ==\n";
 $r = ereq('POST', $base . '/@emby/Users/1/Authenticate', ['Pw' => $adminPassword], ['X-Emby-Authorization' => 'MediaBrowser Client="Legacy", Device="OldTV", DeviceId="dev-2", Version="4.8.0"']);
 $legacyToken = (string) ($r['json']['AccessToken'] ?? '');

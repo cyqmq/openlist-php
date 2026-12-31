@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -22,8 +23,9 @@ use OpenList\Support\Util;
  *  - Slice uploads run sequentially (upstream uses an errgroup with
  *    upload_thread concurrency); retry/backoff and uploadid-expired restart are
  *    preserved.
- *  - Upload resume progress is kept only within the current put() call; there is
- *    no persistent cross-request progress store in the PHP driver interface.
+ *  - Partial upload progress (uploadid, block list, remaining slices) is saved
+ *    via UploadCheckpoint and resumed across independent put() calls; stale
+ *    uploadids are reset through the existing precreate restart flow.
  *  - Rotated tokens are kept in memory only.
  */
 final class BaiduNetdiskDriver extends AbstractDriver
@@ -771,11 +773,69 @@ final class BaiduNetdiskDriver extends AbstractDriver
         $mtime = $ts;
         $ctime = $ts;
 
-        $pre = $this->precreate($path, $size, $blockListStr, $contentMd5, $sliceMd5, $ctime, $mtime);
-        if ($pre['return_type'] === 2) {
-            $this->pathCache = [];
-            return;
+        $checkpoint = UploadCheckpoint::forUpload(
+            'baidu_netdisk',
+            $this->storage,
+            Path::join($dstDir, $name),
+            $size,
+            $contentMd5
+        );
+        $pre = null;
+        $doneParts = [];
+        $saved = $checkpoint->load();
+        if (is_array($saved)) {
+            $savedPath = (string) ($saved['path'] ?? '');
+            $savedUploadId = (string) ($saved['upload_id'] ?? '');
+            $savedBlockList = $saved['block_list'] ?? null;
+            if ($savedPath === $path && $savedUploadId !== '' && is_array($savedBlockList)
+                && count($savedBlockList) === $count) {
+                $savedBlocks = [];
+                foreach ($savedBlockList as $b) {
+                    $savedBlocks[] = (int) $b;
+                }
+                $doneParts = UploadCheckpoint::partsFromState($saved);
+                foreach ($doneParts as $donePart) {
+                    $idx = $donePart - 1;
+                    if (isset($savedBlocks[$idx])) {
+                        $savedBlocks[$idx] = -1;
+                    }
+                }
+                $pre = [
+                    'return_type' => 0,
+                    'path' => $savedPath,
+                    'uploadid' => $savedUploadId,
+                    'block_list' => $savedBlocks,
+                    'file' => [],
+                    'upload_url' => (string) ($saved['upload_url'] ?? ''),
+                ];
+            } else {
+                $checkpoint->delete();
+            }
         }
+        if ($pre === null) {
+            $pre = $this->precreate($path, $size, $blockListStr, $contentMd5, $sliceMd5, $ctime, $mtime);
+            if ($pre['return_type'] === 2) {
+                $checkpoint->delete();
+                $this->pathCache = [];
+                return;
+            }
+            foreach ($pre['block_list'] as $idx => $p) {
+                if ((int) $p < 0) {
+                    $doneParts[] = (int) $idx + 1;
+                }
+            }
+        }
+
+        $saveProgress = static function (array $pre, string $uploadUrl, array $blockList, array $doneParts) use ($checkpoint, $path, $size): void {
+            $checkpoint->save([
+                'path' => $path,
+                'file_size' => $size,
+                'upload_id' => (string) ($pre['uploadid'] ?? ''),
+                'upload_url' => $uploadUrl,
+                'block_list' => array_map('intval', $blockList),
+                'done_parts' => array_values($doneParts),
+            ]);
+        };
 
         $done = false;
         $lastErr = null;
@@ -785,6 +845,7 @@ final class BaiduNetdiskDriver extends AbstractDriver
             }
             $uploadUrl = (string) $pre['upload_url'];
             $blockList = $pre['block_list'];
+            $saveProgress($pre, $uploadUrl, $blockList, $doneParts);
             $loopOk = true;
             foreach ($blockList as $idx => $partseq) {
                 $partseq = (int) $partseq;
@@ -837,12 +898,15 @@ final class BaiduNetdiskDriver extends AbstractDriver
                     break;
                 }
                 $blockList[$idx] = -1;
+                $doneParts = UploadCheckpoint::markPartDone(['done_parts' => $doneParts], (int) $idx + 1)['done_parts'];
+                $saveProgress($pre, $uploadUrl, $blockList, $doneParts);
             }
             if ($loopOk) {
                 $done = true;
                 break;
             }
             if ($lastErr !== null && $lastErr->getMessage() === self::UPLOAD_ID_EXPIRED) {
+                $checkpoint->delete();
                 $newPre = $this->precreate($path, $size, $blockListStr, '', '', $ctime, $mtime);
                 if ($newPre['return_type'] === 2) {
                     $this->pathCache = [];
@@ -850,6 +914,12 @@ final class BaiduNetdiskDriver extends AbstractDriver
                 }
                 $pre = $newPre;
                 $pre['upload_url'] = '';
+                $doneParts = [];
+                foreach ($pre['block_list'] as $idx => $p) {
+                    if ((int) $p < 0) {
+                        $doneParts[] = (int) $idx + 1;
+                    }
+                }
                 continue;
             }
             throw $lastErr ?? new \RuntimeException('upload failed');
@@ -859,6 +929,7 @@ final class BaiduNetdiskDriver extends AbstractDriver
         }
 
         $this->create($path, $size, 0, $pre['uploadid'], $blockListStr, $mtime, $ctime);
+        $checkpoint->delete();
         $this->pathCache = [];
     }
 

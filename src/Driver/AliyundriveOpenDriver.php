@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -610,109 +611,179 @@ final class AliyundriveOpenDriver extends AbstractDriver
         $count = $partSize > 0 ? (int) ceil($size / $partSize) : 0;
         $ts = $mtime > 0 ? $mtime : time();
         $dateStr = gmdate('Y-m-d\TH:i:s.000\Z', $ts);
-        $createData = [
-            'drive_id' => $this->driveId,
-            'parent_file_id' => $parentId,
-            'name' => $name,
-            'type' => 'file',
-            'check_name_mode' => 'ignore',
-            'local_modified_at' => $dateStr,
-            'local_created_at' => $dateStr,
-            'part_info_list' => self::makePartInfos($count),
-        ];
-        $rapid = $size > 100 * 1024 && $this->rapidUpload;
-        if ($rapid) {
-            $fh = @fopen($sourceFile, 'rb');
-            if ($fh === false) {
-                throw new \RuntimeException('failed to open upload file');
+        $fullHash = (string) sha1_file($sourceFile);
+        $checkpoint = UploadCheckpoint::forUpload(
+            'aliyundrive_open',
+            $this->storage,
+            Path::join($dstDir, $name),
+            $size,
+            $fullHash
+        );
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $state = null;
+            $fileId = '';
+            $uploadId = '';
+            $partInfos = [];
+            $rapidUploaded = false;
+            if ($attempt === 1 && is_array($saved)) {
+                $savedFileId = (string) ($saved['file_id'] ?? '');
+                $savedUploadId = (string) ($saved['upload_id'] ?? '');
+                $savedSize = (int) ($saved['file_size'] ?? -1);
+                $savedPartSize = (int) ($saved['part_size'] ?? 0);
+                if ($savedFileId !== '' && $savedUploadId !== ''
+                    && $savedSize === $size && $savedPartSize === $partSize) {
+                    $resumed = true;
+                    $fileId = $savedFileId;
+                    $uploadId = $savedUploadId;
+                    $state = $saved;
+                } else {
+                    $checkpoint->delete();
+                }
             }
-            $head = fread($fh, min(1024, max(1, $size)));
-            fclose($fh);
-            $createData['size'] = $size;
-            $createData['pre_hash'] = sha1($head === false ? '' : $head);
-        }
-        $r = $this->apiRequest('POST', '/adrive/v1.0/openFile/create', $createData);
-        if ($r['errorCode'] !== '') {
-            if ($r['errorCode'] !== 'PreHashMatched' || !$rapid) {
-                throw new \RuntimeException($r['errorCode'] . ':' . $r['errorMessage']);
-            }
-            $hash = (string) sha1_file($sourceFile);
-            unset($createData['pre_hash']);
-            $createData['proof_version'] = 'v1';
-            $createData['content_hash_name'] = 'sha1';
-            $createData['content_hash'] = $hash;
-            $createData['proof_code'] = $this->calProofCode($sourceFile, $size);
-            $r2 = $this->apiRequest('POST', '/adrive/v1.0/openFile/create', $createData);
-            if ($r2['errorCode'] !== '') {
-                throw new \RuntimeException($r2['errorCode'] . ':' . $r2['errorMessage']);
-            }
-            $createResp = $r2['json'];
-        } else {
-            $createResp = $r['json'];
-        }
-        if (empty($createResp['rapid_upload'])) {
-            $partInfos = is_array($createResp['part_info_list'] ?? null) ? $createResp['part_info_list'] : [];
-            $fileId = (string) ($createResp['file_id'] ?? '');
-            $uploadId = (string) ($createResp['upload_id'] ?? '');
-            $partCount = count($partInfos);
-            $preTime = time();
-            $offset = 0;
-            for ($i = 0; $i < $partCount; $i++) {
-                if (time() - $preTime > 50 * 60) {
-                    $partInfos = $this->getUploadUrl(max(1, $count), $fileId, $uploadId);
-                    $partCount = min($partCount, count($partInfos));
-                    $preTime = time();
-                }
-                $length = min($partSize, $size - $offset);
-                if ($length <= 0) {
-                    break;
-                }
-                $uploadUrl = (string) ($partInfos[$i]['upload_url'] ?? '');
-                if ($uploadUrl === '') {
-                    throw new \RuntimeException('empty upload url');
-                }
-                if ($this->internalUpload) {
-                    $uploadUrl = str_replace(
-                        'https://cn-beijing-data.aliyundrive.net/',
-                        'http://ccp-bj29-bj-1592982087.oss-cn-beijing-internal.aliyuncs.com/',
-                        $uploadUrl
-                    );
-                }
-                $fh = @fopen($sourceFile, 'rb');
-                if ($fh === false) {
-                    throw new \RuntimeException('failed to open upload file');
-                }
-                fseek($fh, $offset);
-                $chunk = fread($fh, $length);
-                fclose($fh);
-                if ($chunk === false || strlen($chunk) !== $length) {
-                    throw new \RuntimeException('failed to read upload chunk');
-                }
-                $lastErr = null;
-                $ok = false;
-                for ($attempt = 0; $attempt < 3; $attempt++) {
-                    try {
-                        $res = Http::request('PUT', $uploadUrl, $chunk, ['Content-Length: ' . $length], ['timeout' => 0, 'connect_timeout' => 30, 'follow' => false]);
-                        if ($res['status'] === 200 || $res['status'] === 409) {
-                            $ok = true;
-                            break;
+            try {
+                if ($resumed) {
+                    // Refresh signed part URLs for the saved upload session.
+                    if ($count > 0) {
+                        $partInfos = $this->getUploadUrl(max(1, $count), $fileId, $uploadId);
+                    }
+                } else {
+                    $createData = [
+                        'drive_id' => $this->driveId,
+                        'parent_file_id' => $parentId,
+                        'name' => $name,
+                        'type' => 'file',
+                        'check_name_mode' => 'ignore',
+                        'local_modified_at' => $dateStr,
+                        'local_created_at' => $dateStr,
+                        'part_info_list' => self::makePartInfos($count),
+                    ];
+                    $rapid = $size > 100 * 1024 && $this->rapidUpload;
+                    if ($rapid) {
+                        $fh = @fopen($sourceFile, 'rb');
+                        if ($fh === false) {
+                            throw new \RuntimeException('failed to open upload file');
                         }
-                        $lastErr = new \RuntimeException('upload status: ' . $res['status']);
-                    } catch (\Throwable $e) {
-                        $lastErr = $e;
+                        $head = fread($fh, min(1024, max(1, $size)));
+                        fclose($fh);
+                        $createData['size'] = $size;
+                        $createData['pre_hash'] = sha1($head === false ? '' : $head);
                     }
-                    if ($attempt < 2) {
-                        usleep(1000000);
+                    $r = $this->apiRequest('POST', '/adrive/v1.0/openFile/create', $createData);
+                    if ($r['errorCode'] !== '') {
+                        if ($r['errorCode'] !== 'PreHashMatched' || !$rapid) {
+                            throw new \RuntimeException($r['errorCode'] . ':' . $r['errorMessage']);
+                        }
+                        unset($createData['pre_hash']);
+                        $createData['proof_version'] = 'v1';
+                        $createData['content_hash_name'] = 'sha1';
+                        $createData['content_hash'] = $fullHash;
+                        $createData['proof_code'] = $this->calProofCode($sourceFile, $size);
+                        $r2 = $this->apiRequest('POST', '/adrive/v1.0/openFile/create', $createData);
+                        if ($r2['errorCode'] !== '') {
+                            throw new \RuntimeException($r2['errorCode'] . ':' . $r2['errorMessage']);
+                        }
+                        $createResp = $r2['json'];
+                    } else {
+                        $createResp = $r['json'];
+                    }
+                    $fileId = (string) ($createResp['file_id'] ?? '');
+                    $uploadId = (string) ($createResp['upload_id'] ?? '');
+                    $rapidUploaded = !empty($createResp['rapid_upload']);
+                    $partInfos = !$rapidUploaded && is_array($createResp['part_info_list'] ?? null)
+                        ? $createResp['part_info_list']
+                        : [];
+                    $state = [
+                        'file_id' => $fileId,
+                        'upload_id' => $uploadId,
+                        'part_size' => $partSize,
+                        'file_size' => $size,
+                        'done_parts' => [],
+                    ];
+                    if ($fileId !== '' && $uploadId !== '') {
+                        $checkpoint->save($state);
                     }
                 }
-                if (!$ok) {
-                    throw $lastErr ?? new \RuntimeException('upload part failed');
+                if ($rapidUploaded) {
+                    $checkpoint->delete();
+                    $this->pathCache = [];
+                    return;
                 }
-                $offset += $partSize;
+                $partCount = count($partInfos);
+                $preTime = time();
+                for ($i = 0; $i < $partCount; $i++) {
+                    $partNumber = (int) ($partInfos[$i]['part_number'] ?? ($i + 1));
+                    if (UploadCheckpoint::isPartDone($state, $partNumber)) {
+                        continue;
+                    }
+                    if (time() - $preTime > 50 * 60) {
+                        $partInfos = $this->getUploadUrl(max(1, $count), $fileId, $uploadId);
+                        $partCount = count($partInfos);
+                        $preTime = time();
+                    }
+                    $offset = ($partNumber - 1) * $partSize;
+                    $length = min($partSize, $size - $offset);
+                    if ($length <= 0) {
+                        break;
+                    }
+                    $uploadUrl = (string) ($partInfos[$i]['upload_url'] ?? '');
+                    if ($uploadUrl === '') {
+                        throw new \RuntimeException('empty upload url');
+                    }
+                    if ($this->internalUpload) {
+                        $uploadUrl = str_replace(
+                            'https://cn-beijing-data.aliyundrive.net/',
+                            'http://ccp-bj29-bj-1592982087.oss-cn-beijing-internal.aliyuncs.com/',
+                            $uploadUrl
+                        );
+                    }
+                    $fh = @fopen($sourceFile, 'rb');
+                    if ($fh === false) {
+                        throw new \RuntimeException('failed to open upload file');
+                    }
+                    fseek($fh, $offset);
+                    $chunk = fread($fh, $length);
+                    fclose($fh);
+                    if ($chunk === false || strlen($chunk) !== $length) {
+                        throw new \RuntimeException('failed to read upload chunk');
+                    }
+                    $lastErr = null;
+                    $ok = false;
+                    for ($attempt2 = 0; $attempt2 < 3; $attempt2++) {
+                        try {
+                            $res = Http::request('PUT', $uploadUrl, $chunk, ['Content-Length: ' . $length], ['timeout' => 0, 'connect_timeout' => 30, 'follow' => false]);
+                            if ($res['status'] === 200 || $res['status'] === 409) {
+                                $ok = true;
+                                break;
+                            }
+                            $lastErr = new \RuntimeException('upload status: ' . $res['status']);
+                        } catch (\Throwable $e) {
+                            $lastErr = $e;
+                        }
+                        if ($attempt2 < 2) {
+                            usleep(1000000);
+                        }
+                    }
+                    if (!$ok) {
+                        throw $lastErr ?? new \RuntimeException('upload part failed');
+                    }
+                    $state = UploadCheckpoint::markPartDone($state, $partNumber);
+                    $checkpoint->save($state);
+                }
+                $this->completeUpload($fileId, $uploadId);
+                $checkpoint->delete();
+                $this->pathCache = [];
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt < 2) {
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
             }
         }
-        $this->completeUpload((string) ($createResp['file_id'] ?? ''), (string) ($createResp['upload_id'] ?? ''));
-        $this->pathCache = [];
+        throw new \RuntimeException('upload failed');
     }
 
     private function completeUpload(string $fileId, string $uploadId): void

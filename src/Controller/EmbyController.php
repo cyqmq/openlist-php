@@ -635,6 +635,120 @@ final class EmbyController
         return $resp;
     }
 
+    private function emptyQuery(): Response
+    {
+        return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
+    }
+
+    /** Safe public server configuration subset for clients probing /System/Configuration. */
+    private function publicConfiguration(): array
+    {
+        return [
+            'IsStartupWizardCompleted' => true,
+            'ServerName' => $this->app->settings->get('site_title') ?: 'OpenList',
+            'Version' => self::VERSION,
+            'ProductName' => 'Emby Server',
+            'EnableCaseSensitiveItemIds' => true,
+            'EnableNormalizedItemByNameIds' => true,
+            'EnableLocalPassword' => false,
+            'EnableMeasurement' => false,
+            'EnableRealtimeMonitor' => false,
+            'EnableRemoteAccess' => true,
+            'EnableResponseCompression' => false,
+            'LibraryMonitorDelay' => 60,
+            'PreferredMetadataLanguage' => 'en',
+            'PreferredMetadataCountryCode' => 'US',
+            'QuickConnectAvailable' => false,
+        ];
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    private function virtualFolders(MediaService $media): array
+    {
+        $out = [];
+        foreach ($media->scanPaths() as $p) {
+            $collection = match ((string) $p['media_type']) {
+                'video' => 'movies',
+                'music' => 'music',
+                'image' => 'homevideos',
+                'book' => 'books',
+                default => 'movies',
+            };
+            $out[] = [
+                'Name' => (string) (($p['name'] ?? '') !== '' ? $p['name'] : Path::base((string) $p['path'])),
+                'ItemId' => 'libpath-' . (string) $p['id'],
+                'CollectionType' => $collection,
+                'Locations' => [(string) $p['path']],
+                'LibraryOptions' => ['PathInfos' => [['Path' => (string) $p['path']]]],
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Partial UserData update (Go embyUpdateUserData), persisted through MediaService.
+     */
+    private function updateUserData(Request $request, MediaService $media, int $userId, int $itemId): Response
+    {
+        $item = $media->item($itemId);
+        if ($item === null || !empty($item['hidden'])) {
+            return $this->err(404, 'Item not found');
+        }
+        $body = $request->json();
+        $cur = $media->getUserData($userId, $itemId);
+        $curPlayed = (bool) $cur['played'];
+        $curTicks = (int) $cur['playback_position_ticks'];
+        $curCount = (int) $cur['play_count'];
+
+        $hasPlayed = array_key_exists('Played', $body) && is_bool($body['Played']);
+        $hasFavorite = array_key_exists('IsFavorite', $body) && is_bool($body['IsFavorite']);
+        $hasTicks = array_key_exists('PlaybackPositionTicks', $body)
+            && (is_int($body['PlaybackPositionTicks']) || is_float($body['PlaybackPositionTicks']));
+        $hasCount = array_key_exists('PlayCount', $body)
+            && (is_int($body['PlayCount']) || is_float($body['PlayCount']));
+
+        $played = $hasPlayed ? (bool) $body['Played'] : $curPlayed;
+        $ticks = $hasTicks ? max(0, (int) $body['PlaybackPositionTicks']) : $curTicks;
+        if ($hasPlayed && $played && !$hasTicks) {
+            // Go resets the position when marking played, then applies an explicit ticks value.
+            $ticks = 0;
+        }
+        $playCount = $hasCount ? max(0, (int) $body['PlayCount']) : $curCount;
+
+        if ($hasFavorite) {
+            $media->setFavorite($userId, $itemId, (bool) $body['IsFavorite']);
+        }
+        if ($hasPlayed || $hasTicks) {
+            $media->saveProgress($userId, $itemId, $ticks, $played);
+        }
+
+        $after = $media->getUserData($userId, $itemId);
+        if ((int) $after['play_count'] !== $playCount) {
+            // MediaService has no exact setter for play_count; persist the explicit value directly.
+            $table = $this->app->store->table('media_user_data');
+            $st = $this->app->store->pdo()->prepare('INSERT INTO ' . $table . ' ("user_id","item_id","playback_position_ticks","play_count","is_favorite","played","rating","updated_at") VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT("user_id","item_id") DO UPDATE SET "play_count"=excluded."play_count","updated_at"=excluded."updated_at"');
+            $st->execute([
+                $userId,
+                $itemId,
+                (int) $after['playback_position_ticks'],
+                $playCount,
+                $after['is_favorite'] ? 1 : 0,
+                $after['played'] ? 1 : 0,
+                (int) ($after['rating'] ?? 0),
+                time(),
+            ]);
+            $after = $media->getUserData($userId, $itemId);
+        }
+
+        return $this->json(200, [
+            'PlaybackPositionTicks' => $after['playback_position_ticks'],
+            'PlayCount' => $after['play_count'],
+            'IsFavorite' => $after['is_favorite'],
+            'Played' => $after['played'],
+        ]);
+    }
+
     public function handle(Request $request, string $prefix, string $sub): Response
     {
         if (!$this->enabled()) {
@@ -712,6 +826,11 @@ final class EmbyController
             return $this->completeAuth($request, $user, $password);
         }
 
+        // Public collection probes used while opening the movie library / login pages (Go).
+        if ($method === 'GET' && ($lower === '/movies/recommendations' || $lower === '/items/prefixes')) {
+            return $this->json(200, []);
+        }
+
         $user = $this->authUser($request);
         if ($user === null) {
             // These endpoints are probes/telemetry on Go and must not 401.
@@ -727,6 +846,24 @@ final class EmbyController
         }
         if ($lower === '/scheduledtasks' && $method === 'GET') {
             return $this->json(200, []);
+        }
+        if ($lower === '/system/configuration' && $method === 'GET') {
+            return $this->json(200, $this->publicConfiguration());
+        }
+        if ($lower === '/search/hints' && $method === 'GET') {
+            $term = trim($request->str('SearchTerm', ''));
+            $limit = max(1, min(100, $request->int('Limit', 20)));
+            $start = max(0, $request->int('StartIndex', 0));
+            $res = $media->items(null, 1, max(1, $limit + $start), $term, 0, '');
+            $slice = array_slice($res['content'], $start, $limit);
+            $items = array_map(fn (array $it): array => $this->embyItem($it), $slice);
+            return $this->json(200, ['Items' => $items, 'TotalRecordCount' => $res['total'], 'StartIndex' => $start]);
+        }
+        if ($method === 'GET' && in_array($lower, [
+            '/genres', '/musicgenres', '/studios', '/tags', '/officialratings', '/years',
+            '/collections', '/playlists', '/trailers', '/channels',
+        ], true)) {
+            return $this->emptyQuery();
         }
         if ($lower === '/system/activitylog/entries' && $method === 'GET') {
             return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
@@ -879,34 +1016,30 @@ final class EmbyController
             }
             return $this->json(200, $out);
         }
-        if ($lower === '/library/virtualfolders/query' && $method === 'GET') {
-            $out = [];
-            foreach ($media->scanPaths() as $p) {
-                $collection = match ((string) $p['media_type']) {
-                    'video' => 'movies',
-                    'music' => 'music',
-                    'image' => 'homevideos',
-                    'book' => 'books',
-                    default => 'movies',
-                };
-                $out[] = [
-                    'Name' => (string) (($p['name'] ?? '') !== '' ? $p['name'] : Path::base((string) $p['path'])),
-                    'ItemId' => 'libpath-' . (string) $p['id'],
-                    'CollectionType' => $collection,
-                    'Locations' => [(string) $p['path']],
-                    'LibraryOptions' => ['PathInfos' => [['Path' => (string) $p['path']]]],
-                ];
-            }
-            return $this->json(200, $out);
+        if (($lower === '/library/virtualfolders/query' || $lower === '/library/virtualfolders') && $method === 'GET') {
+            return $this->json(200, $this->virtualFolders($media));
         }
         if (($lower === '/items/filters' || $lower === '/items/filters2') && $method === 'GET') {
             return $this->json(200, ['Genres' => [], 'Tags' => [], 'OfficialRatings' => [], 'Years' => []]);
         }
-        if (($lower === '/artists' || $lower === '/persons') && $method === 'GET') {
-            return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
+        if (($lower === '/artists' || $lower === '/artists/albumartists' || $lower === '/persons') && $method === 'GET') {
+            return $this->emptyQuery();
         }
         if ($lower === '/shows/nextup' && $method === 'GET') {
-            return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
+            return $this->emptyQuery();
+        }
+        if ($method === 'GET' && preg_match('#^/shows/[^/]+/(?:seasons|episodes)$#i', $sub)) {
+            return $this->emptyQuery();
+        }
+        if ($method === 'GET' && preg_match('#^/shows/([^/]+)$#i', $sub, $m)) {
+            $sid = (string) $m[1];
+            if (ctype_digit($sid)) {
+                $item = $media->item((int) $sid);
+                if ($item !== null && empty($item['hidden'])) {
+                    return $this->json(200, $this->embyItem($item));
+                }
+            }
+            return $this->err(404, 'Series not found');
         }
         if (preg_match('#^/users/\d+/settings$#i', $sub)) {
             if ($method === 'GET') {
@@ -951,6 +1084,32 @@ final class EmbyController
             $items = array_map(fn (array $it): array => $this->embyItem($it), $slice);
             return $this->json(200, ['Items' => $items, 'TotalRecordCount' => $res['total'], 'StartIndex' => $start]);
         }
+        if ($method === 'GET' && preg_match('#^/(?:users/\d+/)?items/\d+/(similar|suggestions|instantmix|intros)$#i', $sub)) {
+            return $this->emptyQuery();
+        }
+        if ($method === 'GET' && preg_match('#^/(?:users/\d+/)?items/\d+/(localtrailers|specialfeatures|additionalparts|remoteimages|thememedia)$#i', $sub)) {
+            return $this->json(200, []);
+        }
+        if ($method === 'GET' && preg_match('#^/(?:users/\d+/)?items/\d+/criticreviews$#i', $sub)) {
+            return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0]);
+        }
+        if ($method === 'GET' && preg_match('#^/(?:users/\d+/)?items/\d+/children$#i', $sub)) {
+            return $this->emptyQuery();
+        }
+        if ($method === 'POST' && preg_match('#^/(?:users/\d+/)?items/(\d+)/refresh$#i', $sub, $m)) {
+            $item = $media->item((int) $m[1]);
+            if ($item !== null) {
+                $sp = $media->scanPathById((int) ($item['scan_path_id'] ?? 0));
+                if ($sp !== null) {
+                    try {
+                        $media->scan((string) ($sp['media_type'] ?? ''), (int) $sp['id']);
+                    } catch (\Throwable) {
+                        // Refresh is best effort; Go ignores scan errors and still returns 204.
+                    }
+                }
+            }
+            return $this->noContent();
+        }
         if (preg_match('#^/items/(\d+)$#i', $sub, $m) && $method === 'GET') {
             $item = $media->item((int) $m[1]);
             if ($item === null || $item['hidden']) {
@@ -972,7 +1131,7 @@ final class EmbyController
         if (preg_match('#^/users/(\d+)/images/([^/]+)#i', $sub, $m) && $method === 'GET') {
             return $this->err(404, 'Image not found');
         }
-        if (preg_match('#^/items/(\d+)/playbackinfo$#i', $sub, $m)) {
+        if (preg_match('#^/(?:users/\d+/)?items/(\d+)/playbackinfo$#i', $sub, $m)) {
             $item = $media->item((int) $m[1]);
             if ($item === null || $item['hidden']) {
                 return $this->err(404, 'Item not found');
@@ -1001,13 +1160,19 @@ final class EmbyController
             return Response::redirect($this->streamUrl($request, (int) $m[1]), 302);
         }
         if (preg_match('#^/users/(\d+)/items/(\d+)/userdata$#i', $sub, $m)) {
-            $data = $media->getUserData((int) $m[1], (int) $m[2]);
-            return $this->json(200, [
-                'PlaybackPositionTicks' => $data['playback_position_ticks'],
-                'PlayCount' => $data['play_count'],
-                'IsFavorite' => $data['is_favorite'],
-                'Played' => $data['played'],
-            ]);
+            if ($method === 'GET') {
+                $data = $media->getUserData((int) $m[1], (int) $m[2]);
+                return $this->json(200, [
+                    'PlaybackPositionTicks' => $data['playback_position_ticks'],
+                    'PlayCount' => $data['play_count'],
+                    'IsFavorite' => $data['is_favorite'],
+                    'Played' => $data['played'],
+                ]);
+            }
+            if ($method === 'POST' || $method === 'PUT') {
+                return $this->updateUserData($request, $media, (int) $m[1], (int) $m[2]);
+            }
+            return $this->err(405, 'Method Not Allowed');
         }
         if (preg_match('#^/users/(\d+)/playingitems/(\d+)(/progress)?$#i', $sub, $m)) {
             $targetUserId = (int) $m[1];
@@ -1037,17 +1202,13 @@ final class EmbyController
             );
             return new Response();
         }
-        if (preg_match('#^/users/(\d+)/playeditems/(\d+)$#i', $sub, $m)) {
+        if (preg_match('#^/users/(\d+)/playeditems/(\d+)(?:/(delete))?$#i', $sub, $m)) {
             $targetUserId = (int) $m[1];
             $itemId = (int) $m[2];
-            if ($method === 'POST') {
-                $data = $media->saveProgress($targetUserId, $itemId, 0, true);
-                $eventUser = $this->userForEvent($user, $targetUserId);
-                $this->emitUserDataEvent($targetUserId, $eventUser, $itemId, $data, $request);
-                return new Response();
-            }
-            if ($method === 'DELETE') {
-                $data = $media->saveProgress($targetUserId, $itemId, 0, false);
+            $action = strtolower((string) ($m[3] ?? ''));
+            if ($method === 'POST' || $method === 'DELETE') {
+                $played = $method === 'POST' && $action !== 'delete';
+                $data = $media->saveProgress($targetUserId, $itemId, 0, $played);
                 $eventUser = $this->userForEvent($user, $targetUserId);
                 $this->emitUserDataEvent($targetUserId, $eventUser, $itemId, $data, $request);
                 return new Response();
@@ -1065,13 +1226,14 @@ final class EmbyController
             }
             return $this->json(200, $this->embyItem($item));
         }
-        if (preg_match('#^/users/(\d+)/favoriteitems/(\d+)$#i', $sub, $m)) {
+        if (preg_match('#^/users/(\d+)/favoriteitems/(\d+)(?:/(delete))?$#i', $sub, $m)) {
             $item = $media->item((int) $m[2]);
             if ($item === null) {
                 return $this->err(404, 'Item not found');
             }
             $targetUserId = (int) $m[1];
-            $fav = $method !== 'DELETE';
+            $action = strtolower((string) ($m[3] ?? ''));
+            $fav = $method !== 'DELETE' && $action !== 'delete';
             $data = $media->setFavorite($targetUserId, (int) $m[2], $fav);
             $eventUser = $this->userForEvent($user, $targetUserId);
             $this->emitUserDataEvent($targetUserId, $eventUser, (int) $m[2], $data, $request);

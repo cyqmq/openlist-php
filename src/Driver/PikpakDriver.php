@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -736,29 +737,97 @@ final class PikpakDriver extends AbstractDriver
         $dstId = $this->resolveId($dstDir);
         $size = (int) filesize($sourceFile);
         $gcid = $this->gcidFile($sourceFile, $size);
-        $resp = $this->request('POST', 'https://api-drive.mypikpak.net/drive/v1/files', null, [
-            'kind' => 'drive#file',
-            'name' => $name,
-            'size' => $size,
-            'hash' => strtoupper($gcid),
-            'upload_type' => 'UPLOAD_TYPE_RESUMABLE',
-            'objProvider' => ['provider' => 'UPLOAD_TYPE_UNKNOWN'],
-            'parent_id' => $dstId,
-            'folder_type' => 'NORMAL',
-        ]);
-        $json = is_array($resp['json']) ? $resp['json'] : [];
-        $resumable = $json['resumable'] ?? null;
-        if (!is_array($resumable)) {
-            // instant (rapid) upload succeeded
+        if ($size <= 10 * 1024 * 1024) {
+            $resp = $this->request('POST', 'https://api-drive.mypikpak.net/drive/v1/files', null, [
+                'kind' => 'drive#file',
+                'name' => $name,
+                'size' => $size,
+                'hash' => strtoupper($gcid),
+                'upload_type' => 'UPLOAD_TYPE_RESUMABLE',
+                'objProvider' => ['provider' => 'UPLOAD_TYPE_UNKNOWN'],
+                'parent_id' => $dstId,
+                'folder_type' => 'NORMAL',
+            ]);
+            $json = is_array($resp['json']) ? $resp['json'] : [];
+            $resumable = $json['resumable'] ?? null;
+            if (!is_array($resumable)) {
+                // instant (rapid) upload succeeded
+                return;
+            }
+            $params = is_array($resumable['params'] ?? null) ? $resumable['params'] : [];
+            $params['endpoint'] = $this->normalizeUploadEndpoint((string) ($params['endpoint'] ?? ''), (string) ($params['bucket'] ?? ''));
+            $this->uploadByOSS($params, $sourceFile, $size);
             return;
         }
-        $params = is_array($resumable['params'] ?? null) ? $resumable['params'] : [];
-        $params['endpoint'] = $this->normalizeUploadEndpoint((string) ($params['endpoint'] ?? ''), (string) ($params['bucket'] ?? ''));
-        if ($size <= 10 * 1024 * 1024) {
-            $this->uploadByOSS($params, $sourceFile, $size);
-        } else {
-            $this->uploadByMultipart($params, $sourceFile, $size);
+
+        $checkpoint = UploadCheckpoint::forUpload(
+            'pikpak',
+            $this->storage,
+            Path::join($dstDir, $name),
+            $size,
+            $gcid
+        );
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $state = [];
+            if ($attempt === 1 && is_array($saved)) {
+                $savedParams = $saved['params'] ?? null;
+                $savedUploadId = (string) ($saved['upload_id'] ?? '');
+                if ($savedUploadId !== '' && is_array($savedParams)
+                    && (string) ($savedParams['bucket'] ?? '') !== ''
+                    && (string) ($savedParams['key'] ?? '') !== ''
+                    && (int) ($saved['file_size'] ?? -1) === $size) {
+                    $resumed = true;
+                    $state = $saved;
+                } else {
+                    $checkpoint->delete();
+                }
+            }
+            if ($resumed) {
+                $params = $state['params'];
+            } else {
+                $resp = $this->request('POST', 'https://api-drive.mypikpak.net/drive/v1/files', null, [
+                    'kind' => 'drive#file',
+                    'name' => $name,
+                    'size' => $size,
+                    'hash' => strtoupper($gcid),
+                    'upload_type' => 'UPLOAD_TYPE_RESUMABLE',
+                    'objProvider' => ['provider' => 'UPLOAD_TYPE_UNKNOWN'],
+                    'parent_id' => $dstId,
+                    'folder_type' => 'NORMAL',
+                ]);
+                $json = is_array($resp['json']) ? $resp['json'] : [];
+                $resumable = $json['resumable'] ?? null;
+                if (!is_array($resumable)) {
+                    // instant (rapid) upload succeeded
+                    $checkpoint->delete();
+                    return;
+                }
+                $params = is_array($resumable['params'] ?? null) ? $resumable['params'] : [];
+                $params['endpoint'] = $this->normalizeUploadEndpoint((string) ($params['endpoint'] ?? ''), (string) ($params['bucket'] ?? ''));
+                $state = [
+                    'file_size' => $size,
+                    'params' => $params,
+                    'upload_id' => '',
+                    'parts' => [],
+                    'done_parts' => [],
+                ];
+            }
+            try {
+                $this->uploadByMultipart($params, $sourceFile, $size, $checkpoint, $state);
+                $checkpoint->delete();
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt < 2) {
+                    // Saved OSS session/params are stale; reset and start fresh.
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
+            }
         }
+        throw new \RuntimeException('upload failed');
     }
 
     public function details(): ?array
@@ -950,29 +1019,54 @@ final class PikpakDriver extends AbstractDriver
     }
 
     /** @param array<string,mixed> $params */
-    private function uploadByMultipart(array $params, string $sourceFile, int $size): void
+    private function uploadByMultipart(array $params, string $sourceFile, int $size, ?UploadCheckpoint $checkpoint = null, ?array &$state = null): void
     {
         $chunks = $this->splitFile($size);
-        $init = $this->ossRequest('POST', $params, 'uploads', '', '', '?uploads', 60);
-        if ($init['status'] !== 200) {
-            throw new \RuntimeException('oss initiate multipart upload failed, status: ' . $init['status'] . ': ' . mb_substr($init['body'], 0, 300));
-        }
-        $uploadId = '';
-        if (preg_match('#<UploadId>([^<]+)</UploadId>#', $init['body'], $m)) {
-            $uploadId = html_entity_decode($m[1], ENT_QUOTES | ENT_XML1, 'UTF-8');
+        $uploadId = is_array($state) ? (string) ($state['upload_id'] ?? '') : '';
+        /** @var array<int,array{number:int,etag:string}> $parts */
+        $parts = [];
+        if (is_array($state)) {
+            $savedParts = $state['parts'] ?? [];
+            if (is_array($savedParts)) {
+                foreach ($savedParts as $p) {
+                    if (is_array($p) && (int) ($p['number'] ?? 0) > 0 && (string) ($p['etag'] ?? '') !== '') {
+                        $parts[(int) $p['number']] = ['number' => (int) $p['number'], 'etag' => (string) $p['etag']];
+                    }
+                }
+            }
         }
         if ($uploadId === '') {
-            throw new \RuntimeException('oss initiate multipart upload returned no UploadId');
+            $init = $this->ossRequest('POST', $params, 'uploads', '', '', '?uploads', 60);
+            if ($init['status'] !== 200) {
+                throw new \RuntimeException('oss initiate multipart upload failed, status: ' . $init['status'] . ': ' . mb_substr($init['body'], 0, 300));
+            }
+            $uploadId = '';
+            if (preg_match('#<UploadId>([^<]+)</UploadId>#', $init['body'], $m)) {
+                $uploadId = html_entity_decode($m[1], ENT_QUOTES | ENT_XML1, 'UTF-8');
+            }
+            if ($uploadId === '') {
+                throw new \RuntimeException('oss initiate multipart upload returned no UploadId');
+            }
+            $parts = [];
+            if ($checkpoint !== null && is_array($state)) {
+                $state['upload_id'] = $uploadId;
+                $state['params'] = $params;
+                $state['parts'] = [];
+                $state['done_parts'] = [];
+                $checkpoint->save($state);
+            }
         }
 
         $fh = @fopen($sourceFile, 'rb');
         if ($fh === false) {
             throw new \RuntimeException('failed to open upload file');
         }
-        $parts = [];
         try {
             foreach ($chunks as $chunk) {
                 $number = $chunk['number'];
+                if (isset($parts[$number])) {
+                    continue;
+                }
                 $offset = $chunk['offset'];
                 $len = $chunk['size'];
                 if (fseek($fh, $offset) !== 0) {
@@ -1005,12 +1099,21 @@ final class PikpakDriver extends AbstractDriver
                 if ($etag === '') {
                     throw new \RuntimeException('oss upload part ' . $number . ' returned no ETag');
                 }
-                $parts[] = ['number' => $number, 'etag' => $etag];
+                $parts[$number] = ['number' => $number, 'etag' => $etag];
+                if ($checkpoint !== null && is_array($state)) {
+                    ksort($parts);
+                    $state['upload_id'] = $uploadId;
+                    $state['params'] = $params;
+                    $state['parts'] = array_values($parts);
+                    $state = UploadCheckpoint::markPartDone($state, (int) $number);
+                    $checkpoint->save($state);
+                }
             }
         } finally {
             fclose($fh);
         }
 
+        ksort($parts);
         $xml = '<CompleteMultipartUpload>';
         foreach ($parts as $p) {
             $xml .= '<Part><PartNumber>' . $p['number'] . '</PartNumber><ETag>' . htmlspecialchars($p['etag'], ENT_XML1 | ENT_QUOTES, 'UTF-8') . '</ETag></Part>';

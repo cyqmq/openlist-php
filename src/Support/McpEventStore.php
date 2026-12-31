@@ -252,6 +252,78 @@ final class McpEventStore
         }
     }
 
+    /**
+     * Notify subscribers of openlist://fs/<path> resources after a virtual
+     * filesystem mutation (put/mkdir/remove/rename/move/copy).
+     *
+     * Notifications cover the mutated path, every ancestor directory up to
+     * openlist://fs (root), and any extra old/new paths, using both the plain
+     * cleaned URI and its URL-encoded variant when they differ. Best effort:
+     * returns immediately when MCP has never been used (no sessions file) and
+     * swallows all failures so file mutations never fail because of MCP.
+     *
+     * @param array<int,string> $extraPaths
+     */
+    public static function notifyFsPathChanged(Config $config, string $path, array $extraPaths = []): void
+    {
+        try {
+            $sessionsFile = rtrim($config->dataDir, "/\\") . DIRECTORY_SEPARATOR . 'mcp_sessions.json';
+            clearstatcache(true, $sessionsFile);
+            if (!is_file($sessionsFile)) {
+                return;
+            }
+            $paths = [];
+            foreach (array_merge([$path], $extraPaths) as $p) {
+                if (!is_string($p) || $p === '') {
+                    continue;
+                }
+                $cur = Path::fixAndClean($p);
+                while (true) {
+                    $paths[$cur] = true;
+                    if ($cur === '/') {
+                        break;
+                    }
+                    $cur = Path::dir($cur);
+                }
+            }
+            if ($paths === []) {
+                return;
+            }
+            $uris = [];
+            foreach (array_keys($paths) as $p) {
+                if ($p === '/') {
+                    $uris['openlist://fs'] = true;
+                    continue;
+                }
+                $uris['openlist://fs' . $p] = true;
+                $encoded = Path::encodePath($p);
+                if ($encoded !== $p) {
+                    $uris['openlist://fs' . $encoded] = true;
+                }
+            }
+            $sessions = new McpSessionStore($config);
+            $events = null;
+            foreach (array_keys($uris) as $uri) {
+                $ids = $sessions->subscribers($uri);
+                if ($ids === []) {
+                    continue;
+                }
+                if ($events === null) {
+                    $events = new self($config);
+                }
+                $notification = [
+                    'jsonrpc' => '2.0',
+                    'method' => 'notifications/resources/updated',
+                    'params' => ['uri' => $uri],
+                ];
+                foreach ($ids as $sid) {
+                    $events->enqueue($sid, $notification);
+                }
+            }
+        } catch (\Throwable) {
+        }
+    }
+
     /** Remove stale event files left behind by crashed processes or expired sessions. */
     public function pruneExpired(int $maxAge = McpSessionStore::SESSION_TTL): void
     {

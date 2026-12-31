@@ -8,6 +8,7 @@ use OpenList\Driver\DriverInterface;
 use OpenList\Driver\DriverRegistry;
 use OpenList\Support\Config;
 use OpenList\Support\Log;
+use OpenList\Support\McpEventStore;
 use OpenList\Support\Path;
 use OpenList\Support\Settings;
 use OpenList\Support\Sign;
@@ -452,6 +453,20 @@ final class Fs
     }
 
     /**
+     * Best-effort MCP resource notifications for changed virtual paths.
+     * Never throws: filesystem mutations must not fail because of MCP state.
+     *
+     * @param array<int,string> $extraPaths
+     */
+    private function notifyFsPathChanged(string $path, array $extraPaths = []): void
+    {
+        try {
+            McpEventStore::notifyFsPathChanged($this->config, $path, $extraPaths);
+        } catch (\Throwable) {
+        }
+    }
+
+    /**
      * Sort and organise objects according to storage sort settings.
      *
      * @param array<int,Obj> $objs
@@ -652,6 +667,7 @@ final class Fs
         [$driver, $actualParent, $storage] = $this->resolve($parent);
         $driver->makeDir($actualParent, $name);
         $this->invalidateStorageCache($storage);
+        $this->notifyFsPathChanged($path);
     }
 
     public function rawPut(string $dirPath, string $name, string $sourceFile, int $mtime = 0): void
@@ -660,6 +676,7 @@ final class Fs
         [$driver, $actualDir, $storage] = $this->resolve($dirPath);
         $driver->put($actualDir, $name, $sourceFile, $mtime);
         $this->invalidateStorageCache($storage);
+        $this->notifyFsPathChanged(Path::join(Path::fixAndClean($dirPath), $name));
         $this->indexSync()->maybeHookWrite($dirPath, false);
     }
 
@@ -675,6 +692,7 @@ final class Fs
             $obj = $driver->get($actual);
             $driver->remove($actual, $obj->isDir);
             $this->invalidateStorageCache($storage);
+            $this->notifyFsPathChanged($path);
         } finally {
             $this->leave();
         }
@@ -695,6 +713,7 @@ final class Fs
         }
         $driver->rename($actual, $newName);
         $this->invalidateStorageCache($storage);
+        $this->notifyFsPathChanged($path, [Path::join(Path::dir($path), $newName)]);
         $this->indexSync()->maybeHookWrite(Path::dir($path), $wasDir);
     }
 
@@ -734,6 +753,7 @@ final class Fs
             }
             $this->invalidateStorageCache($srcStorage);
             $this->invalidateStorageCache($dstStorage);
+            $this->notifyFsPathChanged($srcPath, [$dstPath]);
             $sync = $this->indexSync();
             $sync->maybeHookWrite(Path::dir($srcPath), false);
             $sync->maybeHookWrite($dstDirPath, false);
@@ -769,6 +789,7 @@ final class Fs
                 $this->crossCopy($srcDriver, $srcActual, $srcObj, $dstDriver, $dstActualDir, $name);
             }
             $this->invalidateStorageCache($dstStorage);
+            $this->notifyFsPathChanged($dstPath);
             $sync = $this->indexSync();
             $sync->maybeHookWrite($dstDirPath, false);
             if ($srcObj->isDir) {

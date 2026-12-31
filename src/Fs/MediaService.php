@@ -260,9 +260,15 @@ final class MediaService
      *
      * @return array{total:int,paths:int,scanned:int}
      */
-    public function scan(?string $mediaType = null): array
+    public function scan(?string $mediaType = null, ?int $scanPathId = null): array
     {
         $paths = $this->scanPaths($mediaType);
+        if ($scanPathId !== null && $scanPathId > 0) {
+            $paths = array_values(array_filter(
+                $paths,
+                static fn (array $sp): bool => (int) ($sp['id'] ?? 0) === $scanPathId
+            ));
+        }
         $totalScanned = 0;
         foreach ($paths as $sp) {
             $id = (int) $sp['id'];

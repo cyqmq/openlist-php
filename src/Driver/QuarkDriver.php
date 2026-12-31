@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -450,74 +451,155 @@ final class QuarkDriver extends AbstractDriver
         $md5 = md5_file($sourceFile);
         $sha1 = sha1_file($sourceFile);
         $mime = self::detectMime($sourceFile);
-        $nowMs = (int) floor(microtime(true) * 1000);
-        $pre = $this->request('/file/upload/pre', 'POST', [
-            'ccp_hash_update' => true,
-            'dir_name' => '',
-            'file_name' => $name,
-            'format_type' => $mime,
-            'l_created_at' => $nowMs,
-            'l_updated_at' => $nowMs,
-            'pdir_fid' => $parentId,
-            'size' => $size,
-        ]);
-        $taskId = (string) ($pre['data']['task_id'] ?? '');
-        $hashResp = $this->request('/file/update/hash', 'POST', [
-            'md5' => $md5,
-            'sha1' => $sha1,
-            'task_id' => $taskId,
-        ]);
-        if ((bool) ($hashResp['data']['finish'] ?? false)) {
-            return;
-        }
-        $partSize = (int) ($pre['metadata']['part_size'] ?? 0);
-        if ($partSize <= 0) {
-            $partSize = 4 * 1024 * 1024;
-        }
-        $uploadNums = intdiv($size + $partSize - 1, $partSize);
-        $md5s = [];
-        $fh = @fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
-        }
-        try {
-            for ($partIndex = 0; $partIndex < $uploadNums; $partIndex++) {
-                $offset = $partIndex * $partSize;
-                $len = min($partSize, $size - $offset);
-                fseek($fh, $offset);
-                $data = $len > 0 ? (string) fread($fh, $len) : '';
-                if ($len > 0 && strlen($data) !== $len) {
-                    throw new \RuntimeException('failed to read upload chunk');
+        $checkpoint = UploadCheckpoint::forUpload(
+            'quark',
+            $this->storage,
+            Path::join($dstDir, $name),
+            $size,
+            $md5 . ':' . $sha1
+        );
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $state = null;
+            $pre = null;
+            $partSize = 0;
+            if ($attempt === 1 && is_array($saved)) {
+                $preData = $saved['pre_data'] ?? null;
+                if (is_array($preData)
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && (int) ($saved['part_size'] ?? 0) > 0
+                    && (string) ($preData['task_id'] ?? '') !== ''
+                    && (string) ($preData['bucket'] ?? '') !== ''
+                    && (string) ($preData['obj_key'] ?? '') !== ''
+                    && (string) ($preData['upload_id'] ?? '') !== ''
+                    && (string) ($preData['upload_url'] ?? '') !== '') {
+                    $resumed = true;
+                    $pre = ['data' => $preData];
+                    $state = $saved;
+                    $partSize = (int) $saved['part_size'];
+                } else {
+                    $checkpoint->delete();
                 }
-                $etag = '';
-                $lastErr = null;
-                for ($attempt = 0; $attempt < 3; $attempt++) {
-                    try {
-                        $etag = $this->upPart($pre, $mime, $partIndex + 1, $data);
-                        $lastErr = null;
-                        break;
-                    } catch (\Throwable $e) {
-                        $lastErr = $e;
-                        usleep(1000000);
+            }
+            try {
+                if (!$resumed) {
+                    $nowMs = (int) floor(microtime(true) * 1000);
+                    $pre = $this->request('/file/upload/pre', 'POST', [
+                        'ccp_hash_update' => true,
+                        'dir_name' => '',
+                        'file_name' => $name,
+                        'format_type' => $mime,
+                        'l_created_at' => $nowMs,
+                        'l_updated_at' => $nowMs,
+                        'pdir_fid' => $parentId,
+                        'size' => $size,
+                    ]);
+                    $taskId = (string) ($pre['data']['task_id'] ?? '');
+                    $hashResp = $this->request('/file/update/hash', 'POST', [
+                        'md5' => $md5,
+                        'sha1' => $sha1,
+                        'task_id' => $taskId,
+                    ]);
+                    if ((bool) ($hashResp['data']['finish'] ?? false)) {
+                        $checkpoint->delete();
+                        return;
+                    }
+                    $partSize = (int) ($pre['metadata']['part_size'] ?? 0);
+                    if ($partSize <= 0) {
+                        $partSize = 4 * 1024 * 1024;
+                    }
+                    $state = [
+                        'file_size' => $size,
+                        'part_size' => $partSize,
+                        'pre_data' => is_array($pre['data'] ?? null) ? $pre['data'] : [],
+                        'parts' => [],
+                        'done_parts' => [],
+                    ];
+                    $checkpoint->save($state);
+                }
+                $uploadNums = intdiv($size + $partSize - 1, $partSize);
+                $parts = [];
+                if (is_array($state['parts'] ?? null)) {
+                    foreach ($state['parts'] as $p) {
+                        if (is_array($p) && (int) ($p['number'] ?? 0) > 0) {
+                            $parts[(int) $p['number']] = (string) ($p['etag'] ?? '');
+                        }
                     }
                 }
-                if ($lastErr !== null) {
-                    throw $lastErr;
+                $fh = @fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
                 }
-                if ($etag === 'finish') {
-                    return;
+                try {
+                    for ($partIndex = 0; $partIndex < $uploadNums; $partIndex++) {
+                        $partNumber = $partIndex + 1;
+                        if (array_key_exists($partNumber, $parts) && $parts[$partNumber] !== '') {
+                            continue;
+                        }
+                        $offset = $partIndex * $partSize;
+                        $len = min($partSize, $size - $offset);
+                        fseek($fh, $offset);
+                        $data = $len > 0 ? (string) fread($fh, $len) : '';
+                        if ($len > 0 && strlen($data) !== $len) {
+                            throw new \RuntimeException('failed to read upload chunk');
+                        }
+                        $etag = '';
+                        $lastErr = null;
+                        for ($attempt2 = 0; $attempt2 < 3; $attempt2++) {
+                            try {
+                                $etag = $this->upPart($pre, $mime, $partNumber, $data);
+                                $lastErr = null;
+                                break;
+                            } catch (\Throwable $e) {
+                                $lastErr = $e;
+                                usleep(1000000);
+                            }
+                        }
+                        if ($lastErr !== null) {
+                            throw $lastErr;
+                        }
+                        if ($etag === 'finish') {
+                            $checkpoint->delete();
+                            return;
+                        }
+                        $parts[$partNumber] = $etag;
+                        ksort($parts);
+                        $state['parts'] = [];
+                        foreach ($parts as $num => $tag) {
+                            $state['parts'][] = ['number' => (int) $num, 'etag' => $tag];
+                        }
+                        $state['pre_data'] = is_array($pre['data'] ?? null) ? $pre['data'] : [];
+                        $state = UploadCheckpoint::markPartDone($state, $partNumber);
+                        $checkpoint->save($state);
+                    }
+                } finally {
+                    fclose($fh);
                 }
-                $md5s[] = $etag;
+                $md5s = [];
+                for ($partNumber = 1; $partNumber <= $uploadNums; $partNumber++) {
+                    if (!isset($parts[$partNumber]) || $parts[$partNumber] === '') {
+                        throw new \RuntimeException('missing etag for uploaded part ' . $partNumber);
+                    }
+                    $md5s[] = $parts[$partNumber];
+                }
+                $this->upCommit($pre, $md5s);
+                $this->request('/file/upload/finish', 'POST', [
+                    'obj_key' => (string) ($pre['data']['obj_key'] ?? ''),
+                    'task_id' => (string) ($pre['data']['task_id'] ?? ''),
+                ]);
+                $checkpoint->delete();
+                usleep(1000000);
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt < 2) {
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
             }
-        } finally {
-            fclose($fh);
         }
-        $this->upCommit($pre, $md5s);
-        $this->request('/file/upload/finish', 'POST', [
-            'obj_key' => (string) ($pre['data']['obj_key'] ?? ''),
-            'task_id' => $taskId,
-        ]);
-        usleep(1000000);
+        throw new \RuntimeException('upload failed');
     }
 
     private static function detectMime(string $file): string
