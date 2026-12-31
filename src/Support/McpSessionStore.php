@@ -139,6 +139,7 @@ final class McpSessionStore
                 $sessions[$requestedId]['initialized'] = false;
                 $sessions[$requestedId]['protocol_version'] = $protocolVersion;
                 $sessions[$requestedId]['last_used_at'] = $now;
+                $sessions[$requestedId]['subscriptions'] = [];
                 return $sessions[$requestedId];
             }
             $userCount = 0;
@@ -157,6 +158,7 @@ final class McpSessionStore
                 'initialized' => false,
                 'created_at' => $now,
                 'last_used_at' => $now,
+                'subscriptions' => [],
             ];
             $sessions[$id] = $session;
             return $session;
@@ -214,6 +216,94 @@ final class McpSessionStore
             $sessions[$id]['last_used_at'] = $now;
             return !empty($sessions[$id]['initialized']);
         });
+    }
+
+    /** Subscribe a session to resource-updated notifications for one URI. */
+    public function subscribe(string $id, string $uri): bool
+    {
+        if ($id === '' || $uri === '') {
+            return false;
+        }
+        return $this->withLock(function (array &$sessions) use ($id, $uri): bool {
+            $now = time();
+            if (!isset($sessions[$id]) || !is_array($sessions[$id])) {
+                return false;
+            }
+            if (self::expired($sessions[$id], $now)) {
+                unset($sessions[$id]);
+                return false;
+            }
+            $subs = [];
+            if (isset($sessions[$id]['subscriptions']) && is_array($sessions[$id]['subscriptions'])) {
+                foreach ($sessions[$id]['subscriptions'] as $u) {
+                    if (is_string($u) && $u !== '') {
+                        $subs[$u] = true;
+                    }
+                }
+            }
+            $subs[$uri] = true;
+            $sessions[$id]['subscriptions'] = array_keys($subs);
+            $sessions[$id]['last_used_at'] = $now;
+            return true;
+        });
+    }
+
+    /** Remove a resource subscription; returns true when the session exists. */
+    public function unsubscribe(string $id, string $uri): bool
+    {
+        if ($id === '' || $uri === '') {
+            return false;
+        }
+        return $this->withLock(function (array &$sessions) use ($id, $uri): bool {
+            $now = time();
+            if (!isset($sessions[$id]) || !is_array($sessions[$id])) {
+                return false;
+            }
+            if (self::expired($sessions[$id], $now)) {
+                unset($sessions[$id]);
+                return false;
+            }
+            $subs = [];
+            if (isset($sessions[$id]['subscriptions']) && is_array($sessions[$id]['subscriptions'])) {
+                foreach ($sessions[$id]['subscriptions'] as $u) {
+                    if (is_string($u) && $u !== '' && $u !== $uri) {
+                        $subs[$u] = true;
+                    }
+                }
+            }
+            $sessions[$id]['subscriptions'] = array_keys($subs);
+            $sessions[$id]['last_used_at'] = $now;
+            return true;
+        });
+    }
+
+    /**
+     * Session ids currently subscribed to a resource URI (expired sessions
+     * are pruned while scanning).
+     *
+     * @return array<int,string>
+     */
+    public function subscribers(string $uri): array
+    {
+        if ($uri === '' || !is_file($this->file)) {
+            return [];
+        }
+        $res = $this->withLock(function (array &$sessions) use ($uri): array {
+            $now = time();
+            self::pruneExpired($sessions, $now);
+            $out = [];
+            foreach ($sessions as $id => $s) {
+                if (!is_array($s) || empty($s['initialized'])) {
+                    continue;
+                }
+                $subs = $s['subscriptions'] ?? [];
+                if (is_array($subs) && in_array($uri, $subs, true)) {
+                    $out[] = (string) $id;
+                }
+            }
+            return $out;
+        });
+        return is_array($res) ? $res : [];
     }
 
     public function delete(string $id): void

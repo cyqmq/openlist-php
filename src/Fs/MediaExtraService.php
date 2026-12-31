@@ -357,6 +357,18 @@ final class MediaExtraService
      */
     public function lookupAppKey(string $key): ?array
     {
+        $record = $this->lookupAppKeyRecord($key);
+        return $record['user'] ?? null;
+    }
+
+    /**
+     * Same as lookupAppKey(), but also returns the media_app_keys row id so
+     * Emby device sessions can record which key authenticated them.
+     *
+     * @return array{id:int,user:array<string,mixed>}|null
+     */
+    public function lookupAppKeyRecord(string $key): ?array
+    {
         if ($key === '' || !str_starts_with($key, 'olmp_')) {
             return null;
         }
@@ -379,7 +391,7 @@ final class MediaExtraService
             }
             $this->pdo->prepare('UPDATE "' . $this->p . 'media_app_keys" SET "last_used_at" = ?, "updated_at" = ? WHERE "id" = ?')
                 ->execute([time(), time(), (int) $row['id']]);
-            return $user;
+            return ['id' => (int) $row['id'], 'user' => $user];
         }
         return null;
     }

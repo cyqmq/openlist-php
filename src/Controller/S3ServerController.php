@@ -28,6 +28,8 @@ final class S3ServerController
 {
     private App $app;
     private const EMPTY_OBJECT_NAME = 'ThisIsAnEmptyFolderInTheS3Bucket';
+    /** @var array<string,string> trailing headers decoded from aws-chunked requests */
+    private array $streamTrailers = [];
 
     public function __construct(App $app)
     {
@@ -36,6 +38,7 @@ final class S3ServerController
 
     public function handle(Request $request, bool $standalone = false): Response
     {
+        $this->streamTrailers = [];
         $s3cfg = $this->app->config->get('s3', []);
         if (!is_array($s3cfg)) {
             $s3cfg = [];
@@ -263,6 +266,7 @@ final class S3ServerController
                     }
                     $trailers[$name] = trim(substr($tline, $colon + 1));
                 }
+                $this->streamTrailers = $trailers;
                 if ($mode === 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER') {
                     $trailerSig = strtolower((string) ($trailers['x-amz-trailer-signature'] ?? ''));
                     if ($trailerSig === '' || $key === false) {
@@ -372,6 +376,19 @@ final class S3ServerController
                 if ($value !== '') {
                     $meta[$key] = $value;
                 }
+            }
+        }
+        // aws-chunked trailing headers (predeclared via x-amz-trailer) are part
+        // of the signed payload: persist supported headers and x-amz-meta-*
+        // exactly like their regular request-header equivalents.
+        foreach ($this->streamTrailers as $key => $raw) {
+            $key = strtolower((string) $key);
+            $value = trim((string) $raw);
+            if ($value === '') {
+                continue;
+            }
+            if (isset(self::METADATA_HEADER_NAMES[$key]) || (str_starts_with($key, 'x-amz-meta-') && strlen($key) > strlen('x-amz-meta-'))) {
+                $meta[$key] = $value;
             }
         }
         return $this->normalizeMetadata($meta);
@@ -2232,6 +2249,9 @@ final class S3ServerController
             $mtime = time();
             foreach (['x-amz-meta-mtime', 'mtime'] as $h) {
                 $v = trim($request->header($h));
+                if ($v === '' && isset($this->streamTrailers[$h])) {
+                    $v = trim((string) $this->streamTrailers[$h]);
+                }
                 if ($v !== '' && is_numeric($v)) {
                     $mtime = (int) floor((float) $v);
                     if ($mtime <= 0) {

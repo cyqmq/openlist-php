@@ -6,10 +6,12 @@ namespace OpenList\Controller;
 
 use OpenList\App;
 use OpenList\Auth\Users;
+use OpenList\Fs\MediaExtraService;
 use OpenList\Fs\MediaService;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
 use OpenList\Support\EmbyAuth;
+use OpenList\Support\EmbyDeviceStore;
 use OpenList\Support\EmbyEventQueue;
 use OpenList\Support\MediaCover;
 use OpenList\Support\Path;
@@ -25,6 +27,7 @@ final class EmbyController
     private App $app;
     private ?EmbyEventQueue $eventQueue = null;
     private const SERVER_ID = 'openlist-phpos';
+    private const VERSION = '4.8.0';
 
     public function __construct(App $app)
     {
@@ -34,6 +37,282 @@ final class EmbyController
     private function enabled(): bool
     {
         return $this->app->settings->getBool('media_enabled') && $this->app->settings->getBool('media_emby_enabled');
+    }
+
+    private function devices(): EmbyDeviceStore
+    {
+        return new EmbyDeviceStore($this->app);
+    }
+
+    /**
+     * Stable per-user GUID matching Go's embyUserGUID() so clients carrying a
+     * GUID from a shared Go data.db can still resolve their own user.
+     */
+    public static function userGuid(int $id): string
+    {
+        return md5('openlist-emby-id:user-' . $id);
+    }
+
+    /**
+     * Emby UserDto shape with the full Policy and Configuration defaults
+     * expected by strict Emby clients (port of Go embyUserDtoOf).
+     *
+     * @param array<string,mixed> $user
+     * @return array<string,mixed>
+     */
+    private function userDto(array $user): array
+    {
+        $isAdmin = Users::isAdmin($user);
+        $hasPassword = trim((string) ($user['pwd_hash'] ?? '')) !== '';
+        $policy = [
+            'IsAdministrator' => $isAdmin,
+            'IsDisabled' => (bool) ($user['disabled'] ?? false),
+            'IsHidden' => false,
+            'EnableMediaPlayback' => true,
+            'EnableAudioPlaybackTranscoding' => true,
+            'EnableVideoPlaybackTranscoding' => true,
+            'EnablePlaybackRemuxing' => true,
+            'EnableContentDownloading' => true,
+            'EnableSyncTranscoding' => true,
+            'EnableSubtitleDownloading' => true,
+            'EnableSubtitleManagement' => true,
+            'EnableRemoteControlOfOtherUsers' => false,
+            'EnableSharedDeviceControl' => true,
+            'EnableRemoteAccess' => true,
+            'EnableLiveTvManagement' => false,
+            'EnableLiveTvAccess' => false,
+            'EnableAllChannels' => true,
+            'EnableAllFolders' => true,
+            'EnableAllDevices' => true,
+            'ForceRemoteSourceTranscoding' => false,
+            'EnabledFolders' => [],
+            'EnabledChannels' => [],
+            'EnabledDevices' => [],
+            'BlockedChannels' => [],
+            'BlockedMediaFolders' => [],
+            'BlockedTags' => [],
+            'AllowedTags' => [],
+            'MaxParentalRating' => null,
+            'AuthenticationProviderId' => 'Default',
+            'PasswordResetProviderId' => 'Default',
+        ];
+        $configuration = [
+            'AudioLanguagePreference' => '',
+            'PlayDefaultAudioTrack' => true,
+            'SubtitleLanguagePreference' => '',
+            'DisplayMissingEpisodes' => false,
+            'GroupedFolders' => [],
+            'SubtitleMode' => 'Default',
+            'DisplayCollectionsView' => false,
+            'EnableLocalPassword' => false,
+            'OrderedViews' => [],
+            'LatestItemsExcludes' => [],
+            'MyMediaExcludes' => [],
+            'HidePlayedInLatest' => true,
+            'RememberAudioSelections' => true,
+            'RememberSubtitleSelections' => true,
+            'EnableNextEpisodeAutoPlay' => true,
+        ];
+        return [
+            'Name' => (string) ($user['username'] ?? ''),
+            'ServerId' => self::SERVER_ID,
+            'Id' => (string) ((int) ($user['id'] ?? 0)),
+            'HasPassword' => $hasPassword,
+            'HasConfiguredPassword' => $hasPassword,
+            'Configuration' => $configuration,
+            'Policy' => $policy,
+            'IsAdministrator' => $isAdmin,
+            'IsDisabled' => (bool) ($user['disabled'] ?? false),
+        ];
+    }
+
+    /** @return array<string,mixed> */
+    private function systemInfo(Request $request, bool $public = false): array
+    {
+        $name = $this->app->settings->get('site_title') ?: 'OpenList';
+        $data = [
+            'ServerName' => $name,
+            'Version' => self::VERSION,
+            'ProductName' => 'Emby Server',
+            'Id' => self::SERVER_ID,
+            'OperatingSystem' => PHP_OS_FAMILY,
+            'OperatingSystemDisplayName' => PHP_OS_FAMILY,
+            'LocalAddress' => $this->app->apiUrl($request),
+            'WebPath' => '',
+            'StartupWizardCompleted' => true,
+        ];
+        if ($public) {
+            return $data;
+        }
+        return $data + [
+            'HasPendingRestart' => false,
+            'IsShuttingDown' => false,
+            'SupportsLibraryMonitor' => false,
+            'CanSelfRestart' => false,
+            'CanLaunchWebBrowser' => false,
+            'SupportsHttps' => false,
+            'HasUpdateAvailable' => false,
+            'EncoderLocation' => 'System',
+            'SystemArchitecture' => strtoupper(PHP_INT_SIZE === 8 ? 'X64' : 'X86'),
+            'SystemUpdateLevel' => 'Release',
+            'HttpServerPortNumber' => 0,
+            'HttpsPortNumber' => 0,
+            'ProgramDataPath' => '',
+            'ItemsByNamePath' => '',
+            'CachePath' => '',
+            'LogPath' => '',
+            'InternalMetadataPath' => '',
+            'TranscodingTempPath' => '',
+        ];
+    }
+
+    private function isLocalRequest(Request $request): bool
+    {
+        $ip = $request->clientIp();
+        if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            return false;
+        }
+        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+    }
+
+    /**
+     * Read login credentials from JSON, form or query (Go embyReadAuthBody).
+     *
+     * @return array{0:string,1:string}
+     */
+    private function readAuthBody(Request $request): array
+    {
+        $username = '';
+        $password = '';
+        if ($request->isJson()) {
+            $body = $request->json();
+            $username = trim((string) ($body['Username'] ?? $body['username'] ?? ''));
+            $password = (string) ($body['Pw'] ?? $body['Password'] ?? $body['password'] ?? '');
+        } elseif ($request->isForm()) {
+            $form = $request->form();
+            $username = trim((string) ($form['Username'] ?? $form['username'] ?? ''));
+            $password = (string) ($form['Pw'] ?? $form['Password'] ?? $form['password'] ?? '');
+        }
+        if ($username === '') {
+            $username = trim($request->str('Username', $request->str('username', '')));
+        }
+        if ($password === '') {
+            $password = $request->str('Pw', $request->str('Password', $request->str('password', '')));
+        }
+        return [$username, trim($password)];
+    }
+
+    /** Resolve a numeric ID or Go-style Emby user GUID to a local user id. */
+    private function resolveUserId(string $raw): ?int
+    {
+        $raw = trim($raw);
+        if ($raw === '') {
+            return null;
+        }
+        if (ctype_digit($raw) && (int) $raw > 0) {
+            $u = $this->app->store->userById((int) $raw);
+            return $u !== null ? (int) $u['id'] : null;
+        }
+        [$rows] = $this->app->store->users(1, 1000);
+        foreach ($rows as $u) {
+            if (hash_equals(self::userGuid((int) $u['id']), strtolower($raw))) {
+                return (int) $u['id'];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Verify the login secret (OpenList password or a media application key)
+     * and issue a persisted Emby device token (Go embyCompleteAuth).
+     *
+     * @param array<string,mixed> $user
+     */
+    private function completeAuth(Request $request, array $user, string $password): Response
+    {
+        $extra = new MediaExtraService($this->app);
+        $keyRecord = $password !== '' ? $extra->lookupAppKeyRecord($password) : null;
+        $appKeyId = 0;
+        if ($keyRecord !== null) {
+            if ((int) ($keyRecord['user']['id'] ?? 0) !== (int) ($user['id'] ?? 0)) {
+                return $this->err(401, 'Invalid username or password');
+            }
+            $appKeyId = (int) ($keyRecord['id'] ?? 0);
+        } elseif (trim((string) ($user['otp_secret'] ?? '')) !== '') {
+            return $this->err(403, 'Accounts with two-factor authentication must use an app key');
+        } elseif (!Users::validateRawPassword($user, $password)) {
+            return $this->err(401, 'Invalid username or password');
+        }
+        $info = EmbyAuth::clientInfoFromRequest($request);
+        $deviceId = $info['deviceId'] !== '' ? $info['deviceId'] : trim($request->str('DeviceId', $request->str('deviceId', '')));
+        $deviceName = $info['device'] !== '' ? $info['device'] : trim($request->str('DeviceName', $request->str('deviceName', '')));
+        $client = $info['client'] !== '' ? $info['client'] : trim($request->str('Client', $request->str('client', '')));
+        $version = $info['version'] !== '' ? $info['version'] : trim($request->str('Version', $request->str('version', '')));
+        $token = $this->devices()->create((int) $user['id'], [
+            'deviceId' => $deviceId,
+            'deviceName' => $deviceName,
+            'client' => $client,
+            'version' => $version,
+            'appKeyId' => $appKeyId,
+        ]);
+        return $this->json(200, [
+            'User' => $this->userDto($user),
+            'AccessToken' => $token,
+            'ServerId' => self::SERVER_ID,
+        ]);
+    }
+
+    /**
+     * Build the Emby Sessions list from persisted device sessions (latest
+     * login per user/device), filtered to the caller unless admin.
+     *
+     * @param array<string,mixed> $current
+     * @return array<int,array<string,mixed>>
+     */
+    private function sessionList(array $current): array
+    {
+        $isAdmin = Users::isAdmin($current);
+        $seen = [];
+        $out = [];
+        foreach ($this->devices()->all() as $dev) {
+            $uid = (int) $dev['user_id'];
+            if (!$isAdmin && $uid !== (int) ($current['id'] ?? 0)) {
+                continue;
+            }
+            $deviceId = (string) $dev['device_id'];
+            $key = $uid . '|' . $deviceId;
+            if (isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = true;
+            $row = $this->app->store->userById($uid);
+            if ($row === null || !empty($row['disabled'])) {
+                continue;
+            }
+            $lastSeen = (int) ($dev['last_seen_at'] ?? 0);
+            $out[] = [
+                'Id' => EmbyAuth::sessionIdFor($uid, $deviceId),
+                'UserId' => (string) $uid,
+                'UserName' => (string) ($row['username'] ?? ''),
+                'DeviceId' => $deviceId,
+                'DeviceName' => (string) $dev['device_name'],
+                'Client' => (string) $dev['client'],
+                'ApplicationVersion' => (string) $dev['version'],
+                'LastActivityDate' => gmdate('Y-m-d\TH:i:s\Z', $lastSeen > 0 ? $lastSeen : time()),
+                'NowPlayingItem' => null,
+                'PlayState' => [
+                    'PositionTicks' => 0,
+                    'CanSeek' => true,
+                    'IsPaused' => false,
+                    'IsMuted' => false,
+                    'PlayMethod' => 'DirectStream',
+                    'PlaySessionId' => '',
+                    'RepeatMode' => 'RepeatNone',
+                ],
+                'SupportsRemoteControl' => false,
+            ];
+        }
+        return $out;
     }
 
     private function json(int $status, array $data): Response
@@ -361,74 +640,164 @@ final class EmbyController
         if (!$this->enabled()) {
             return $this->err(404, 'Emby API is not enabled');
         }
-        $method = $request->method;
+        $method = strtoupper($request->method);
         $sub = '/' . trim($sub, '/');
+        // Clients configured with .../@emby sometimes append /emby or /mediabrowser.
+        if (preg_match('#^/(?:emby|mediabrowser)(/.*)?$#i', $sub, $pm)) {
+            $sub = '/' . trim((string) ($pm[1] ?? ''), '/');
+        }
         $lower = strtolower($sub);
         if ($lower === '/embywebsocket') {
             return $this->webSocketHandshake($request);
         }
+        if ($sub === '/') {
+            return $this->json(200, ['Service' => 'OpenList', 'Version' => self::VERSION]);
+        }
 
+        // Public endpoints (no token required), matching Go's EmbyAPI switch.
         if ($lower === '/system/info/public' && $method === 'GET') {
-            return $this->json(200, [
-                'ServerName' => $this->app->settings->get('site_title') ?: 'OpenList',
-                'Version' => '4.8.0',
-                'ProductName' => 'Emby Server',
-                'Id' => self::SERVER_ID,
-                'StartupWizardCompleted' => true,
-                'OperatingSystem' => PHP_OS_FAMILY,
-                'LocalAddress' => $this->app->apiUrl($request),
-            ]);
+            return $this->json(200, $this->systemInfo($request, true));
         }
-        if ($lower === '/users/authenticatebyname' && $method === 'POST') {
-            $body = $request->json();
-            $username = trim((string) ($body['Username'] ?? $body['username'] ?? $request->str('Username')));
-            $password = (string) ($body['Pw'] ?? $body['Password'] ?? $body['password'] ?? $request->str('Pw'));
-            $user = $this->app->store->userByName($username);
-            if ($user === null || !empty($user['disabled']) || !Users::validateRawPassword($user, $password)) {
-                return $this->err(401, 'Invalid username or password');
-            }
-            $token = $this->app->auth->generateToken($user);
-            return $this->json(200, [
-                'User' => [
-                    'Id' => (string) $user['id'],
-                    'Name' => (string) $user['username'],
-                    'ServerId' => self::SERVER_ID,
-                    'HasPassword' => true,
-                ],
-                'AccessToken' => $token,
-                'ServerId' => self::SERVER_ID,
-            ]);
+        if ($lower === '/system/ping' && $method === 'GET') {
+            return Response::raw('Emby Server', 'text/plain; charset=utf-8', 200);
         }
-        if ($lower === '/users' && $method === 'GET') {
-            $rows = [];
-            [$userRows] = $this->app->store->users(1, 1000);
-            foreach ($userRows as $u) {
-                if (!empty($u['disabled'])) {
-                    continue;
-                }
-                $rows[] = ['Id' => (string) $u['id'], 'Name' => (string) $u['username'], 'ServerId' => self::SERVER_ID, 'HasPassword' => true];
-            }
-            return $this->json(200, $rows);
+        if (($lower === '/system/configuration/public' || $lower === '/branding/configuration') && $method === 'GET') {
+            return Response::raw('{}', 'application/json; charset=utf-8', 200);
         }
         if ($lower === '/system/info' && $method === 'GET') {
-            if ($this->authUser($request) === null) {
-                return $this->err(401, 'Access token is invalid or expired');
-            }
-            return $this->json(200, [
-                'ServerName' => $this->app->settings->get('site_title') ?: 'OpenList',
-                'Version' => '4.8.0',
-                'ProductName' => 'Emby Server',
-                'Id' => self::SERVER_ID,
-                'StartupWizardCompleted' => true,
-                'OperatingSystem' => PHP_OS_FAMILY,
-                'LocalAddress' => $this->app->apiUrl($request),
-            ]);
+            return $this->json(200, $this->systemInfo($request));
         }
+        if ($lower === '/system/endpoint' && $method === 'GET') {
+            $local = $this->isLocalRequest($request);
+            return $this->json(200, ['IsLocal' => $local, 'IsInNetwork' => $local]);
+        }
+        if ($lower === '/localization/options' && $method === 'GET') {
+            return $this->json(200, []);
+        }
+        if (str_starts_with($lower, '/sync')) {
+            return $method === 'GET' ? $this->json(200, []) : $this->noContent();
+        }
+        if ($lower === '/users/public' && $method === 'GET') {
+            $out = [];
+            [$userRows] = $this->app->store->users(1, 1000);
+            foreach ($userRows as $u) {
+                if (!empty($u['disabled']) || Users::isGuest($u)) {
+                    continue;
+                }
+                $out[] = $this->userDto($u);
+            }
+            return $this->json(200, $out);
+        }
+        if ($lower === '/users/authenticatebyname' && $method === 'POST') {
+            [$username, $password] = $this->readAuthBody($request);
+            if ($username === '' || $password === '') {
+                return $this->err(401, 'Invalid username or password');
+            }
+            $user = $this->app->store->userByName($username);
+            if ($user === null || !empty($user['disabled']) || Users::isGuest($user)) {
+                return $this->err(401, 'Invalid username or password');
+            }
+            return $this->completeAuth($request, $user, $password);
+        }
+        if (preg_match('#^/users/([^/]+)/authenticate$#i', $sub, $m) && $method === 'POST') {
+            $uid = $this->resolveUserId((string) $m[1]);
+            $user = $uid !== null ? $this->app->store->userById($uid) : null;
+            if ($user === null || !empty($user['disabled']) || Users::isGuest($user)) {
+                return $this->err(401, 'Invalid username or password');
+            }
+            [, $password] = $this->readAuthBody($request);
+            if ($password === '') {
+                return $this->err(401, 'Invalid username or password');
+            }
+            return $this->completeAuth($request, $user, $password);
+        }
+
         $user = $this->authUser($request);
         if ($user === null) {
+            // These endpoints are probes/telemetry on Go and must not 401.
+            if (preg_match('#^/sessions/playing(?:/.*)?$#i', $sub) || preg_match('#^/sessions/capabilities(?:/full)?$#i', $sub)) {
+                return $this->noContent();
+            }
             return $this->err(401, 'Access token is invalid or expired');
         }
         $media = new MediaService($this->app);
+
+        if ($lower === '/sessions' && $method === 'GET') {
+            return $this->json(200, $this->sessionList($user));
+        }
+        if ($lower === '/scheduledtasks' && $method === 'GET') {
+            return $this->json(200, []);
+        }
+        if ($lower === '/system/activitylog/entries' && $method === 'GET') {
+            return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
+        }
+        if (str_starts_with($lower, '/livetv') && $method === 'GET') {
+            return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
+        }
+        if (preg_match('#^/usersettings/[^/]+$#i', $sub)) {
+            if ($method === 'GET') {
+                return $this->json(200, ['Screensaver' => new \stdClass(), 'HomeSections' => [], 'Playback' => new \stdClass()]);
+            }
+            return $this->noContent();
+        }
+        if (preg_match('#^/displaypreferences/[^/]+$#i', $sub)) {
+            if ($method === 'GET') {
+                return $this->json(200, [
+                    'Id' => 'usersettings',
+                    'ViewType' => '',
+                    'SortBy' => 'SortName',
+                    'IndexBy' => '',
+                    'RememberIndexing' => false,
+                    'PrimaryImageHeight' => 250,
+                    'PrimaryImageWidth' => 250,
+                    'CustomPrefs' => ['homeSections' => ''],
+                    'ScrollDirection' => 'Horizontal',
+                    'ShowBackdrop' => true,
+                    'RememberSorting' => false,
+                    'SortOrder' => 'Ascending',
+                    'ShowSidebar' => false,
+                    'Client' => 'emby',
+                ]);
+            }
+            return $this->noContent();
+        }
+        if ($lower === '/users' && $method === 'GET') {
+            $rows = [];
+            $isAdmin = Users::isAdmin($user);
+            [$userRows] = $this->app->store->users(1, 1000);
+            foreach ($userRows as $u) {
+                if (Users::isGuest($u)) {
+                    continue;
+                }
+                if (!$isAdmin && (int) $u['id'] !== (int) ($user['id'] ?? 0)) {
+                    continue;
+                }
+                $rows[] = $this->userDto($u);
+            }
+            return $this->json(200, $rows);
+        }
+        if ($lower === '/users/query' && $method === 'GET') {
+            $rows = [];
+            [$userRows] = $this->app->store->users(1, 1000);
+            foreach ($userRows as $u) {
+                if (Users::isGuest($u)) {
+                    continue;
+                }
+                $rows[] = $this->userDto($u);
+            }
+            return $this->json(200, ['Items' => $rows, 'TotalRecordCount' => count($rows), 'StartIndex' => 0]);
+        }
+        if ($lower === '/users/me' && $method === 'GET') {
+            return $this->json(200, $this->userDto($user));
+        }
+        if (preg_match('#^/users/([^/]+)$#i', $sub, $m) && $method === 'GET') {
+            $uid = $this->resolveUserId((string) $m[1]);
+            $u = $uid !== null ? $this->app->store->userById($uid) : null;
+            if ($u === null) {
+                return $this->err(404, 'User not found');
+            }
+            return $this->json(200, $this->userDto($u));
+        }
 
         // Standard Emby playback session reporting endpoints.
         if (preg_match('#^/sessions/playing(?:/([^/]+))?$#i', $sub, $m)) {
@@ -480,7 +849,69 @@ final class EmbyController
         }
         if ($lower === '/sessions/logout' && $method === 'POST') {
             $userId = (int) ($user['id'] ?? 0);
+            $token = $this->tokenFromRequest($request);
+            if ($token !== '') {
+                $dev = $this->devices()->findByToken($token);
+                if ($dev !== null && (int) $dev['user_id'] === $userId) {
+                    // Go deletes by user + DeviceId (all sessions of that device;
+                    // an empty DeviceId clears every device session for the user).
+                    $this->devices()->deleteByUserAndDevice($userId, (string) $dev['device_id']);
+                }
+            }
             $this->emitSessionsEvent($userId, $user, null, null, 0, $request);
+            return $this->noContent();
+        }
+        if ($lower === '/items/counts' && $method === 'GET') {
+            $counts = ['MovieCount' => 0, 'SeriesCount' => 0, 'EpisodeCount' => 0, 'ArtistCount' => 0, 'SongCount' => 0, 'AlbumCount' => 0, 'MusicVideoCount' => 0, 'BoxSetCount' => 0, 'BookCount' => 0];
+            foreach (MediaService::TYPES as $type) {
+                $counts[$type === 'video' ? 'MovieCount' : ($type === 'music' ? 'SongCount' : ($type === 'book' ? 'BookCount' : 'PhotoCount'))] = (int) $media->items($type, 1, 0)['total'];
+            }
+            return $this->json(200, $counts);
+        }
+        if ($lower === '/library/refresh' && $method === 'POST') {
+            return $this->noContent();
+        }
+        if ($lower === '/library/selectablemediafolders' && $method === 'GET') {
+            $out = [];
+            foreach ($media->scanPaths() as $p) {
+                $name = (string) (($p['name'] ?? '') !== '' ? $p['name'] : Path::base((string) $p['path']));
+                $out[] = ['Name' => $name, 'SubFolders' => [['Name' => $name, 'Path' => (string) $p['path'], 'Id' => (string) $p['id']]]];
+            }
+            return $this->json(200, $out);
+        }
+        if ($lower === '/library/virtualfolders/query' && $method === 'GET') {
+            $out = [];
+            foreach ($media->scanPaths() as $p) {
+                $collection = match ((string) $p['media_type']) {
+                    'video' => 'movies',
+                    'music' => 'music',
+                    'image' => 'homevideos',
+                    'book' => 'books',
+                    default => 'movies',
+                };
+                $out[] = [
+                    'Name' => (string) (($p['name'] ?? '') !== '' ? $p['name'] : Path::base((string) $p['path'])),
+                    'ItemId' => 'libpath-' . (string) $p['id'],
+                    'CollectionType' => $collection,
+                    'Locations' => [(string) $p['path']],
+                    'LibraryOptions' => ['PathInfos' => [['Path' => (string) $p['path']]]],
+                ];
+            }
+            return $this->json(200, $out);
+        }
+        if (($lower === '/items/filters' || $lower === '/items/filters2') && $method === 'GET') {
+            return $this->json(200, ['Genres' => [], 'Tags' => [], 'OfficialRatings' => [], 'Years' => []]);
+        }
+        if (($lower === '/artists' || $lower === '/persons') && $method === 'GET') {
+            return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
+        }
+        if ($lower === '/shows/nextup' && $method === 'GET') {
+            return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0, 'StartIndex' => 0]);
+        }
+        if (preg_match('#^/users/\d+/settings$#i', $sub)) {
+            if ($method === 'GET') {
+                return $this->json(200, ['HomeSections' => []]);
+            }
             return $this->noContent();
         }
 

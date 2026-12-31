@@ -103,6 +103,18 @@ final class EmbyAuth
                 'permission' => Users::ADMIN_DEFAULT_PERMISSION,
             ];
         }
+        try {
+            $device = (new EmbyDeviceStore($app))->findByToken($token);
+            if ($device !== null) {
+                $user = $app->store->userById((int) $device['user_id']);
+                if ($user === null || !empty($user['disabled']) || Users::isGuest($user)) {
+                    return null;
+                }
+                return $user;
+            }
+        } catch (\Throwable) {
+            // Fall through to application keys / JWTs if the device table is unavailable.
+        }
         $keyUser = (new MediaExtraService($app))->lookupAppKey($token);
         if ($keyUser !== null) {
             return $keyUser;

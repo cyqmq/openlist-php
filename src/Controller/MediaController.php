@@ -12,6 +12,7 @@ use OpenList\Http\ApiException;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
 use OpenList\Support\ExifReader;
+use OpenList\Support\McpEventStore;
 use OpenList\Support\Path;
 
 /**
@@ -30,6 +31,15 @@ final class MediaController
     private function service(): MediaService
     {
         return new MediaService($this->app);
+    }
+
+    /** Notify MCP subscribers after media scan paths or library contents change. */
+    private function notifyMediaChanged(): void
+    {
+        McpEventStore::notifyResourcesUpdated($this->app->config, [
+            'openlist://server/info',
+            'openlist://media/scan-paths',
+        ]);
     }
 
     private function requireEnabled(): void
@@ -209,6 +219,7 @@ final class MediaController
                 'content_tags' => $request->str('content_tags'),
                 'enable_scrape' => $request->bool('enable_scrape', true),
             ]);
+            $this->notifyMediaChanged();
             return Response::json($row);
         } catch (\Throwable $e) {
             return Response::error($e->getMessage(), 400);
@@ -231,6 +242,7 @@ final class MediaController
             'content_tags' => $request->str('content_tags', (string) $old['content_tags']),
             'enable_scrape' => $request->bool('enable_scrape', (bool) $old['enable_scrape']),
         ]);
+        $this->notifyMediaChanged();
         return Response::json($row);
     }
 
@@ -241,12 +253,14 @@ final class MediaController
             return Response::error('record not found', 404);
         }
         $this->service()->deleteScanPath($id);
+        $this->notifyMediaChanged();
         return Response::json(null);
     }
 
     public function clearScanPaths(Request $request): Response
     {
         $this->service()->clearScanPaths();
+        $this->notifyMediaChanged();
         return Response::json(null);
     }
 
@@ -271,6 +285,7 @@ final class MediaController
         if ($this->app->settings->getBool('media_strm_on_scan')) {
             $this->generateStrm($request);
         }
+        $this->notifyMediaChanged();
         return Response::json($res);
     }
 
@@ -323,6 +338,7 @@ final class MediaController
     public function clearItems(Request $request): Response
     {
         $this->service()->clearItems();
+        $this->notifyMediaChanged();
         return Response::json(null);
     }
 
@@ -368,6 +384,7 @@ final class MediaController
     {
         $type = $request->str('media_type');
         $res = $this->service()->scrape($type !== '' ? $type : null, $request->int('scan_path_id', 0));
+        $this->notifyMediaChanged();
         return Response::json($res);
     }
 
@@ -387,6 +404,7 @@ final class MediaController
     {
         $type = $request->str('media_type');
         $this->service()->clearScrape($type !== '' ? $type : null);
+        $this->notifyMediaChanged();
         return Response::json(null);
     }
 

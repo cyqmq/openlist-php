@@ -281,6 +281,8 @@ advcheck($r['status'] === 400 && str_contains($r['body'], 'MalformedXML'), 'PUT 
 echo "== Signed streaming trailer ==\n";
 $r = advstreamingTrailerPut('/s3/' . $bucket . '/stream-trailer.txt', 'hello trailer stream', false);
 advcheck($r['status'] === 200 && @file_get_contents($fixture . '/stream-trailer.txt') === 'hello trailer stream', 'signed aws-chunked trailer PUT verifies chunk + trailer signatures and stores decoded object', $r);
+$r = advsignedRequest('HEAD', '/s3/' . $bucket . '/stream-trailer.txt');
+advcheck($r['status'] === 200 && ($r['headers']['x-amz-meta-b'] ?? '') === 'two', 'signed aws-chunked x-amz-meta-* trailer metadata is persisted and returned on HEAD', $r['headers']);
 
 $r = advstreamingTrailerPut('/s3/' . $bucket . '/stream-bad.txt', 'should not be stored', true);
 advcheck($r['status'] === 403 && str_contains($r['body'], 'SignatureDoesNotMatch') && !file_exists($fixture . '/stream-bad.txt'), 'tampered trailer signature rejected with 403 SignatureDoesNotMatch', $r);

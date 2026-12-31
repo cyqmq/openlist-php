@@ -117,16 +117,59 @@ echeck(($r['json']['data']['enabled'] ?? false) === true && ($r['json']['data'][
 echo "== Emby API ==\n";
 $r = ereq('GET', $base . '/@emby/System/Info/Public');
 echeck($r['status'] === 200 && ($r['json']['Version'] ?? '') === '4.8.0' && ($r['json']['ServerName'] ?? '') !== '', 'Emby public system info', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/System/Ping');
+echeck($r['status'] === 200 && trim($r['body']) === 'Emby Server', 'Emby System/Ping returns Emby Server text', $r['body']);
+$r = ereq('GET', $base . '/@emby/System/Endpoint');
+echeck($r['status'] === 200 && ($r['json']['IsLocal'] ?? false) === true && ($r['json']['IsInNetwork'] ?? false) === true, 'Emby System/Endpoint reports local loopback request', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/Public');
+$pubUsers = $r['json'] ?? [];
+$pubAdmin = null;
+foreach ($pubUsers as $pu) {
+    if (($pu['Name'] ?? '') === 'admin') {
+        $pubAdmin = $pu;
+    }
+}
+echeck($r['status'] === 200 && $pubAdmin !== null && ($pubAdmin['Policy']['EnableMediaPlayback'] ?? false) === true
+    && ($pubAdmin['Policy']['IsAdministrator'] ?? false) === true && is_array($pubAdmin['Configuration'] ?? null),
+    'Emby Users/Public returns complete UserDto with Policy and Configuration', $r['json'] ?? $r['body']);
 $r = ereq('POST', $base . '/@emby/Users/AuthenticateByName', ['Username' => 'admin', 'Pw' => 'wrong-password']);
 echeck($r['status'] === 401, 'Emby login with wrong password returns 401', $r['json'] ?? $r['body']);
-$r = ereq('POST', $base . '/@emby/Users/AuthenticateByName', ['Username' => 'admin', 'Pw' => $adminPassword]);
+$r = ereq('POST', $base . '/@emby/Users/AuthenticateByName', ['Username' => 'admin', 'Pw' => $adminPassword], ['X-Emby-Authorization' => 'MediaBrowser Client="EmbyTest", Device="TestDevice", DeviceId="dev-1", Version="4.8.0"']);
 $embyToken = (string) ($r['json']['AccessToken'] ?? '');
-echeck($r['status'] === 200 && $embyToken !== '' && ($r['json']['User']['Name'] ?? '') === 'admin', 'Emby AuthenticateByName issues OpenList JWT token', $r['json'] ?? $r['body']);
+echeck($r['status'] === 200 && strlen($embyToken) === 48 && ctype_xdigit($embyToken) && ($r['json']['User']['Name'] ?? '') === 'admin'
+    && ($r['json']['User']['Policy']['EnableMediaPlayback'] ?? false) === true && ($r['json']['User']['IsAdministrator'] ?? false) === true,
+    'Emby AuthenticateByName issues persisted 48-hex device token and complete UserDto', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/Me', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['Name'] ?? '') === 'admin' && ($r['json']['Id'] ?? '') === '1', 'Emby Users/Me returns current user DTO', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/Query', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['TotalRecordCount'] ?? 0) >= 1 && count($r['json']['Items'] ?? []) === ($r['json']['TotalRecordCount'] ?? -1), 'Emby Users/Query returns paged user list', $r['json'] ?? $r['body']);
+$guid = md5('openlist-emby-id:user-1');
+$r = ereq('GET', $base . '/@emby/Users/' . $guid, null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['Name'] ?? '') === 'admin', 'Emby Users/{Go-style GUID} resolves user', $r['json'] ?? $r['body']);
 
 $r = ereq('GET', $base . '/@emby/Users', null, ['X-Emby-Token' => $embyToken]);
 echeck($r['status'] === 200 && count($r['json'] ?? []) >= 1 && ($r['json'][0]['Name'] ?? '') === 'admin', 'Emby Users list with X-Emby-Token', $r['json'] ?? $r['body']);
 $r = ereq('GET', $base . '/@emby/System/Info', null, ['X-Emby-Token' => $embyToken]);
-echeck($r['status'] === 200 && ($r['json']['Id'] ?? '') === 'openlist-phpos' && ($r['json']['Version'] ?? '') === '4.8.0', 'Emby authenticated System/Info', $r['json'] ?? $r['body']);
+echeck($r['status'] === 200 && ($r['json']['Id'] ?? '') === 'openlist-phpos' && ($r['json']['Version'] ?? '') === '4.8.0'
+    && ($r['json']['HasPendingRestart'] ?? true) === false && ($r['json']['SystemArchitecture'] ?? '') !== '',
+    'Emby authenticated System/Info returns full server info fields', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Sessions', null, ['X-Emby-Token' => $embyToken]);
+$sessions = $r['json'] ?? [];
+$dev1 = null;
+foreach ($sessions as $se) {
+    if (($se['DeviceId'] ?? '') === 'dev-1') {
+        $dev1 = $se;
+    }
+}
+echeck($r['status'] === 200 && $dev1 !== null && ($dev1['UserName'] ?? '') === 'admin' && ($dev1['Client'] ?? '') === 'EmbyTest'
+    && str_starts_with((string) ($dev1['Id'] ?? ''), 'emby-1-') && is_array($dev1['PlayState'] ?? null),
+    'Emby GET Sessions lists persisted device session with client metadata', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/ScheduledTasks', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && $r['json'] === [], 'Emby ScheduledTasks returns empty list', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users/1/Settings', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['HomeSections'] ?? null) === [], 'Emby user Settings returns HomeSections', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/DisplayPreferences/home', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['SortBy'] ?? '') === 'SortName' && ($r['json']['Client'] ?? '') === 'emby', 'Emby DisplayPreferences returns defaults', $r['json'] ?? $r['body']);
 $r = ereq('GET', $base . '/@emby/Users/1/Views', null, ['X-Emby-Token' => $embyToken]);
 echeck($r['status'] === 200 && ($r['json']['Items'][0]['Id'] ?? '') === 'media', 'Emby user Views returns Media Library view', $r['json'] ?? $r['body']);
 $r = ereq('GET', $base . '/@emby/Users/1/Items/Latest?Limit=1', null, ['X-Emby-Token' => $embyToken]);
@@ -140,6 +183,8 @@ foreach ($items as $it) {
     }
 }
 echeck($r['status'] === 200 && ($r['json']['TotalRecordCount'] ?? 0) === 2 && $movie !== null && ($movie['Name'] ?? '') === 'movie', 'Emby Items lists scanned video + music items', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Items/Counts', null, ['X-Emby-Token' => $embyToken]);
+echeck($r['status'] === 200 && ($r['json']['MovieCount'] ?? -1) === 1 && ($r['json']['SongCount'] ?? -1) === 1 && ($r['json']['BookCount'] ?? -1) === 0, 'Emby Items/Counts summarizes library types', $r['json'] ?? $r['body']);
 
 $movieId = (string) ($movie['Id'] ?? '0');
 $r = ereq('GET', $base . '/@emby/Items/' . $movieId . '?api_key=' . rawurlencode($embyToken));
@@ -203,6 +248,41 @@ $r = ereq('POST', $base . '/@emby/Users/1/FavoriteItems/' . $movieId . '?api_key
 echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? false) === true, 'Emby FavoriteItems marks item favorite', $r['json'] ?? $r['body']);
 $r = ereq('DELETE', $base . '/@emby/Users/1/FavoriteItems/' . $movieId . '?api_key=' . rawurlencode($embyToken));
 echeck($r['status'] === 200 && ($r['json']['IsFavorite'] ?? true) === false, 'Emby DELETE FavoriteItems removes favorite', $r['json'] ?? $r['body']);
+
+echo "== Emby device token lifecycle ==\n";
+$r = ereq('POST', $base . '/@emby/Users/1/Authenticate', ['Pw' => $adminPassword], ['X-Emby-Authorization' => 'MediaBrowser Client="Legacy", Device="OldTV", DeviceId="dev-2", Version="4.8.0"']);
+$legacyToken = (string) ($r['json']['AccessToken'] ?? '');
+echeck($r['status'] === 200 && strlen($legacyToken) === 48 && ctype_xdigit($legacyToken) && $legacyToken !== $embyToken, 'Emby legacy Authenticate by numeric user id issues a second device token', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Users', null, ['X-Emby-Token' => $legacyToken]);
+echeck($r['status'] === 200 && count($r['json'] ?? []) >= 1, 'device token authenticates Emby API', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Sessions', null, ['X-Emby-Token' => $embyToken]);
+$hasDev1 = false;
+$hasDev2 = false;
+foreach ($r['json'] ?? [] as $se) {
+    if (($se['DeviceId'] ?? '') === 'dev-1') {
+        $hasDev1 = true;
+    }
+    if (($se['DeviceId'] ?? '') === 'dev-2') {
+        $hasDev2 = true;
+    }
+}
+echeck($hasDev1 && $hasDev2, 'GET Sessions includes both logged-in devices', $r['json'] ?? $r['body']);
+$r = ereq('POST', $base . '/@emby/Sessions/Logout', [], ['X-Emby-Token' => $legacyToken]);
+echeck($r['status'] === 204, 'POST Sessions/Logout returns 204', $r);
+$r = ereq('GET', $base . '/@emby/Users', null, ['X-Emby-Token' => $legacyToken]);
+echeck($r['status'] === 401, 'logged-out device token is rejected afterwards', $r['json'] ?? $r['body']);
+$r = ereq('GET', $base . '/@emby/Sessions', null, ['X-Emby-Token' => $embyToken]);
+$hasDev1 = false;
+$hasDev2 = false;
+foreach ($r['json'] ?? [] as $se) {
+    if (($se['DeviceId'] ?? '') === 'dev-1') {
+        $hasDev1 = true;
+    }
+    if (($se['DeviceId'] ?? '') === 'dev-2') {
+        $hasDev2 = true;
+    }
+}
+echeck($hasDev1 && !$hasDev2, 'logout removes only the matching device session', $r['json'] ?? $r['body']);
 
 // Cleanup
 eapi('POST', '/api/admin/media/scan_paths/clear');

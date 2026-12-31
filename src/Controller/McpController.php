@@ -478,6 +478,16 @@ final class McpController
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
                 }
                 return $this->handleResourcesRead($user, $reqId, $params);
+            case 'resources/subscribe':
+                if (!$this->sessions()->sessionInitialized($sid)) {
+                    return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
+                }
+                return $this->handleResourcesSubscribe($user, $sid, $reqId, $params, false);
+            case 'resources/unsubscribe':
+                if (!$this->sessions()->sessionInitialized($sid)) {
+                    return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
+                }
+                return $this->handleResourcesSubscribe($user, $sid, $reqId, $params, true);
             case 'prompts/list':
                 if (!$this->sessions()->sessionInitialized($sid)) {
                     return $this->jsonRpcError(400, $reqId, -32002, 'MCP session not initialized');
@@ -513,14 +523,14 @@ final class McpController
             'protocolVersion' => $protocolVersion,
             'capabilities' => [
                 'tools' => ['listChanged' => false],
-                'resources' => ['subscribe' => false, 'listChanged' => false],
+                'resources' => ['subscribe' => true, 'listChanged' => false],
                 'prompts' => ['listChanged' => false],
             ],
             'serverInfo' => [
                 'name' => 'OpenList MCP',
                 'version' => self::SERVER_VERSION,
             ],
-            'instructions' => 'Complete initialization with notifications/initialized, then use tools/list and tools/call. Available tools include openlist.fs.list, openlist.fs.get, and openlist.fs.link. Read-only resources and prompt templates are available via resources/list, resources/read, prompts/list and prompts/get.',
+            'instructions' => 'Complete initialization with notifications/initialized, then use tools/list and tools/call. Available tools include openlist.fs.list, openlist.fs.get, and openlist.fs.link. Read-only resources and prompt templates are available via resources/list, resources/read, resources/subscribe, resources/unsubscribe, prompts/list and prompts/get. Subscribed resources emit notifications/resources/updated on GET /mcp SSE streams when storages or media scan paths change.',
         ];
         return $this->jsonRpcResult(200, $reqId, $result, ['MCP-Session-Id' => (string) $session['id']]);
     }
@@ -702,6 +712,44 @@ final class McpController
                 'text' => $json,
             ]],
         ]);
+    }
+
+    /** Whether a concrete URI is a readable resource for this user. */
+    private function resourceExists(array $user, string $uri): bool
+    {
+        foreach ($this->resources() as $r) {
+            if (($r['uri'] ?? '') === $uri) {
+                return true;
+            }
+        }
+        if (preg_match('#^openlist://storage/\d+$#', $uri)) {
+            return $this->readResource($user, $uri) !== null;
+        }
+        if ($uri === 'openlist://fs' || str_starts_with($uri, 'openlist://fs/')) {
+            return $this->readResource($user, $uri) !== null;
+        }
+        return false;
+    }
+
+    private function handleResourcesSubscribe(array $user, string $sid, mixed $reqId, mixed $params, bool $unsubscribe): Response
+    {
+        if (!is_array($params) || $params === [] || array_is_list($params)) {
+            return $this->jsonRpcError(400, $reqId, -32602, 'invalid resources/' . ($unsubscribe ? 'unsubscribe' : 'subscribe') . ' params');
+        }
+        $uri = $params['uri'] ?? null;
+        if (!is_string($uri) || trim($uri) === '') {
+            return $this->jsonRpcError(400, $reqId, -32602, 'invalid resources/' . ($unsubscribe ? 'unsubscribe' : 'subscribe') . ' params');
+        }
+        $uri = trim($uri);
+        if (!$this->resourceExists($user, $uri)) {
+            return $this->jsonRpcError(200, $reqId, -32002, 'resource not found');
+        }
+        $store = $this->sessions();
+        $ok = $unsubscribe ? $store->unsubscribe($sid, $uri) : $store->subscribe($sid, $uri);
+        if (!$ok) {
+            return $this->jsonRpcError(404, $reqId, -32001, 'session not found');
+        }
+        return $this->jsonRpcResult(200, $reqId, new \stdClass());
     }
 
     /** @return array<string,mixed>|null */

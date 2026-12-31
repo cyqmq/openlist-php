@@ -192,7 +192,20 @@ $sessH = array_merge($authH, ['mcp-session-id' => $sid, 'mcp-protocol-version' =
 $r = shttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'method' => 'notifications/initialized'], $sessH);
 sck($r['status'] === 202, 'notifications/initialized completes handshake');
 
-// Queue notifications using the real store API in this test process (same data dir).
+// Subscribe to resource updates, unsubscribe one, then mutate media scan
+// paths via the admin API; the server should queue notifications/resources/updated.
+$r = shttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 2, 'method' => 'resources/subscribe', 'params' => ['uri' => 'openlist://storages']], $sessH);
+sck($r['status'] === 200 && array_key_exists('result', $r['json'] ?? []) && !isset($r['json']['error']), 'resources/subscribe openlist://storages succeeds', $r['body']);
+$r = shttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 3, 'method' => 'resources/subscribe', 'params' => ['uri' => 'openlist://server/info']], $sessH);
+sck($r['status'] === 200 && !isset($r['json']['error']), 'resources/subscribe openlist://server/info succeeds', $r['body']);
+$r = shttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 4, 'method' => 'resources/subscribe', 'params' => ['uri' => 'openlist://media/scan-paths']], $sessH);
+sck($r['status'] === 200 && !isset($r['json']['error']), 'resources/subscribe openlist://media/scan-paths succeeds', $r['body']);
+$r = shttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 5, 'method' => 'resources/unsubscribe', 'params' => ['uri' => 'openlist://storages']], $sessH);
+sck($r['status'] === 200 && !isset($r['json']['error']), 'resources/unsubscribe openlist://storages succeeds', $r['body']);
+$r = shttp('POST', $base . '/api/admin/media/scan_paths/clear', [], ['Authorization' => $adminTok]);
+sck(($r['json']['code'] ?? 0) === 200, 'admin media scan path clear triggers resource notifications', $r['body']);
+
+// Queue an extra notification using the real store API in this test process (same data dir).
 require_once $root . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'autoload.php';
 putenv('OPENLIST_DATA=' . $dataDir);
 $cfg = \OpenList\Support\Config::load($root);
@@ -211,6 +224,8 @@ sck($r['status'] === 200 && str_contains($ct, 'text/event-stream') && str_contai
 sck(str_contains($r['body'], "retry: 3000\n\n") && str_contains($r['body'], ": connected\n\n"), 'SSE stream sends initial retry field and connected comment', $r['body']);
 sck(str_contains($r['body'], ': keep-alive'), 'SSE stream emits keep-alive comments while idle', $r['body']);
 sck(str_contains($r['body'], "event: message\ndata: ") && str_contains($r['body'], '"method":"notifications/resources/list_changed"'), 'SSE stream drains queued JSON-RPC notification as message event', $r['body']);
+sck(str_contains($r['body'], '"method":"notifications/resources/updated"') && str_contains($r['body'], '"uri":"openlist://server/info"') && str_contains($r['body'], '"uri":"openlist://media/scan-paths"'), 'SSE stream delivers notifications/resources/updated for subscribed resources', $r['body']);
+sck(!str_contains($r['body'], '"uri":"openlist://storages"'), 'unsubscribed resource does not receive update notifications', $r['body']);
 sck($elapsed >= 1.5 && $elapsed < 8.0 && !str_contains($r['error'], 'timed out'), 'SSE stream honors configurable timeout and terminates without hanging', ['elapsed' => round($elapsed, 2), 'error' => $r['error']]);
 sck($events->drain($sid) === [] && !$events->hasStream($sid), 'queue is drained and stream marker cleaned after stream ends');
 

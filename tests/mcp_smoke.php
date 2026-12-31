@@ -288,6 +288,14 @@ foreach ($resList as $resource) {
     }
 }
 mck($r['status'] === 200 && in_array('openlist://server/info', $resUris, true) && in_array('openlist://storages', $resUris, true) && in_array('openlist://media/scan-paths', $resUris, true) && $mcpdataResourceUri !== '', 'resources/list returns server, storage, media and per-storage resources', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 921, 'method' => 'resources/subscribe', 'params' => ['uri' => 'openlist://server/info']], $sessH);
+mck($r['status'] === 200 && array_key_exists('result', $r['json'] ?? []) && !isset($r['json']['error']), 'resources/subscribe accepts a concrete resource URI', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 922, 'method' => 'resources/subscribe', 'params' => ['uri' => 'openlist://nope']], $sessH);
+mck($r['status'] === 200 && ($r['json']['error']['code'] ?? 0) === -32002 && ($r['json']['error']['message'] ?? '') === 'resource not found', 'resources/subscribe unknown URI returns -32002 resource not found', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 923, 'method' => 'resources/subscribe', 'params' => []], $sessH);
+mck($r['status'] === 400 && ($r['json']['error']['code'] ?? 0) === -32602 && ($r['json']['error']['message'] ?? '') === 'invalid resources/subscribe params', 'resources/subscribe invalid params returns 400 -32602', $r['body']);
+$r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 924, 'method' => 'resources/unsubscribe', 'params' => ['uri' => 'openlist://server/info']], $sessH);
+mck($r['status'] === 200 && array_key_exists('result', $r['json'] ?? []) && !isset($r['json']['error']), 'resources/unsubscribe accepts a subscribed URI', $r['body']);
 $r = mhttp('POST', $base . '/mcp', ['jsonrpc' => '2.0', 'id' => 906, 'method' => 'resources/templates/list'], $sessH);
 $tplUris = array_column($r['json']['result']['resourceTemplates'] ?? [], 'uriTemplate');
 mck($r['status'] === 200 && in_array('openlist://fs/{path}', $tplUris, true) && in_array('openlist://storage/{id}', $tplUris, true), 'resources/templates/list returns fs and storage templates', $r['body']);
@@ -345,7 +353,7 @@ $r = mhttp('POST', $base . '/mcp', str_repeat('x', (1 << 20) + 1), $authH, true)
 mck($r['status'] === 413 && ($r['json']['error']['code'] ?? 0) === -32600 && ($r['json']['error']['message'] ?? '') === 'request body too large', 'POST body over 1 MiB returns 413 -32600', $r['body']);
 $r = mhttp('POST', $base . '/mcp', $initBody, $authH);
 $caps = $r['json']['result']['capabilities'] ?? [];
-mck(isset($caps['resources']['listChanged'], $caps['prompts']['listChanged'], $caps['tools']['listChanged']) && $caps['tools']['listChanged'] === false, 'initialize advertises tools/resources/prompts capabilities', $caps);
+mck(isset($caps['resources']['listChanged'], $caps['prompts']['listChanged'], $caps['tools']['listChanged']) && $caps['tools']['listChanged'] === false && ($caps['resources']['subscribe'] ?? false) === true, 'initialize advertises tools/resources(subscribe)/prompts capabilities', $caps);
 
 $r = mhttp('DELETE', $base . '/mcp', null, $sessH);
 mck($r['status'] === 204 && $r['body'] === '', 'DELETE /mcp deletes session with 204', $r);

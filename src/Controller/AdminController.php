@@ -11,6 +11,7 @@ use OpenList\Fs\Fs;
 use OpenList\Fs\IndexService;
 use OpenList\Http\Request;
 use OpenList\Http\Response;
+use OpenList\Support\McpEventStore;
 use OpenList\Support\Path;
 use OpenList\Support\Settings;
 use OpenList\Support\Store;
@@ -194,12 +195,23 @@ final class AdminController
             return Response::error('failed create storage in database: ' . $e->getMessage(), 500);
         }
         $row['id'] = $id;
+        $this->notifyStorageChanged($id);
         $err = $this->testStorage($row);
         if ($err !== null) {
             $this->app->store->setStorageStatus($id, $err);
             return Response::error($err, 500, ['id' => $id]);
         }
         return Response::json(['id' => $id]);
+    }
+
+    /** Notify MCP subscribers after storage create/update/delete/toggle. */
+    private function notifyStorageChanged(int $id = 0): void
+    {
+        $uris = ['openlist://server/info', 'openlist://storages'];
+        if ($id > 0) {
+            $uris[] = 'openlist://storage/' . $id;
+        }
+        McpEventStore::notifyResourcesUpdated($this->app->config, $uris);
     }
 
     public function storageUpdate(Request $request): Response
@@ -223,6 +235,7 @@ final class AdminController
         } catch (\Throwable $e) {
             return Response::error('failed update storage in database: ' . $e->getMessage(), 500);
         }
+        $this->notifyStorageChanged($id);
         $err = $this->testStorage($row);
         if ($err !== null) {
             $this->app->store->setStorageStatus($id, $err);
@@ -238,6 +251,7 @@ final class AdminController
             return Response::error('failed get storage: record not found', 500);
         }
         $this->app->store->deleteStorage($id);
+        $this->notifyStorageChanged($id);
         return Response::json(null);
     }
 
@@ -264,6 +278,7 @@ final class AdminController
             $row['status'] = '';
         }
         $this->app->store->updateStorage($row);
+        $this->notifyStorageChanged($id);
         if (!$disabled) {
             $err = $this->testStorage($row);
             if ($err !== null) {

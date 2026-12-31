@@ -205,6 +205,53 @@ final class McpEventStore
         @unlink($this->lockFile($sid));
     }
 
+    /**
+     * Queue notifications/resources/updated for every initialized session
+     * subscribed to $uri. Best effort: failures are swallowed so mutations of
+     * storages/media never fail because of MCP state.
+     */
+    public static function notifyResourceUpdated(Config $config, string $uri): int
+    {
+        if ($uri === '') {
+            return 0;
+        }
+        try {
+            $sessions = new McpSessionStore($config);
+            $ids = $sessions->subscribers($uri);
+            if ($ids === []) {
+                return 0;
+            }
+            $events = new self($config);
+            $notification = [
+                'jsonrpc' => '2.0',
+                'method' => 'notifications/resources/updated',
+                'params' => ['uri' => $uri],
+            ];
+            $sent = 0;
+            foreach ($ids as $sid) {
+                if ($events->enqueue($sid, $notification)) {
+                    $sent++;
+                }
+            }
+            return $sent;
+        } catch (\Throwable) {
+            return 0;
+        }
+    }
+
+    /**
+     * Notify multiple resource URIs at once (for example storages + server/info
+     * + a storage/N resource after one storage mutation).
+     *
+     * @param array<int,string> $uris
+     */
+    public static function notifyResourcesUpdated(Config $config, array $uris): void
+    {
+        foreach (array_values(array_unique($uris)) as $uri) {
+            self::notifyResourceUpdated($config, $uri);
+        }
+    }
+
     /** Remove stale event files left behind by crashed processes or expired sessions. */
     public function pruneExpired(int $maxAge = McpSessionStore::SESSION_TTL): void
     {
