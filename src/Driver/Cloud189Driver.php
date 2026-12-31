@@ -67,6 +67,26 @@ final class Cloud189Driver extends AbstractDriver
     // Login / auth
     // ------------------------------------------------------------------
 
+    private function persistCookies(): void
+    {
+        $pairs = [];
+        foreach ($this->http->cookies() as $c) {
+            $name = (string) ($c['name'] ?? '');
+            if ($name === '') {
+                continue;
+            }
+            $pairs[$name] = $name . '=' . (string) ($c['value'] ?? '');
+        }
+        if ($pairs === []) {
+            return;
+        }
+        $cookie = implode('; ', $pairs);
+        if ($cookie !== $this->cookie) {
+            $this->cookie = $cookie;
+            $this->persistAddition(['cookie' => $cookie]);
+        }
+    }
+
     private function newLogin(bool $retried = false): void
     {
         $url = self::WEB_URL . '/api/portal/loginUrl.action?redirectURL=https%3A%2F%2Fcloud.189.cn%2Fmain.action';
@@ -81,6 +101,7 @@ final class Cloud189Driver extends AbstractDriver
         $parts = parse_url($finalUrl);
         $path = $parts['path'] ?? '';
         if ($path === '/web/main') {
+            $this->persistCookies();
             return;
         }
         parse_str($parts['query'] ?? '', $q);
@@ -163,6 +184,7 @@ final class Cloud189Driver extends AbstractDriver
         if ((int) ($json['result'] ?? -1) !== 0) {
             throw new \RuntimeException((string) ($json['msg'] ?? '189 login failed'));
         }
+        $this->persistCookies();
     }
 
     private function getResKey(): array

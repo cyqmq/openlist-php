@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -456,62 +457,144 @@ final class TeambitionDriver extends AbstractDriver
         return $this->normalizeFileUpload($json);
     }
 
-    private function chunkUpload(string $name, string $sourceFile, int $size, string $token): array
+    private function chunkUpload(string $name, string $sourceFile, int $size, string $token, string $targetPath): array
     {
         $prefix = $this->isInternational() ? 'us-tcs' : 'tcs';
         $referer = $this->isInternational() ? 'https://us.teambition.com/' : 'https://www.teambition.com/';
-        $res = $this->teambitionNet('POST', 'https://' . $prefix . '.teambition.net/upload/chunk', [
-            'Authorization' => $token,
-            'Content-Type' => 'application/json',
-        ], json_encode([
-            'fileName' => $name,
-            'fileSize' => $size,
-            'lastUpdated' => gmdate('Y-m-d\TH:i:s.000\Z'),
-        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-        $chunk = is_array($res['json']) ? $res['json'] : [];
-        $chunks = (int) ($chunk['chunks'] ?? 0);
-        $chunkSize = (int) ($chunk['chunkSize'] ?? 0);
-        $fileKey = (string) ($chunk['fileKey'] ?? '');
-        if ($chunks <= 0 || $fileKey === '') {
-            throw new \RuntimeException('failed to initialize chunk upload');
-        }
-        $fh = @fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
-        }
-        try {
-            for ($i = 0; $i < $chunks; $i++) {
-                $cs = $chunkSize;
-                if ($i === $chunks - 1) {
-                    $cs = $size - $i * $chunkSize;
-                }
-                $data = $cs > 0 ? (string) fread($fh, $cs) : '';
-                if (strlen($data) !== max(0, $cs)) {
-                    throw new \RuntimeException('failed to read upload chunk');
-                }
-                $u = 'https://' . $prefix . '.teambition.net/upload/chunk/' . rawurlencode($fileKey)
-                    . '?chunk=' . ($i + 1) . '&chunks=' . $chunks;
-                $r = $this->teambitionNet('POST', $u, [
-                    'Authorization' => $token,
-                    'Content-Type' => 'application/octet-stream',
-                    'Referer' => $referer,
-                ], $data);
-                if ((int) $r['status'] >= 400) {
-                    throw new \RuntimeException('teambition chunk upload failed, status: ' . $r['status']);
+        $contentHash = (string) md5_file($sourceFile);
+        $checkpoint = UploadCheckpoint::forUpload('teambition', $this->storage, $targetPath, $size, $contentHash);
+        $saved = $checkpoint->load();
+        for ($outer = 1; $outer <= 2; $outer++) {
+            $resumed = false;
+            $chunk = [];
+            $fileKey = '';
+            $chunks = 0;
+            $chunkSize = 0;
+            $state = null;
+            if ($outer === 1 && is_array($saved)) {
+                $savedKey = trim((string) ($saved['file_key'] ?? ''));
+                $savedChunks = (int) ($saved['chunks'] ?? 0);
+                $savedChunkSize = (int) ($saved['chunk_size'] ?? 0);
+                $init = is_array($saved['init'] ?? null) ? $saved['init'] : [];
+                $valid = $savedKey !== ''
+                    && $savedChunks > 0
+                    && $savedChunkSize > 0
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && !UploadCheckpoint::isSessionExpired($saved);
+                if ($valid) {
+                    $resumed = true;
+                    $fileKey = $savedKey;
+                    $chunks = $savedChunks;
+                    $chunkSize = $savedChunkSize;
+                    $chunk = $init;
+                    $chunk['fileKey'] = $fileKey;
+                    if (($chunk['fileName'] ?? '') === '') {
+                        $chunk['fileName'] = $name;
+                    }
+                    if ((int) ($chunk['fileSize'] ?? 0) <= 0) {
+                        $chunk['fileSize'] = $size;
+                    }
+                    $state = [
+                        'file_key' => $fileKey,
+                        'chunks' => $chunks,
+                        'chunk_size' => $chunkSize,
+                        'file_size' => $size,
+                        'init' => $init,
+                        'done_parts' => UploadCheckpoint::partsFromState($saved),
+                    ];
+                } else {
+                    $checkpoint->delete();
                 }
             }
-        } finally {
-            fclose($fh);
+            try {
+                if (!$resumed) {
+                    $res = $this->teambitionNet('POST', 'https://' . $prefix . '.teambition.net/upload/chunk', [
+                        'Authorization' => $token,
+                        'Content-Type' => 'application/json',
+                    ], json_encode([
+                        'fileName' => $name,
+                        'fileSize' => $size,
+                        'lastUpdated' => gmdate('Y-m-d\TH:i:s.000\Z'),
+                    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+                    $chunk = is_array($res['json']) ? $res['json'] : [];
+                    $chunks = (int) ($chunk['chunks'] ?? 0);
+                    $chunkSize = (int) ($chunk['chunkSize'] ?? 0);
+                    $fileKey = (string) ($chunk['fileKey'] ?? '');
+                    if ($chunks <= 0 || $fileKey === '') {
+                        throw new \RuntimeException('failed to initialize chunk upload');
+                    }
+                    $state = [
+                        'file_key' => $fileKey,
+                        'chunks' => $chunks,
+                        'chunk_size' => $chunkSize,
+                        'file_size' => $size,
+                        'init' => $this->normalizeFileUpload($chunk),
+                        'done_parts' => [],
+                    ];
+                    $checkpoint->save($state);
+                }
+                $fh = @fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
+                }
+                try {
+                    for ($i = 0; $i < $chunks; $i++) {
+                        $cs = $chunkSize;
+                        if ($i === $chunks - 1) {
+                            $cs = $size - $i * $chunkSize;
+                        }
+                        if ($cs < 0) {
+                            throw new \RuntimeException('invalid chunk size');
+                        }
+                        $offset = $i * $chunkSize;
+                        if (fseek($fh, $offset) !== 0) {
+                            throw new \RuntimeException('failed to seek upload file');
+                        }
+                        $data = $cs > 0 ? (string) fread($fh, $cs) : '';
+                        if (strlen($data) !== max(0, $cs)) {
+                            throw new \RuntimeException('failed to read upload chunk');
+                        }
+                        if (is_array($state) && UploadCheckpoint::isPartDone($state, $i + 1)) {
+                            continue;
+                        }
+                        $u = 'https://' . $prefix . '.teambition.net/upload/chunk/' . rawurlencode($fileKey)
+                            . '?chunk=' . ($i + 1) . '&chunks=' . $chunks;
+                        $r = $this->teambitionNet('POST', $u, [
+                            'Authorization' => $token,
+                            'Content-Type' => 'application/octet-stream',
+                            'Referer' => $referer,
+                        ], $data);
+                        if ((int) $r['status'] >= 400) {
+                            throw new \RuntimeException('teambition chunk upload failed, status: ' . $r['status']);
+                        }
+                        if (is_array($state)) {
+                            $state = UploadCheckpoint::markPartDone($state, $i + 1);
+                            $checkpoint->save($state);
+                        }
+                    }
+                } finally {
+                    fclose($fh);
+                }
+                $merge = $this->teambitionNet('POST', 'https://' . $prefix . '.teambition.net/upload/chunk/' . rawurlencode($fileKey), [
+                    'Authorization' => $token,
+                ], '');
+                if ((int) $merge['status'] >= 400) {
+                    throw new \RuntimeException('teambition chunk merge failed, status: ' . $merge['status']);
+                }
+                $merged = is_array($merge['json']) ? $merge['json'] : [];
+                $upload = array_merge($chunk, $merged);
+                $checkpoint->delete();
+                return $this->normalizeFileUpload($upload);
+            } catch (\Throwable $e) {
+                if ($resumed && $outer === 1) {
+                    $checkpoint->delete();
+                    $saved = null;
+                    continue;
+                }
+                throw $e;
+            }
         }
-        $merge = $this->teambitionNet('POST', 'https://' . $prefix . '.teambition.net/upload/chunk/' . rawurlencode($fileKey), [
-            'Authorization' => $token,
-        ], '');
-        if ((int) $merge['status'] >= 400) {
-            throw new \RuntimeException('teambition chunk merge failed, status: ' . $merge['status']);
-        }
-        $merged = is_array($merge['json']) ? $merge['json'] : [];
-        $upload = array_merge($chunk, $merged);
-        return $this->normalizeFileUpload($upload);
+        throw new \RuntimeException('teambition chunk upload failed');
     }
 
     /** @return array{status:int,headers:array<string,string>,body:string,json:mixed} */
@@ -668,7 +751,13 @@ final class TeambitionDriver extends AbstractDriver
         if ($size <= 20971520) {
             $newFile = $this->uploadLegacy($name, $sourceFile, $size, $token);
         } else {
-            $newFile = $this->chunkUpload($name, $sourceFile, $size, $token);
+            $newFile = $this->chunkUpload(
+                $name,
+                $sourceFile,
+                $size,
+                $token,
+                Path::fixAndClean(Path::join($dstDir, $name))
+            );
         }
         $newFile['fileName'] = $newFile['fileName'] !== '' ? $newFile['fileName'] : $name;
         $newFile['fileSize'] = $newFile['fileSize'] ?: $size;

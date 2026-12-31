@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Path;
 use OpenList\Support\QrCode;
+use OpenList\Support\UploadCheckpoint;
 
 /**
  * Port of drivers/189pc (189CloudPC, 189 Cloud PC API 7.2.4.0).
@@ -146,6 +147,22 @@ final class Cloud189PcDriver extends AbstractDriver
         if (!empty($state['user_finger'])) {
             $this->userFinger = (string) $state['user_finger'];
         }
+        $legacyPersist = [];
+        if ($this->accessToken !== '' && $this->accessToken !== (string) ($this->addition['access_token'] ?? '')) {
+            $legacyPersist['access_token'] = $this->accessToken;
+        }
+        if ($this->refreshToken !== '' && $this->refreshToken !== (string) ($this->addition['refresh_token'] ?? '')) {
+            $legacyPersist['refresh_token'] = $this->refreshToken;
+        }
+        if ($this->deviceId !== '' && $this->deviceId !== (string) ($this->addition['device_id'] ?? '')) {
+            $legacyPersist['device_id'] = $this->deviceId;
+        }
+        if ($this->userFinger !== '' && $this->userFinger !== (string) ($this->addition['user_finger'] ?? '')) {
+            $legacyPersist['user_finger'] = $this->userFinger;
+        }
+        if ($legacyPersist !== []) {
+            $this->persistAddition($legacyPersist);
+        }
 
         if ($this->accessToken !== '') {
             $this->tokenInfo = [
@@ -178,6 +195,22 @@ final class Cloud189PcDriver extends AbstractDriver
         $state = Cloud189Crypto::stateLoad($this->stateKey) ?? [];
         $state = array_merge($state, $patch);
         Cloud189Crypto::stateSave($this->stateKey, $state);
+    }
+
+    /**
+     * Persist state to both the legacy temp state file and the authoritative
+     * storage addition so rotated credentials/identifiers survive requests
+     * even when the temp file or addition fingerprint changes.
+     *
+     * @param array<string,mixed> $patch
+     * @param array<string,mixed> $additionFields
+     */
+    private function persistState(array $patch, array $additionFields = []): void
+    {
+        $this->updateState($patch);
+        if ($additionFields !== []) {
+            $this->persistAddition($additionFields);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -314,7 +347,7 @@ final class Cloud189PcDriver extends AbstractDriver
     {
         if ($this->userFinger === '') {
             $this->userFinger = (string) random_int(1000000000, 9999999999);
-            $this->updateState(['user_finger' => $this->userFinger]);
+            $this->persistState(['user_finger' => $this->userFinger], ['user_finger' => $this->userFinger]);
         }
         return $this->userFinger;
     }
@@ -359,7 +392,7 @@ final class Cloud189PcDriver extends AbstractDriver
                 $v = (string) $c['value'];
                 if ($v !== $this->deviceId) {
                     $this->deviceId = $v;
-                    $this->updateState(['device_id' => $v]);
+                    $this->persistState(['device_id' => $v], ['device_id' => $v]);
                     $this->http->setCookie('DEVICEID', $v, 'e.189.cn', '/', false);
                 }
                 return;
@@ -549,7 +582,10 @@ final class Cloud189PcDriver extends AbstractDriver
         $this->accessToken = (string) ($json['accessToken'] ?? '');
         $this->refreshToken = (string) ($json['refreshToken'] ?? '');
         $this->tokenInfo = $json;
-        $this->updateState([
+        $this->persistState([
+            'access_token' => $this->accessToken,
+            'refresh_token' => $this->refreshToken,
+        ], [
             'access_token' => $this->accessToken,
             'refresh_token' => $this->refreshToken,
         ]);
@@ -946,7 +982,7 @@ final class Cloud189PcDriver extends AbstractDriver
         if ($retryCount >= 3) {
             if ($this->refreshToken !== '') {
                 $this->refreshToken = '';
-                $this->updateState(['refresh_token' => '']);
+                $this->persistState(['refresh_token' => ''], ['refresh_token' => '']);
             }
             throw new \RuntimeException('refresh token failed after maximum retries');
         }
@@ -977,7 +1013,7 @@ final class Cloud189PcDriver extends AbstractDriver
                 : sprintf('refresh token failed, result: %d', $result);
             if ($this->refreshToken !== '') {
                 $this->refreshToken = '';
-                $this->updateState(['refresh_token' => '']);
+                $this->persistState(['refresh_token' => ''], ['refresh_token' => '']);
             }
             if ($this->loginType === 'qrcode') {
                 throw new \RuntimeException('QR code session has expired, please re-scan the code to log in: ' . $refreshErr);
@@ -993,7 +1029,10 @@ final class Cloud189PcDriver extends AbstractDriver
         $ti['accessToken'] = $access;
         $ti['refreshToken'] = $refresh;
         $this->tokenInfo = $ti;
-        $this->updateState([
+        $this->persistState([
+            'access_token' => $access,
+            'refresh_token' => $refresh,
+        ], [
             'access_token' => $access,
             'refresh_token' => $refresh,
         ]);
@@ -1668,6 +1707,7 @@ final class Cloud189PcDriver extends AbstractDriver
     public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
     {
         $dstDir = Path::fixAndClean($dstDir);
+        $targetPath = Path::fixAndClean(Path::join($dstDir, $name));
         $isFamily = $this->isFamily();
         $dstId = $this->resolveDirId($dstDir);
         $overwrite = true;
@@ -1675,6 +1715,11 @@ final class Cloud189PcDriver extends AbstractDriver
         if ($this->rapidUpload) {
             try {
                 $this->rapidUploadFile($sourceFile, $name, $dstId, $isFamily, $overwrite);
+                $size = (int) filesize($sourceFile);
+                $md5 = (string) md5_file($sourceFile);
+                if ($size >= 0 && $md5 !== '') {
+                    UploadCheckpoint::forUpload('189pc', $this->storage, $targetPath, $size, $md5)->delete();
+                }
                 return;
             } catch (\Throwable) {
             }
@@ -1695,7 +1740,7 @@ final class Cloud189PcDriver extends AbstractDriver
             }
             $srcName = $name;
             $tempName = self::familyTransferTempName($srcName);
-            $uploaded = $this->dispatchUpload($sourceFile, $tempName, $familyFolderId, true, false, $method);
+            $uploaded = $this->dispatchUpload($sourceFile, $tempName, $familyFolderId, true, false, $method, Path::fixAndClean(Path::join($dstDir, $srcName)));
             $this->saveFamilyFileToPersonCloud($this->familyId, [
                 'id' => $uploaded['id'],
                 'name' => $uploaded['name'] !== '' ? $uploaded['name'] : $tempName,
@@ -1734,15 +1779,18 @@ final class Cloud189PcDriver extends AbstractDriver
             return;
         }
 
-        $this->dispatchUpload($sourceFile, $name, $dstId, $isFamily, $overwrite, $method);
+        $this->dispatchUpload($sourceFile, $name, $dstId, $isFamily, $overwrite, $method, $targetPath);
     }
 
     /** @return array<string,mixed> file object fields */
-    private function dispatchUpload(string $sourceFile, string $name, string $dstId, bool $isFamily, bool $overwrite, string $method): array
+    private function dispatchUpload(string $sourceFile, string $name, string $dstId, bool $isFamily, bool $overwrite, string $method, string $targetPath = ''): array
     {
+        if ($targetPath === '') {
+            $targetPath = Path::fixAndClean(Path::join('/', $name));
+        }
         $size = (int) filesize($sourceFile);
         if ($method === 'old') {
-            return $this->oldUpload($sourceFile, $name, $dstId, $isFamily, $overwrite);
+            return $this->oldUpload($sourceFile, $name, $dstId, $isFamily, $overwrite, $targetPath);
         }
         if ($method === 'rapid') {
             return $this->fastUpload($sourceFile, $name, $dstId, $isFamily, $overwrite, true);
@@ -1750,7 +1798,7 @@ final class Cloud189PcDriver extends AbstractDriver
         if ($size === 0) {
             return $this->fastUpload($sourceFile, $name, $dstId, $isFamily, $overwrite, true);
         }
-        return $this->streamUpload($sourceFile, $name, $dstId, $isFamily, $overwrite, true);
+        return $this->streamUpload($sourceFile, $name, $dstId, $isFamily, $overwrite, true, $targetPath);
     }
 
     /** @return array<string,mixed> */
@@ -1768,61 +1816,159 @@ final class Cloud189PcDriver extends AbstractDriver
     }
 
     /** @return array<string,mixed> */
-    private function oldUpload(string $sourceFile, string $name, string $parentID, bool $isFamily, bool $overwrite): array
+    private function oldUpload(string $sourceFile, string $name, string $parentID, bool $isFamily, bool $overwrite, string $targetPath = ''): array
     {
         $md5 = (string) md5_file($sourceFile);
         $fileSize = (int) filesize($sourceFile);
-        $info = $this->oldUploadCreate($parentID, $md5, $name, (string) $fileSize, $isFamily);
-        $status = [
-            'uploadFileId' => (string) ($info['uploadFileId'] ?? ''),
-            'fileUploadUrl' => (string) ($info['fileUploadUrl'] ?? ''),
-            'fileCommitUrl' => (string) ($info['fileCommitUrl'] ?? ''),
-            'fileDataExists' => (int) ($info['fileDataExists'] ?? 0),
-            'dataSize' => 0,
-            'size' => 0,
-        ];
-        $offset = 0;
-        while (($status['dataSize'] + $status['size']) < $fileSize && $status['fileDataExists'] !== 1) {
-            $headers = [
-                'ResumePolicy' => '1',
-                'Expect' => '100-continue',
-            ];
-            if ($isFamily) {
-                $headers['FamilyId'] = $this->familyId;
-                $headers['UploadFileId'] = $status['uploadFileId'];
-            } else {
-                $headers['Edrive-UploadFileId'] = $status['uploadFileId'];
+        if ($targetPath === '') {
+            $targetPath = Path::fixAndClean(Path::join('/', $name));
+        }
+        $checkpoint = UploadCheckpoint::forUpload('189pc', $this->storage, $targetPath, $fileSize, $md5);
+        $saved = $checkpoint->load();
+        $statusUrl = self::API_URL . ($isFamily ? '/family/file/getFamilyFileStatus.action' : '/getUploadFileStatus.action');
+        for ($outer = 1; $outer <= 2; $outer++) {
+            $resumed = false;
+            $info = [];
+            if ($outer === 1 && is_array($saved)) {
+                $candidate = trim((string) ($saved['upload_file_id'] ?? ''));
+                $valid = $candidate !== ''
+                    && (string) ($saved['upload_kind'] ?? 'old') === 'old'
+                    && (int) ($saved['file_size'] ?? -1) === $fileSize
+                    && !UploadCheckpoint::isSessionExpired($saved);
+                if ($valid) {
+                    $resumed = true;
+                    $info = [
+                        'uploadFileId' => $candidate,
+                        'fileUploadUrl' => (string) ($saved['file_upload_url'] ?? ''),
+                        'fileCommitUrl' => (string) ($saved['file_commit_url'] ?? ''),
+                        'fileDataExists' => 0,
+                    ];
+                } else {
+                    $checkpoint->delete();
+                }
             }
             try {
-                $this->putUpload((string) $status['fileUploadUrl'], $headers, true, $isFamily, $sourceFile, $offset, max(0, $fileSize - $offset));
-            } catch (Cloud189RespError $e) {
-                if ($e->apiCode !== 'InputStreamReadError') {
-                    throw $e;
+                if (!$resumed) {
+                    $info = $this->oldUploadCreate($parentID, $md5, $name, (string) $fileSize, $isFamily);
                 }
-            } catch (\Throwable) {
-                // Mirrors upstream: generic PUT errors are ignored and the status endpoint is polled.
-            }
-            $fullUrl = self::API_URL . ($this->isFamily() ? '/family/file/getFamilyFileStatus.action' : '/getUploadFileStatus.action');
-            $query = [
-                'uploadFileId' => $status['uploadFileId'],
-                'resumePolicy' => '1',
-            ];
-            if ($isFamily) {
-                $query['familyId'] = $this->familyId;
-            }
-            $json = $this->requestRaw($fullUrl, 'GET', $isFamily, $query)['json'] ?? [];
-            foreach (['uploadFileId', 'fileUploadUrl', 'fileCommitUrl', 'fileDataExists', 'dataSize', 'size'] as $k) {
-                if (array_key_exists($k, $json)) {
-                    $status[$k] = $json[$k];
+                $status = [
+                    'uploadFileId' => (string) ($info['uploadFileId'] ?? ''),
+                    'fileUploadUrl' => (string) ($info['fileUploadUrl'] ?? ''),
+                    'fileCommitUrl' => (string) ($info['fileCommitUrl'] ?? ''),
+                    'fileDataExists' => (int) ($info['fileDataExists'] ?? 0),
+                    'dataSize' => 0,
+                    'size' => 0,
+                ];
+                if ($resumed) {
+                    $query = [
+                        'uploadFileId' => $status['uploadFileId'],
+                        'resumePolicy' => '1',
+                    ];
+                    if ($isFamily) {
+                        $query['familyId'] = $this->familyId;
+                    }
+                    $json = $this->requestRaw($statusUrl, 'GET', $isFamily, $query)['json'] ?? [];
+                    if (!is_array($json) || ((string) ($json['uploadFileId'] ?? '') === ''
+                        && !array_key_exists('dataSize', $json)
+                        && !array_key_exists('fileDataExists', $json))) {
+                        throw new \RuntimeException('stale 189 upload session');
+                    }
+                    foreach (['uploadFileId', 'fileUploadUrl', 'fileCommitUrl', 'fileDataExists', 'dataSize', 'size'] as $k) {
+                        if (array_key_exists($k, $json)) {
+                            $status[$k] = $json[$k];
+                        }
+                    }
+                    $status['uploadFileId'] = (string) $status['uploadFileId'];
+                    $status['fileDataExists'] = (int) $status['fileDataExists'];
+                    $status['dataSize'] = (int) $status['dataSize'];
+                    $status['size'] = (int) $status['size'];
                 }
+                $checkpoint->save([
+                    'upload_kind' => 'old',
+                    'upload_file_id' => $status['uploadFileId'],
+                    'file_upload_url' => $status['fileUploadUrl'],
+                    'file_commit_url' => $status['fileCommitUrl'],
+                    'file_size' => $fileSize,
+                    'offset' => $status['dataSize'] + $status['size'],
+                    'done_parts' => [],
+                ]);
+                $offset = $status['dataSize'] + $status['size'];
+                $guard = 0;
+                $stalled = 0;
+                $lastOffset = $offset;
+                while ($offset < $fileSize && $status['fileDataExists'] !== 1) {
+                    if (++$guard > 10000) {
+                        throw new \RuntimeException('189 upload stalled');
+                    }
+                    $headers = [
+                        'ResumePolicy' => '1',
+                        'Expect' => '100-continue',
+                    ];
+                    if ($isFamily) {
+                        $headers['FamilyId'] = $this->familyId;
+                        $headers['UploadFileId'] = $status['uploadFileId'];
+                    } else {
+                        $headers['Edrive-UploadFileId'] = $status['uploadFileId'];
+                    }
+                    try {
+                        $this->putUpload((string) $status['fileUploadUrl'], $headers, true, $isFamily, $sourceFile, $offset, max(0, $fileSize - $offset));
+                    } catch (Cloud189RespError $e) {
+                        if ($e->apiCode !== 'InputStreamReadError') {
+                            throw $e;
+                        }
+                    } catch (\Throwable) {
+                        // Mirrors upstream: generic PUT errors are ignored and the status endpoint is polled.
+                    }
+                    $query = [
+                        'uploadFileId' => $status['uploadFileId'],
+                        'resumePolicy' => '1',
+                    ];
+                    if ($isFamily) {
+                        $query['familyId'] = $this->familyId;
+                    }
+                    $json = $this->requestRaw($statusUrl, 'GET', $isFamily, $query)['json'] ?? [];
+                    foreach (['uploadFileId', 'fileUploadUrl', 'fileCommitUrl', 'fileDataExists', 'dataSize', 'size'] as $k) {
+                        if (array_key_exists($k, $json)) {
+                            $status[$k] = $json[$k];
+                        }
+                    }
+                    $status['uploadFileId'] = (string) $status['uploadFileId'];
+                    $status['fileDataExists'] = (int) $status['fileDataExists'];
+                    $status['dataSize'] = (int) $status['dataSize'];
+                    $status['size'] = (int) $status['size'];
+                    $offset = $status['dataSize'] + $status['size'];
+                    if ($offset <= $lastOffset) {
+                        $stalled++;
+                        if ($stalled >= 3) {
+                            throw new \RuntimeException('189 upload stalled');
+                        }
+                    } else {
+                        $stalled = 0;
+                    }
+                    $lastOffset = $offset;
+                    $checkpoint->save([
+                        'upload_kind' => 'old',
+                        'upload_file_id' => $status['uploadFileId'],
+                        'file_upload_url' => $status['fileUploadUrl'],
+                        'file_commit_url' => $status['fileCommitUrl'],
+                        'file_size' => $fileSize,
+                        'offset' => $offset,
+                        'done_parts' => [],
+                    ]);
+                }
+                $result = $this->oldUploadCommit((string) $status['fileCommitUrl'], (string) $status['uploadFileId'], $isFamily, $overwrite);
+                $checkpoint->delete();
+                return $result;
+            } catch (\Throwable $e) {
+                if ($resumed && $outer === 1) {
+                    $checkpoint->delete();
+                    $saved = null;
+                    continue;
+                }
+                throw $e;
             }
-            $status['uploadFileId'] = (string) $status['uploadFileId'];
-            $status['fileDataExists'] = (int) $status['fileDataExists'];
-            $status['dataSize'] = (int) $status['dataSize'];
-            $status['size'] = (int) $status['size'];
-            $offset = $status['dataSize'] + $status['size'];
         }
-        return $this->oldUploadCommit((string) $status['fileCommitUrl'], (string) $status['uploadFileId'], $isFamily, $overwrite);
+        throw new \RuntimeException('189 upload failed');
     }
 
     /** @return array<string,mixed> */
@@ -1984,7 +2130,7 @@ final class Cloud189PcDriver extends AbstractDriver
     }
 
     /** @return array<string,mixed> */
-    private function streamUpload(string $sourceFile, string $name, string $dstId, bool $isFamily, bool $overwrite, bool $allowTorrent): array
+    private function streamUpload(string $sourceFile, string $name, string $dstId, bool $isFamily, bool $overwrite, bool $allowTorrent, string $targetPath = ''): array
     {
         $fileSize = (int) filesize($sourceFile);
         $sliceSize = Cloud189Crypto::partSize($fileSize);
@@ -1999,9 +2145,6 @@ final class Cloud189PcDriver extends AbstractDriver
         if ($isFamily) {
             $params['familyId'] = $this->familyId;
         }
-        $init = $this->requestRaw($fullUrl . '/initMultiUpload', 'GET', $isFamily, [], null, $params)['json'] ?? [];
-        $uploadFileId = (string) ($init['data']['uploadFileId'] ?? '');
-
         $count = 1;
         if ($fileSize > $sliceSize) {
             $count = (int) (($fileSize + $sliceSize - 1) / $sliceSize);
@@ -2013,69 +2156,131 @@ final class Cloud189PcDriver extends AbstractDriver
         if ($fileSize === 0) {
             $lastPartSize = 0;
         }
-
-        $generateTorrent = $allowTorrent && $this->generateTorrent && !str_ends_with($name, '.cas.torrent');
-        $sliceMd5Hexs = [];
-        $pieceSha = '';
-        $fileCtx = hash_init('md5');
-        $fh = @fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
+        if ($targetPath === '') {
+            $targetPath = Path::fixAndClean(Path::join('/', $name));
         }
-        try {
-            for ($i = 1; $i <= $count; $i++) {
-                $offset = ($i - 1) * $sliceSize;
-                $partSize = ($i === $count) ? $lastPartSize : $sliceSize;
-                $chunk = '';
-                if ($partSize > 0) {
-                    fseek($fh, $offset);
-                    while (strlen($chunk) < $partSize && !feof($fh)) {
-                        $buf = fread($fh, $partSize - strlen($chunk));
-                        if ($buf === false || $buf === '') {
-                            break;
-                        }
-                        $chunk .= $buf;
-                    }
+        $checkpoint = UploadCheckpoint::forUpload('189pc', $this->storage, $targetPath, $fileSize, (string) md5_file($sourceFile));
+        $saved = $checkpoint->load();
+        for ($outer = 1; $outer <= 2; $outer++) {
+            $resumed = false;
+            $uploadFileId = '';
+            $state = null;
+            if ($outer === 1 && is_array($saved)) {
+                $candidate = trim((string) ($saved['upload_file_id'] ?? ''));
+                $valid = $candidate !== ''
+                    && (string) ($saved['upload_kind'] ?? '') === 'stream'
+                    && (int) ($saved['file_size'] ?? -1) === $fileSize
+                    && (int) ($saved['slice_size'] ?? 0) === $sliceSize
+                    && (int) ($saved['total_parts'] ?? -1) === $count
+                    && !UploadCheckpoint::isSessionExpired($saved);
+                if ($valid) {
+                    $resumed = true;
+                    $uploadFileId = $candidate;
+                    $state = [
+                        'upload_kind' => 'stream',
+                        'upload_file_id' => $uploadFileId,
+                        'file_size' => $fileSize,
+                        'slice_size' => $sliceSize,
+                        'total_parts' => $count,
+                        'done_parts' => UploadCheckpoint::partsFromState($saved),
+                    ];
+                } else {
+                    $checkpoint->delete();
                 }
-                if (strlen($chunk) !== $partSize) {
-                    throw new \RuntimeException(sprintf('failed to read all data: (expect =%d, actual =%d)', $partSize, strlen($chunk)));
-                }
-                $md5Raw = md5($chunk, true);
-                $sliceMd5Hexs[] = strtoupper(bin2hex($md5Raw));
-                $partInfo = $i . '-' . base64_encode($md5Raw);
-                hash_update($fileCtx, $chunk);
-                if ($generateTorrent) {
-                    $pieceSha .= sha1($chunk, true);
-                }
-                $urls = $this->getMultiUploadUrls($isFamily, $uploadFileId, [$partInfo]);
-                if ($urls === []) {
-                    throw new \RuntimeException('upload url missing');
-                }
-                $u = $urls[0];
-                $this->putUpload($u['requestURL'], $u['headers'], false, $isFamily, $sourceFile, $offset, $partSize);
             }
-        } finally {
-            fclose($fh);
-        }
-        $fileMd5Hex = strtoupper(hash_final($fileCtx));
-        $sliceMd5Hex = $fileSize > $sliceSize
-            ? strtoupper(md5(implode("\n", $sliceMd5Hexs)))
-            : $fileMd5Hex;
+            try {
+                if (!$resumed) {
+                    $init = $this->requestRaw($fullUrl . '/initMultiUpload', 'GET', $isFamily, [], null, $params)['json'] ?? [];
+                    $uploadFileId = (string) ($init['data']['uploadFileId'] ?? '');
+                    $state = [
+                        'upload_kind' => 'stream',
+                        'upload_file_id' => $uploadFileId,
+                        'file_size' => $fileSize,
+                        'slice_size' => $sliceSize,
+                        'total_parts' => $count,
+                        'done_parts' => [],
+                    ];
+                }
+                $generateTorrent = $allowTorrent && $this->generateTorrent && !str_ends_with($name, '.cas.torrent');
+                $sliceMd5Hexs = [];
+                $pieceSha = '';
+                $fileCtx = hash_init('md5');
+                $fh = @fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
+                }
+                try {
+                    for ($i = 1; $i <= $count; $i++) {
+                        $offset = ($i - 1) * $sliceSize;
+                        $partSize = ($i === $count) ? $lastPartSize : $sliceSize;
+                        $chunk = '';
+                        if ($partSize > 0) {
+                            fseek($fh, $offset);
+                            while (strlen($chunk) < $partSize && !feof($fh)) {
+                                $buf = fread($fh, $partSize - strlen($chunk));
+                                if ($buf === false || $buf === '') {
+                                    break;
+                                }
+                                $chunk .= $buf;
+                            }
+                        }
+                        if (strlen($chunk) !== $partSize) {
+                            throw new \RuntimeException(sprintf('failed to read all data: (expect =%d, actual =%d)', $partSize, strlen($chunk)));
+                        }
+                        $md5Raw = md5($chunk, true);
+                        $sliceMd5Hexs[] = strtoupper(bin2hex($md5Raw));
+                        $partInfo = $i . '-' . base64_encode($md5Raw);
+                        hash_update($fileCtx, $chunk);
+                        if ($generateTorrent) {
+                            $pieceSha .= sha1($chunk, true);
+                        }
+                        if (is_array($state) && UploadCheckpoint::isPartDone($state, $i)) {
+                            continue;
+                        }
+                        $urls = $this->getMultiUploadUrls($isFamily, $uploadFileId, [$partInfo]);
+                        if ($urls === []) {
+                            throw new \RuntimeException('upload url missing');
+                        }
+                        $u = $urls[0];
+                        $this->putUpload($u['requestURL'], $u['headers'], false, $isFamily, $sourceFile, $offset, $partSize);
+                        if (is_array($state)) {
+                            $state = UploadCheckpoint::markPartDone($state, $i);
+                            $checkpoint->save($state);
+                        }
+                    }
+                } finally {
+                    fclose($fh);
+                }
+                $fileMd5Hex = strtoupper(hash_final($fileCtx));
+                $sliceMd5Hex = $fileSize > $sliceSize
+                    ? strtoupper(md5(implode("\n", $sliceMd5Hexs)))
+                    : $fileMd5Hex;
 
-        $commit = $this->requestRaw($fullUrl . '/commitMultiUploadFile', 'GET', $isFamily, [], null, [
-            'uploadFileId' => $uploadFileId,
-            'fileMd5' => $fileMd5Hex,
-            'sliceMd5' => $sliceMd5Hex,
-            'lazyCheck' => '1',
-            'isLog' => '0',
-            'opertype' => $overwrite ? '3' : '1',
-        ])['json'] ?? [];
-        $file = $this->fileFromCommitJson($commit);
+                $commit = $this->requestRaw($fullUrl . '/commitMultiUploadFile', 'GET', $isFamily, [], null, [
+                    'uploadFileId' => $uploadFileId,
+                    'fileMd5' => $fileMd5Hex,
+                    'sliceMd5' => $sliceMd5Hex,
+                    'lazyCheck' => '1',
+                    'isLog' => '0',
+                    'opertype' => $overwrite ? '3' : '1',
+                ])['json'] ?? [];
+                $file = $this->fileFromCommitJson($commit);
+                $checkpoint->delete();
 
-        if ($generateTorrent && $pieceSha !== '' && $fileSize > 0) {
-            $this->generateAndUploadTorrent($name, $fileSize, $fileMd5Hex, $sliceMd5Hexs, $sliceSize, $pieceSha, $dstId, $isFamily);
+                if ($generateTorrent && $pieceSha !== '' && $fileSize > 0) {
+                    $this->generateAndUploadTorrent($name, $fileSize, $fileMd5Hex, $sliceMd5Hexs, $sliceSize, $pieceSha, $dstId, $isFamily);
+                }
+                return $file;
+            } catch (\Throwable $e) {
+                if ($resumed && $outer === 1) {
+                    $checkpoint->delete();
+                    $saved = null;
+                    continue;
+                }
+                throw $e;
+            }
         }
-        return $file;
+        throw new \RuntimeException('189 stream upload failed');
     }
 
     /** @return array<string,mixed> */

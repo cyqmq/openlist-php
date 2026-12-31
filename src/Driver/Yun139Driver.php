@@ -519,6 +519,7 @@ final class Yun139Driver extends AbstractDriver
             $parts[] = $k . '=' . $v;
         }
         $this->mailCookies = implode(';', $parts);
+        $this->persistAddition(['mail_cookies' => $this->mailCookies]);
         return $map;
     }
 
@@ -562,6 +563,7 @@ final class Yun139Driver extends AbstractDriver
                 throw new \RuntimeException('token refresh failed, desc: ' . $desc);
             }
             $this->authorization = base64_encode($splits[0] . ':' . $splits[1] . ':' . $token);
+            $this->persistAddition(['authorization' => $this->authorization]);
         } catch (\Throwable $e) {
             $this->loginAfterAuthorizationFailure($e);
         }
@@ -585,6 +587,7 @@ final class Yun139Driver extends AbstractDriver
         $token = $this->step2GetSingleToken($passId);
         $newAuth = $this->step3ThirdPartyLogin($token);
         $this->authorization = $newAuth;
+        $this->persistAddition(['authorization' => $newAuth]);
         return $newAuth;
     }
 
@@ -598,6 +601,7 @@ final class Yun139Driver extends AbstractDriver
             $token = $this->step2GetSingleToken($sid);
             $auth = $this->step3ThirdPartyLogin($token);
             $this->authorization = $auth;
+            $this->persistAddition(['authorization' => $auth]);
             return true;
         } catch (\Throwable) {
             return false;

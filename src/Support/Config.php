@@ -15,12 +15,26 @@ final class Config
     public string $configFile;
     /** @var array<string,mixed> */
     public array $data;
-    public string $dbPath;
+    public string $dbPath = '';
     public string $tablePrefix;
+    public string $databaseType = 'sqlite3';
+    public string $dbHost = '';
+    public int $dbPort = 0;
+    public string $dbUser = '';
+    public string $dbPassword = '';
+    public string $dbName = '';
+    public string $dbSslMode = '';
+    public string $dbDsn = '';
     public string $distDir;
     public string $tempDir;
     public string $logFile = '';
     public bool $created = false;
+
+    /** Map configured database type aliases (sqlite/mariadb/pgsql/...) to a dialect. */
+    public static function normalizeDatabaseType(string $type): string
+    {
+        return SqlDialect::normalize($type);
+    }
 
     public static function load(?string $projectRoot = null): self
     {
@@ -302,40 +316,58 @@ final class Config
     private function resolvePaths(): void
     {
         $db = $this->data['database'] ?? [];
+        if (!is_array($db)) {
+            $db = [];
+        }
         $prefix = (string) ($db['table_prefix'] ?? 'x_');
         $this->tablePrefix = $prefix;
 
-        $dbFile = (string) ($db['db_file'] ?? 'data.db');
-        if ($dbFile === '') {
-            $dbFile = 'data.db';
-        }
-        if (!self::isAbsolutePath($dbFile)) {
-            $candidates = [];
-            if (str_contains(str_replace('\\', '/', $dbFile), '/')) {
-                // e.g. upstream default "data/data.db" relative to the project root
-                $candidates[] = $this->projectRoot . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $dbFile);
+        $this->databaseType = SqlDialect::normalize((string) ($db['type'] ?? 'sqlite3'));
+        $this->dbHost = (string) ($db['host'] ?? '');
+        $this->dbPort = (int) ($db['port'] ?? 0);
+        $this->dbUser = (string) ($db['user'] ?? '');
+        $this->dbPassword = (string) ($db['password'] ?? '');
+        $this->dbName = (string) ($db['name'] ?? '');
+        $this->dbSslMode = (string) ($db['ssl_mode'] ?? '');
+        $this->dbDsn = (string) ($db['dsn'] ?? '');
+
+        // Only SQLite has a local database file; MySQL/PostgreSQL keep the
+        // connection fields and leave dbPath empty so nothing touches disk.
+        if ($this->databaseType === SqlDialect::SQLITE) {
+            $dbFile = (string) ($db['db_file'] ?? 'data.db');
+            if ($dbFile === '') {
+                $dbFile = 'data.db';
             }
-            $candidates[] = $this->dataDir . DIRECTORY_SEPARATOR . basename($dbFile);
-            $chosen = null;
-            foreach ($candidates as $candidate) {
-                if (is_file($candidate)) {
-                    $chosen = $candidate;
-                    break;
+            if (!self::isAbsolutePath($dbFile)) {
+                $candidates = [];
+                if (str_contains(str_replace('\\', '/', $dbFile), '/')) {
+                    // e.g. upstream default "data/data.db" relative to the project root
+                    $candidates[] = $this->projectRoot . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $dbFile);
                 }
+                $candidates[] = $this->dataDir . DIRECTORY_SEPARATOR . basename($dbFile);
+                $chosen = null;
+                foreach ($candidates as $candidate) {
+                    if (is_file($candidate)) {
+                        $chosen = $candidate;
+                        break;
+                    }
+                }
+                if ($chosen === null) {
+                    // Prefer a plain filename inside the data directory when it was written by this port.
+                    $chosen = str_contains(str_replace('\\', '/', $dbFile), '/') && $this->created
+                        ? $candidates[0]
+                        : $this->dataDir . DIRECTORY_SEPARATOR . basename($dbFile);
+                }
+                $dbFile = $chosen;
             }
-            if ($chosen === null) {
-                // Prefer a plain filename inside the data directory when it was written by this port.
-                $chosen = str_contains(str_replace('\\', '/', $dbFile), '/') && $this->created
-                    ? $candidates[0]
-                    : $this->dataDir . DIRECTORY_SEPARATOR . basename($dbFile);
+            $dir = dirname($dbFile);
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0777, true);
             }
-            $dbFile = $chosen;
+            $this->dbPath = $dbFile;
+        } else {
+            $this->dbPath = '';
         }
-        $dir = dirname($dbFile);
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0777, true);
-        }
-        $this->dbPath = $dbFile;
 
         $tempDir = (string) ($this->data['temp_dir'] ?? '');
         if ($tempDir === '') {

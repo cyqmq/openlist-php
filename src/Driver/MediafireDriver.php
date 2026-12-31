@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -729,27 +730,124 @@ final class MediafireDriver extends AbstractDriver
             throw new \RuntimeException('failed to hash upload file');
         }
         $dstKey = $this->resolveFolderKey($dstDir);
-
-        $checkResp = $this->uploadCheck($name, $size, $hash, $dstKey);
-        $cr = is_array($checkResp['response'] ?? null) ? $checkResp['response'] : [];
-        if (($cr['hash_exists'] ?? '') === 'yes' && ($cr['in_account'] ?? '') === 'yes') {
-            try {
-                $existing = $this->getExistingFileInfo($hash, $name, $dstKey);
-                if ($existing instanceof Obj) {
-                    return;
+        $targetPath = Path::fixAndClean(Path::join($dstDir, $name));
+        $checkpoint = UploadCheckpoint::forUpload('mediafire', $this->storage, $targetPath, $size, $hash);
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $checkResp = $this->uploadCheck($name, $size, $hash, $dstKey);
+            $cr = is_array($checkResp['response'] ?? null) ? $checkResp['response'] : [];
+            if (($cr['hash_exists'] ?? '') === 'yes' && ($cr['in_account'] ?? '') === 'yes') {
+                try {
+                    $existing = $this->getExistingFileInfo($hash, $name, $dstKey);
+                    if ($existing instanceof Obj) {
+                        $checkpoint->delete();
+                        return;
+                    }
+                } catch (\Throwable) {
                 }
-            } catch (\Throwable) {
+            }
+            $resumable = is_array($cr['resumable_upload'] ?? null) ? $cr['resumable_upload'] : [];
+            if (($resumable['all_units_ready'] ?? '') === 'yes') {
+                $this->pollUpload((string) ($resumable['upload_key'] ?? ''));
+                $checkpoint->delete();
+                $this->clearCache();
+                return;
+            }
+            $serverKey = (string) ($resumable['upload_key'] ?? '');
+            $serverUnitSize = (int) (string) ($resumable['unit_size'] ?? '0');
+            $serverNumUnits = (int) (string) ($resumable['number_of_units'] ?? '0');
+            $words = [];
+            foreach ((array) ($resumable['bitmap']['words'] ?? []) as $w) {
+                $words[] = (int) (string) $w;
+            }
+            $state = [
+                'upload_key' => $serverKey,
+                'unit_size' => $serverUnitSize,
+                'total_units' => $serverNumUnits,
+                'file_size' => $size,
+                'hash' => $hash,
+                'done_parts' => [],
+            ];
+            if ($attempt === 1 && is_array($saved)) {
+                $savedKey = trim((string) ($saved['upload_key'] ?? ''));
+                $savedUnitSize = (int) ($saved['unit_size'] ?? 0);
+                $savedNumUnits = (int) ($saved['total_units'] ?? 0);
+                $savedValid = $savedKey !== ''
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && strtolower((string) ($saved['hash'] ?? '')) === strtolower($hash)
+                    && $savedUnitSize > 0
+                    && $savedNumUnits > 0
+                    && ($serverUnitSize === 0 || $serverUnitSize === $savedUnitSize)
+                    && ($serverNumUnits === 0 || $serverNumUnits === $savedNumUnits)
+                    && !UploadCheckpoint::isSessionExpired($saved);
+                if ($savedValid) {
+                    $resumed = true;
+                    $state['upload_key'] = $savedKey;
+                    $state['unit_size'] = $savedUnitSize;
+                    $state['total_units'] = $savedNumUnits;
+                    foreach (UploadCheckpoint::partsFromState($saved) as $n) {
+                        $state = UploadCheckpoint::markPartDone($state, $n);
+                    }
+                    if ($savedKey === $serverKey) {
+                        for ($u = 0; $u < $savedNumUnits; $u++) {
+                            if ($this->isUnitUploaded($words, $u)) {
+                                $state = UploadCheckpoint::markPartDone($state, $u + 1);
+                            }
+                        }
+                    }
+                } else {
+                    $checkpoint->delete();
+                }
+            }
+            if (!$resumed) {
+                for ($u = 0; $u < $serverNumUnits; $u++) {
+                    if ($this->isUnitUploaded($words, $u)) {
+                        $state = UploadCheckpoint::markPartDone($state, $u + 1);
+                    }
+                }
+            }
+            $uploadKey = (string) $state['upload_key'];
+            $unitSize = (int) $state['unit_size'];
+            $numUnits = (int) $state['total_units'];
+            if ($uploadKey === '' || $unitSize <= 0 || $numUnits <= 0) {
+                if ($resumed) {
+                    $checkpoint->delete();
+                    $saved = null;
+                    continue;
+                }
+                $this->pollUpload($uploadKey);
+                $checkpoint->delete();
+                $this->clearCache();
+                return;
+            }
+            $checkpoint->save($state);
+            try {
+                $pollKey = $this->uploadUnits(
+                    $sourceFile,
+                    $uploadKey,
+                    $unitSize,
+                    $numUnits,
+                    $name,
+                    $hash,
+                    $dstKey,
+                    $checkpoint,
+                    $state
+                );
+                $this->pollUpload($pollKey);
+                $checkpoint->delete();
+                $this->clearCache();
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt === 1) {
+                    $checkpoint->delete();
+                    $saved = null;
+                    continue;
+                }
+                throw $e;
             }
         }
-
-        $resumable = is_array($cr['resumable_upload'] ?? null) ? $cr['resumable_upload'] : [];
-        if (($resumable['all_units_ready'] ?? '') !== 'yes') {
-            $pollKey = $this->uploadUnits($sourceFile, $checkResp, $name, $hash, $dstKey);
-        } else {
-            $pollKey = (string) ($resumable['upload_key'] ?? '');
-        }
-        $this->pollUpload($pollKey);
-        $this->clearCache();
+        throw new \RuntimeException('MediaFire upload failed');
     }
 
     /** @return array<string,mixed> */
@@ -775,26 +873,21 @@ final class MediafireDriver extends AbstractDriver
     }
 
     /**
-     * @param array<string,mixed> $checkResp
+     * @param array<string,mixed> $state
      */
     private function uploadUnits(
         string $sourceFile,
-        array $checkResp,
+        string $uploadKey,
+        int $unitSize,
+        int $numUnits,
         string $filename,
         string $fileHash,
-        string $folderKey
+        string $folderKey,
+        UploadCheckpoint $checkpoint,
+        array &$state
     ): string {
-        $resumable = is_array($checkResp['response']['resumable_upload'] ?? null)
-            ? $checkResp['response']['resumable_upload'] : [];
-        $unitSize = (int) (string) ($resumable['unit_size'] ?? '0');
-        $numUnits = (int) (string) ($resumable['number_of_units'] ?? '0');
-        $uploadKey = (string) ($resumable['upload_key'] ?? '');
         if ($unitSize <= 0 || $numUnits <= 0) {
             return $uploadKey;
-        }
-        $words = [];
-        foreach ((array) ($resumable['bitmap']['words'] ?? []) as $w) {
-            $words[] = (int) (string) $w;
         }
         clearstatcache(true, $sourceFile);
         $fileSize = (int) filesize($sourceFile);
@@ -802,12 +895,12 @@ final class MediafireDriver extends AbstractDriver
         if ($fh === false) {
             throw new \RuntimeException('failed to open upload file');
         }
-        $finalUploadKey = '';
+        $finalUploadKey = $uploadKey;
         try {
             for ($unitId = 0; $unitId < $numUnits; $unitId++) {
                 $start = $unitId * $unitSize;
                 $size = min($unitSize, max(0, $fileSize - $start));
-                if ($this->isUnitUploaded($words, $unitId)) {
+                if (UploadCheckpoint::isPartDone($state, $unitId + 1)) {
                     continue;
                 }
                 if (fseek($fh, $start) !== 0) {
@@ -861,6 +954,8 @@ final class MediafireDriver extends AbstractDriver
                 if (!$ok) {
                     throw new \RuntimeException('resumable upload unit ' . $unitId . ' failed: ' . $lastErr);
                 }
+                $state = UploadCheckpoint::markPartDone($state, $unitId + 1);
+                $checkpoint->save($state);
             }
         } finally {
             fclose($fh);

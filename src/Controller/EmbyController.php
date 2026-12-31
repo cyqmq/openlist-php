@@ -6,6 +6,7 @@ namespace OpenList\Controller;
 
 use OpenList\App;
 use OpenList\Auth\Users;
+use OpenList\Fs\MediaEmbyModel;
 use OpenList\Fs\MediaExtraService;
 use OpenList\Fs\MediaService;
 use OpenList\Http\Request;
@@ -562,45 +563,14 @@ final class EmbyController
         return EmbyAuth::userFromRequest($this->app, $request);
     }
 
-    /** @param array<string,mixed> $item */
-    private function embyItem(array $item): array
+    /**
+     * Emby DTO backed by MediaEmbyModel (kept as a thin compatibility wrapper).
+     *
+     * @param array<string,mixed> $item
+     */
+    private function embyItem(array $item, int $userId = 0): array
     {
-        $typeMap = ['video' => 'Movie', 'music' => 'Audio', 'image' => 'Photo', 'book' => 'Book'];
-        $mtMap = ['video' => 'Video', 'music' => 'Audio', 'image' => 'Photo', 'book' => 'Book'];
-        $type = $typeMap[$item['media_type']] ?? 'Video';
-        $ext = Path::ext((string) $item['file_name']);
-        $cover = (string) ($item['cover'] ?? '');
-        if ($cover === '') {
-            $cover = (string) ($item['poster'] ?? '');
-        }
-        $out = [
-            'Name' => (string) ($item['title'] !== '' ? $item['title'] : $item['file_name']),
-            'Id' => (string) $item['id'],
-            'ServerId' => self::SERVER_ID,
-            'Type' => $type,
-            'MediaType' => $mtMap[$item['media_type']] ?? 'Video',
-            'Container' => $ext,
-            'Path' => (string) $item['full_path'],
-            'SortName' => (string) $item['title'],
-            'DateCreated' => (string) $item['created_at'],
-            'MediaSources' => [[
-                'Id' => (string) $item['id'],
-                'Name' => (string) $item['file_name'],
-                'Path' => (string) $item['full_path'],
-                'Protocol' => 'Http',
-                'Type' => 'Default',
-                'Container' => $ext,
-                'Size' => (int) $item['file_size'],
-                'SupportsDirectPlay' => true,
-                'SupportsDirectStream' => true,
-                'SupportsTranscoding' => false,
-                'IsRemote' => true,
-            ]],
-        ];
-        if ($cover !== '') {
-            $out['ImageTags'] = ['Primary' => substr(md5($cover), 0, 16)];
-        }
-        return $out;
+        return (new MediaEmbyModel($this->app))->itemDto($item, $userId);
     }
 
     private function streamUrl(Request $request, int $itemId): string
@@ -688,10 +658,15 @@ final class EmbyController
     /**
      * Partial UserData update (Go embyUpdateUserData), persisted through MediaService.
      */
-    private function updateUserData(Request $request, MediaService $media, int $userId, int $itemId): Response
+    private function updateUserData(Request $request, MediaService $media, MediaEmbyModel $model, int $userId, int $itemId, bool $isAdmin = false): Response
     {
         $item = $media->item($itemId);
-        if ($item === null || !empty($item['hidden'])) {
+        if ($item !== null) {
+            if (!empty($item['hidden'])) {
+                return $this->err(404, 'Item not found');
+            }
+        } elseif ($model->resolve((string) $itemId, $userId, $isAdmin) === null) {
+            // Synthetic Series/Season/Album/Artist/Playlist IDs are persisted directly by numeric ID.
             return $this->err(404, 'Item not found');
         }
         $body = $request->json();
@@ -840,6 +815,9 @@ final class EmbyController
             return $this->err(401, 'Access token is invalid or expired');
         }
         $media = new MediaService($this->app);
+        $emby = new MediaEmbyModel($this->app, $media);
+        $authUserId = (int) ($user['id'] ?? 0);
+        $isAdmin = Users::isAdmin($user);
 
         if ($lower === '/sessions' && $method === 'GET') {
             return $this->json(200, $this->sessionList($user));
@@ -854,14 +832,12 @@ final class EmbyController
             $term = trim($request->str('SearchTerm', ''));
             $limit = max(1, min(100, $request->int('Limit', 20)));
             $start = max(0, $request->int('StartIndex', 0));
-            $res = $media->items(null, 1, max(1, $limit + $start), $term, 0, '');
-            $slice = array_slice($res['content'], $start, $limit);
-            $items = array_map(fn (array $it): array => $this->embyItem($it), $slice);
-            return $this->json(200, ['Items' => $items, 'TotalRecordCount' => $res['total'], 'StartIndex' => $start]);
+            $res = $emby->searchHints($term, $authUserId, $limit, $start, $isAdmin);
+            return $this->json(200, $res);
         }
         if ($method === 'GET' && in_array($lower, [
             '/genres', '/musicgenres', '/studios', '/tags', '/officialratings', '/years',
-            '/collections', '/playlists', '/trailers', '/channels',
+            '/collections', '/trailers', '/channels',
         ], true)) {
             return $this->emptyQuery();
         }
@@ -953,17 +929,15 @@ final class EmbyController
             if (!is_scalar($rawItem)) {
                 $rawItem = '';
             }
-            $itemId = (int) $rawItem;
-            if ($itemId <= 0) {
+            $rawItem = trim((string) $rawItem);
+            $userId = (int) ($user['id'] ?? 0);
+            $resolved = $rawItem !== '' ? $emby->playbackItem($rawItem, $userId, $isAdmin) : null;
+            if ($resolved === null) {
                 return $this->noContent();
             }
-            $item = $media->item($itemId);
-            if ($item === null || !empty($item['hidden'])) {
-                return $this->noContent();
-            }
+            $itemId = (int) $resolved['id'];
             $ticks = (int) ($body['PositionTicks'] ?? $request->int('PositionTicks', 0));
             $stopped = $action === 'stopped' || $action === 'stop' || $method === 'DELETE';
-            $userId = (int) ($user['id'] ?? 0);
             $media->saveProgress($userId, $itemId, $ticks, false);
             $type = $stopped ? 'PlaybackStopped' : ($action === 'progress' ? 'PlaybackProgress' : 'PlaybackStart');
             $this->emitPlaybackEvent(
@@ -999,11 +973,7 @@ final class EmbyController
             return $this->noContent();
         }
         if ($lower === '/items/counts' && $method === 'GET') {
-            $counts = ['MovieCount' => 0, 'SeriesCount' => 0, 'EpisodeCount' => 0, 'ArtistCount' => 0, 'SongCount' => 0, 'AlbumCount' => 0, 'MusicVideoCount' => 0, 'BoxSetCount' => 0, 'BookCount' => 0];
-            foreach (MediaService::TYPES as $type) {
-                $counts[$type === 'video' ? 'MovieCount' : ($type === 'music' ? 'SongCount' : ($type === 'book' ? 'BookCount' : 'PhotoCount'))] = (int) $media->items($type, 1, 0)['total'];
-            }
-            return $this->json(200, $counts);
+            return $this->json(200, $emby->counts());
         }
         if ($lower === '/library/refresh' && $method === 'POST') {
             return $this->noContent();
@@ -1022,24 +992,173 @@ final class EmbyController
         if (($lower === '/items/filters' || $lower === '/items/filters2') && $method === 'GET') {
             return $this->json(200, ['Genres' => [], 'Tags' => [], 'OfficialRatings' => [], 'Years' => []]);
         }
-        if (($lower === '/artists' || $lower === '/artists/albumartists' || $lower === '/persons') && $method === 'GET') {
+        if ($method === 'GET' && ($lower === '/artists' || $lower === '/artists/albumartists')) {
+            $all = $emby->artistDtos($authUserId, trim($request->str('SearchTerm', '')));
+            $start = max(0, $request->int('StartIndex', 0));
+            $limit = $request->int('Limit', 0);
+            if ($limit <= 0) {
+                $limit = max(1, count($all));
+            }
+            return $this->json(200, [
+                'Items' => array_values(array_slice($all, $start, $limit)),
+                'TotalRecordCount' => count($all),
+                'StartIndex' => $start,
+            ]);
+        }
+        if ($lower === '/persons' && $method === 'GET') {
             return $this->emptyQuery();
         }
         if ($lower === '/shows/nextup' && $method === 'GET') {
-            return $this->emptyQuery();
+            $limit = max(1, min(200, $request->int('Limit', 20)));
+            $start = max(0, $request->int('StartIndex', 0));
+            $res = $emby->nextUp($authUserId, $limit, $start);
+            $seriesId = trim($request->str('SeriesId', ''));
+            if ($seriesId !== '') {
+                $res['Items'] = array_values(array_filter($res['Items'], static fn (array $it): bool => (string) ($it['SeriesId'] ?? '') === $seriesId));
+                $res['TotalRecordCount'] = count($res['Items']);
+            }
+            return $this->json(200, $res);
         }
-        if ($method === 'GET' && preg_match('#^/shows/[^/]+/(?:seasons|episodes)$#i', $sub)) {
-            return $this->emptyQuery();
-        }
-        if ($method === 'GET' && preg_match('#^/shows/([^/]+)$#i', $sub, $m)) {
+        if ($method === 'GET' && preg_match('#^/shows/([^/]+)/seasons$#i', $sub, $m)) {
             $sid = (string) $m[1];
-            if (ctype_digit($sid)) {
+            $seriesName = null;
+            if (MediaEmbyModel::kindOfSynthetic($sid) === 'series') {
+                $r = $emby->resolve($sid, $authUserId, $isAdmin);
+                if ($r === null) {
+                    return $this->err(404, 'Series not found');
+                }
+                $seriesName = (string) $r['series_name'];
+            } elseif (ctype_digit($sid)) {
                 $item = $media->item((int) $sid);
-                if ($item !== null && empty($item['hidden'])) {
-                    return $this->json(200, $this->embyItem($item));
+                if ($item === null || !empty($item['hidden'])) {
+                    return $this->err(404, 'Series not found');
+                }
+                if (MediaEmbyModel::isEpisodeItem($item)) {
+                    $seriesName = trim((string) $item['series_name']);
+                } else {
+                    // Numeric movie/non-series items keep the historical empty result.
+                    return $this->emptyQuery();
+                }
+            } else {
+                return $this->err(404, 'Series not found');
+            }
+            $all = $emby->seasonDtos((string) $seriesName, $authUserId);
+            $start = max(0, $request->int('StartIndex', 0));
+            $limit = $request->int('Limit', 0);
+            $slice = $limit > 0 ? array_slice($all, $start, $limit) : array_slice($all, $start);
+            return $this->json(200, [
+                'Items' => array_values($slice),
+                'TotalRecordCount' => count($all),
+                'StartIndex' => $start,
+            ]);
+        }
+        if ($method === 'GET' && preg_match('#^/shows/([^/]+)/episodes$#i', $sub, $m)) {
+            $sid = (string) $m[1];
+            $seriesName = null;
+            if (MediaEmbyModel::kindOfSynthetic($sid) === 'series') {
+                $r = $emby->resolve($sid, $authUserId, $isAdmin);
+                if ($r === null) {
+                    return $this->err(404, 'Series not found');
+                }
+                $seriesName = (string) $r['series_name'];
+            } elseif (ctype_digit($sid)) {
+                $item = $media->item((int) $sid);
+                if ($item === null || !empty($item['hidden'])) {
+                    return $this->err(404, 'Series not found');
+                }
+                if (MediaEmbyModel::isEpisodeItem($item)) {
+                    $seriesName = trim((string) $item['series_name']);
+                } else {
+                    return $this->emptyQuery();
+                }
+            } else {
+                return $this->err(404, 'Series not found');
+            }
+            $season = null;
+            $forceEmpty = false;
+            $seasonIdParam = trim($request->str('SeasonId', ''));
+            if ($seasonIdParam !== '') {
+                $sr = $emby->resolve($seasonIdParam, $authUserId, $isAdmin);
+                if ($sr !== null && $sr['kind'] === 'season') {
+                    if ((string) $sr['series_name'] !== (string) $seriesName) {
+                        $forceEmpty = true;
+                    } else {
+                        $season = (int) $sr['season'];
+                    }
+                } else {
+                    $forceEmpty = true;
                 }
             }
-            return $this->err(404, 'Series not found');
+            if (!$forceEmpty && $season === null) {
+                $seasonParam = trim($request->str('Season', ''));
+                if ($seasonParam !== '' && is_numeric($seasonParam)) {
+                    $season = (int) $seasonParam;
+                }
+            }
+            $all = $forceEmpty ? [] : $emby->episodeDtos((string) $seriesName, $season, $authUserId);
+            $start = max(0, $request->int('StartIndex', 0));
+            $limit = $request->int('Limit', 0);
+            $slice = $limit > 0 ? array_slice($all, $start, $limit) : array_slice($all, $start);
+            return $this->json(200, [
+                'Items' => array_values($slice),
+                'TotalRecordCount' => count($all),
+                'StartIndex' => $start,
+            ]);
+        }
+        if ($method === 'GET' && preg_match('#^/shows/([^/]+)$#i', $sub, $m)) {
+            $dto = $emby->resolveDto((string) $m[1], $authUserId, $isAdmin);
+            if ($dto === null) {
+                return $this->err(404, 'Series not found');
+            }
+            return $this->json(200, $dto);
+        }
+        if ($method === 'GET' && $lower === '/playlists') {
+            $targetUserId = $authUserId;
+            if ($isAdmin && $request->int('UserId', 0) > 0) {
+                $targetUserId = $request->int('UserId', 0);
+            }
+            $all = $emby->playlistDtos($targetUserId, $isAdmin);
+            $term = trim($request->str('SearchTerm', ''));
+            if ($term !== '') {
+                $all = array_values(array_filter($all, static function (array $pl) use ($term): bool {
+                    $hay = (string) ($pl['Name'] ?? '') . ' ' . (string) ($pl['Overview'] ?? '');
+                    return (function_exists('mb_stripos') ? mb_stripos($hay, $term, 0, 'UTF-8') : stripos($hay, $term)) !== false;
+                }));
+            }
+            $start = max(0, $request->int('StartIndex', 0));
+            $limit = $request->int('Limit', 0);
+            if ($limit <= 0) {
+                $limit = max(1, count($all));
+            }
+            return $this->json(200, [
+                'Items' => array_values(array_slice($all, $start, $limit)),
+                'TotalRecordCount' => count($all),
+                'StartIndex' => $start,
+            ]);
+        }
+        if ($method === 'GET' && preg_match('#^/playlists/(\d+)/items$#i', $sub, $m)) {
+            $detail = $emby->playlistDetail((string) $m[1], $authUserId, $isAdmin);
+            if ($detail === null) {
+                return $this->err(404, 'Playlist not found');
+            }
+            $all = array_map(fn (array $it): array => $emby->itemDto($it, $authUserId), $detail['items']);
+            $start = max(0, $request->int('StartIndex', 0));
+            $limit = $request->int('Limit', 0);
+            if ($limit <= 0) {
+                $limit = max(1, count($all));
+            }
+            return $this->json(200, [
+                'Items' => array_values(array_slice($all, $start, $limit)),
+                'TotalRecordCount' => count($all),
+                'StartIndex' => $start,
+            ]);
+        }
+        if ($method === 'GET' && preg_match('#^/playlists/(\d+)$#i', $sub, $m)) {
+            $detail = $emby->playlistDetail((string) $m[1], $authUserId, $isAdmin);
+            if ($detail === null) {
+                return $this->err(404, 'Playlist not found');
+            }
+            return $this->json(200, $emby->playlistDto($detail['playlist'], $authUserId, $isAdmin));
         }
         if (preg_match('#^/users/\d+/settings$#i', $sub)) {
             if ($method === 'GET') {
@@ -1049,16 +1168,30 @@ final class EmbyController
         }
 
         if (preg_match('#^/users/(\d+)/views$#i', $sub, $m) && $method === 'GET') {
+            $views = [['Id' => 'media', 'Name' => 'Media Library', 'CollectionType' => 'mixed', 'ServerId' => self::SERVER_ID]];
+            $counts = $emby->counts();
+            if (((int) ($counts['MovieCount'] ?? 0) + (int) ($counts['EpisodeCount'] ?? 0)) > 0) {
+                $views[] = ['Id' => 'media-video', 'Name' => 'Movies', 'CollectionType' => 'movies', 'ServerId' => self::SERVER_ID];
+            }
+            if ((int) ($counts['SongCount'] ?? 0) > 0) {
+                $views[] = ['Id' => 'media-music', 'Name' => 'Music', 'CollectionType' => 'music', 'ServerId' => self::SERVER_ID];
+            }
+            if ((int) ($counts['PhotoCount'] ?? 0) > 0) {
+                $views[] = ['Id' => 'media-image', 'Name' => 'Photos', 'CollectionType' => 'homevideos', 'ServerId' => self::SERVER_ID];
+            }
+            if ((int) ($counts['BookCount'] ?? 0) > 0) {
+                $views[] = ['Id' => 'media-book', 'Name' => 'Books', 'CollectionType' => 'books', 'ServerId' => self::SERVER_ID];
+            }
             return $this->json(200, [
-                'Items' => [['Id' => 'media', 'Name' => 'Media Library', 'CollectionType' => 'mixed', 'ServerId' => self::SERVER_ID]],
-                'TotalRecordCount' => 1,
+                'Items' => $views,
+                'TotalRecordCount' => count($views),
                 'StartIndex' => 0,
             ]);
         }
         if (preg_match('#^/users/(\d+)/items/latest$#i', $sub, $m) && $method === 'GET') {
             $limit = max(1, min(100, $request->int('Limit', 20)));
-            $res = $media->items(null, 1, $limit, '', 0, '');
-            return $this->json(200, array_map(fn (array $it): array => $this->embyItem($it), $res['content']));
+            $start = max(0, $request->int('StartIndex', 0));
+            return $this->json(200, $emby->latest((int) $m[1], $limit, $start, $isAdmin));
         }
 
         if (preg_match('#^/users/(\d+)$#i', $sub, $m) && $method === 'GET') {
@@ -1068,21 +1201,20 @@ final class EmbyController
             }
             return $this->json(200, ['Id' => (string) $u['id'], 'Name' => (string) $u['username'], 'ServerId' => self::SERVER_ID, 'HasPassword' => true]);
         }
-        if (($lower === '/items' || preg_match('#^/users/\d+/items$#i', $sub)) && $method === 'GET') {
-            $include = strtolower($request->str('IncludeItemTypes'));
-            $type = '';
-            foreach (['movie' => 'video', 'audio' => 'music', 'photo' => 'image', 'book' => 'book', 'video' => 'video'] as $k => $v) {
-                if ($include !== '' && str_contains($include, $k)) {
-                    $type = $v;
-                    break;
-                }
-            }
-            $limit = $request->int('Limit', 100);
-            $start = $request->int('StartIndex', 0);
-            $res = $media->items($type !== '' ? $type : null, 1, max(1, $limit + $start), $request->str('SearchTerm', ''), 0, '');
-            $slice = array_slice($res['content'], $start, max(1, $limit));
-            $items = array_map(fn (array $it): array => $this->embyItem($it), $slice);
-            return $this->json(200, ['Items' => $items, 'TotalRecordCount' => $res['total'], 'StartIndex' => $start]);
+        if ($method === 'GET' && ($lower === '/items' || preg_match('#^/users/(\d+)/items$#i', $sub, $um))) {
+            $targetUserId = isset($um[1]) && $um[1] !== '' ? (int) $um[1] : $authUserId;
+            $params = [
+                'IncludeItemTypes' => $request->str('IncludeItemTypes', ''),
+                'ExcludeItemTypes' => $request->str('ExcludeItemTypes', ''),
+                'ParentId' => $request->str('ParentId', ''),
+                'SeriesId' => $request->str('SeriesId', ''),
+                'SeasonId' => $request->str('SeasonId', ''),
+                'SearchTerm' => $request->str('SearchTerm', ''),
+                'StartIndex' => $request->int('StartIndex', 0),
+                'Limit' => $request->int('Limit', 100),
+                'Recursive' => $request->bool('Recursive', false),
+            ];
+            return $this->json(200, $emby->queryItems($params, $targetUserId, $isAdmin));
         }
         if ($method === 'GET' && preg_match('#^/(?:users/\d+/)?items/\d+/(similar|suggestions|instantmix|intros)$#i', $sub)) {
             return $this->emptyQuery();
@@ -1093,8 +1225,20 @@ final class EmbyController
         if ($method === 'GET' && preg_match('#^/(?:users/\d+/)?items/\d+/criticreviews$#i', $sub)) {
             return $this->json(200, ['Items' => [], 'TotalRecordCount' => 0]);
         }
-        if ($method === 'GET' && preg_match('#^/(?:users/\d+/)?items/\d+/children$#i', $sub)) {
-            return $this->emptyQuery();
+        if ($method === 'GET' && preg_match('#^(?:/users/(\d+))?/items/(\d+)/children$#i', $sub, $m)) {
+            $targetUserId = isset($m[1]) && $m[1] !== '' ? (int) $m[1] : $authUserId;
+            $params = [
+                'ParentId' => (string) $m[2],
+                'IncludeItemTypes' => $request->str('IncludeItemTypes', ''),
+                'ExcludeItemTypes' => $request->str('ExcludeItemTypes', ''),
+                'SeriesId' => $request->str('SeriesId', ''),
+                'SeasonId' => $request->str('SeasonId', ''),
+                'SearchTerm' => $request->str('SearchTerm', ''),
+                'StartIndex' => $request->int('StartIndex', 0),
+                'Limit' => $request->int('Limit', 100),
+                'Recursive' => $request->bool('Recursive', false),
+            ];
+            return $this->json(200, $emby->queryItems($params, $targetUserId, $isAdmin));
         }
         if ($method === 'POST' && preg_match('#^/(?:users/\d+/)?items/(\d+)/refresh$#i', $sub, $m)) {
             $item = $media->item((int) $m[1]);
@@ -1111,15 +1255,15 @@ final class EmbyController
             return $this->noContent();
         }
         if (preg_match('#^/items/(\d+)$#i', $sub, $m) && $method === 'GET') {
-            $item = $media->item((int) $m[1]);
-            if ($item === null || $item['hidden']) {
+            $dto = $emby->resolveDto((string) $m[1], $authUserId, $isAdmin);
+            if ($dto === null) {
                 return $this->err(404, 'Item not found');
             }
-            return $this->json(200, $this->embyItem($item));
+            return $this->json(200, $dto);
         }
         if (preg_match('#^/(?:users/\d+/)?items/(\d+)/images/([^/]+)(?:/(\d+))?$#i', $sub, $m) && $method === 'GET') {
-            $item = $media->item((int) $m[1]);
-            if ($item === null || $item['hidden']) {
+            $item = $emby->coverItem((string) $m[1], $authUserId, $isAdmin);
+            if ($item === null) {
                 return $this->err(404, 'Item not found');
             }
             $resp = MediaCover::response($this->app, $item);
@@ -1132,32 +1276,32 @@ final class EmbyController
             return $this->err(404, 'Image not found');
         }
         if (preg_match('#^/(?:users/\d+/)?items/(\d+)/playbackinfo$#i', $sub, $m)) {
-            $item = $media->item((int) $m[1]);
-            if ($item === null || $item['hidden']) {
+            $item = $emby->playbackItem((string) $m[1], $authUserId, $isAdmin);
+            if ($item === null) {
                 return $this->err(404, 'Item not found');
             }
-            $emby = $this->embyItem($item);
-            $source = $emby['MediaSources'][0];
-            $source['DirectStreamUrl'] = $this->streamUrl($request, (int) $m[1]);
+            $dto = $emby->itemDto($item, $authUserId);
+            $source = $dto['MediaSources'][0];
+            $source['DirectStreamUrl'] = $this->streamUrl($request, (int) $item['id']);
             return $this->json(200, ['MediaSources' => [$source], 'PlaySessionId' => bin2hex(random_bytes(8))]);
         }
         if (preg_match('#^/videos/(\d+)/(stream(?:\.[a-z0-9]+)?)$#i', $sub, $m)) {
-            $item = $media->item((int) $m[1]);
-            if ($item === null || $item['hidden']) {
+            $item = $emby->playbackItem((string) $m[1], $authUserId, $isAdmin);
+            if ($item === null) {
                 return $this->err(404, 'Item not found');
             }
-            $url = $this->streamUrl($request, (int) $m[1]);
+            $url = $this->streamUrl($request, (int) $item['id']);
             if ($url === '') {
                 return $this->err(404, 'Item not found');
             }
             return Response::redirect($url, 302);
         }
-        if (preg_match('#^/audio/(\d+)/stream#i', $sub, $m)) {
-            $item = $media->item((int) $m[1]);
-            if ($item === null || $item['hidden']) {
+        if (preg_match('#^/audio/(\d+)/stream(?:\.[a-z0-9]+)?#i', $sub, $m)) {
+            $item = $emby->playbackItem((string) $m[1], $authUserId, $isAdmin);
+            if ($item === null) {
                 return $this->err(404, 'Item not found');
             }
-            return Response::redirect($this->streamUrl($request, (int) $m[1]), 302);
+            return Response::redirect($this->streamUrl($request, (int) $item['id']), 302);
         }
         if (preg_match('#^/users/(\d+)/items/(\d+)/userdata$#i', $sub, $m)) {
             if ($method === 'GET') {
@@ -1170,13 +1314,15 @@ final class EmbyController
                 ]);
             }
             if ($method === 'POST' || $method === 'PUT') {
-                return $this->updateUserData($request, $media, (int) $m[1], (int) $m[2]);
+                return $this->updateUserData($request, $media, $emby, (int) $m[1], (int) $m[2], $isAdmin);
             }
             return $this->err(405, 'Method Not Allowed');
         }
         if (preg_match('#^/users/(\d+)/playingitems/(\d+)(/progress)?$#i', $sub, $m)) {
             $targetUserId = (int) $m[1];
-            $itemId = (int) $m[2];
+            $rawItemId = (string) $m[2];
+            $playItem = $emby->playbackItem($rawItemId, $targetUserId, $isAdmin);
+            $itemId = $playItem !== null ? (int) $playItem['id'] : (int) $rawItemId;
             $isProgress = isset($m[3]) && $m[3] !== '';
             $body = $request->json();
             $ticks = (int) ($body['PositionTicks'] ?? $request->int('PositionTicks', 0));
@@ -1204,39 +1350,56 @@ final class EmbyController
         }
         if (preg_match('#^/users/(\d+)/playeditems/(\d+)(?:/(delete))?$#i', $sub, $m)) {
             $targetUserId = (int) $m[1];
-            $itemId = (int) $m[2];
+            $rawItemId = (string) $m[2];
+            $itemId = (int) $rawItemId;
             $action = strtolower((string) ($m[3] ?? ''));
             if ($method === 'POST' || $method === 'DELETE') {
                 $played = $method === 'POST' && $action !== 'delete';
-                $data = $media->saveProgress($targetUserId, $itemId, 0, $played);
+                $leafIds = $emby->leafItemIds($rawItemId, $targetUserId, $isAdmin);
+                if ($leafIds === []) {
+                    $leafIds = [$itemId];
+                }
+                $data = null;
+                foreach ($leafIds as $leafId) {
+                    $saved = $media->saveProgress($targetUserId, $leafId, 0, $played);
+                    if ($leafId === $itemId) {
+                        $data = $saved;
+                    }
+                }
+                if ($data === null) {
+                    $data = $media->getUserData($targetUserId, $itemId);
+                }
                 $eventUser = $this->userForEvent($user, $targetUserId);
                 $this->emitUserDataEvent($targetUserId, $eventUser, $itemId, $data, $request);
                 return new Response();
             }
         }
         if (preg_match('#^/users/(\d+)/items/resume$#i', $sub, $m) && $method === 'GET') {
-            $rows = $media->resumeItems((int) $m[1]);
-            $items = array_map(fn (array $it): array => $this->embyItem($it), $rows);
+            $targetUserId = (int) $m[1];
+            $rows = $media->resumeItems($targetUserId);
+            $items = array_map(fn (array $it): array => $emby->itemDto($it, $targetUserId), $rows);
             return $this->json(200, ['Items' => $items, 'TotalRecordCount' => count($items), 'StartIndex' => 0]);
         }
         if (preg_match('#^/users/(\d+)/items/(\d+)$#i', $sub, $m) && $method === 'GET') {
-            $item = $media->item((int) $m[2]);
-            if ($item === null || $item['hidden']) {
+            $targetUserId = (int) $m[1];
+            $dto = $emby->resolveDto((string) $m[2], $targetUserId, $isAdmin);
+            if ($dto === null) {
                 return $this->err(404, 'Item not found');
             }
-            return $this->json(200, $this->embyItem($item));
+            return $this->json(200, $dto);
         }
         if (preg_match('#^/users/(\d+)/favoriteitems/(\d+)(?:/(delete))?$#i', $sub, $m)) {
-            $item = $media->item((int) $m[2]);
-            if ($item === null) {
+            $targetUserId = (int) $m[1];
+            $rawItemId = (string) $m[2];
+            if ($emby->resolve($rawItemId, $targetUserId, $isAdmin) === null) {
                 return $this->err(404, 'Item not found');
             }
-            $targetUserId = (int) $m[1];
+            $itemId = (int) $rawItemId;
             $action = strtolower((string) ($m[3] ?? ''));
             $fav = $method !== 'DELETE' && $action !== 'delete';
-            $data = $media->setFavorite($targetUserId, (int) $m[2], $fav);
+            $data = $media->setFavorite($targetUserId, $itemId, $fav);
             $eventUser = $this->userForEvent($user, $targetUserId);
-            $this->emitUserDataEvent($targetUserId, $eventUser, (int) $m[2], $data, $request);
+            $this->emitUserDataEvent($targetUserId, $eventUser, $itemId, $data, $request);
             return $this->json(200, ['IsFavorite' => $data['is_favorite'], 'PlaybackPositionTicks' => $data['playback_position_ticks'], 'Played' => $data['played']]);
         }
         return $this->err(404, 'Not found: ' . $sub);

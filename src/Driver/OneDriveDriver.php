@@ -6,6 +6,7 @@ namespace OpenList\Driver;
 
 use OpenList\Fs\Obj;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -18,7 +19,7 @@ use OpenList\Support\Util;
  * plus drive quota details.
  *
  * Notes:
- *  - Rotated tokens live in memory only (upstream persists them via driver storage).
+ *  - Rotated refresh tokens are persisted via persistAddition() as upstream does.
  *  - Hidden addition keys `api_base` / `oauth_base` override the region hosts
  *    for tests or proxies.
  */
@@ -481,12 +482,13 @@ final class OneDriveDriver extends AbstractDriver
 
     public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
     {
-        $remote = $this->remotePath(Path::join($dstDir, $name));
+        $targetPath = Path::join($dstDir, $name);
+        $remote = $this->remotePath($targetPath);
         $size = (int) filesize($sourceFile);
         if ($size <= 4 * 1024 * 1024) {
             $this->upSmall($remote, $sourceFile, $mtime);
         } else {
-            $this->upBig($remote, $sourceFile, $size, $mtime);
+            $this->upBig($remote, $sourceFile, $size, $mtime, $targetPath);
         }
     }
 
@@ -497,54 +499,116 @@ final class OneDriveDriver extends AbstractDriver
         $this->request($this->getMetaUrl(false, $remote), 'PATCH', $this->metadataBody($mtime));
     }
 
-    private function upBig(string $remote, string $sourceFile, int $size, int $mtime): void
+    private function upBig(string $remote, string $sourceFile, int $size, int $mtime, string $targetPath): void
     {
-        $url = $this->getMetaUrl(false, $remote) . '/createUploadSession';
-        $res = $this->request($url, 'POST', ['item' => $this->metadataBody($mtime)]);
-        $uploadUrl = trim((string) ($res['uploadUrl'] ?? ''));
-        if ($uploadUrl === '') {
-            throw new \RuntimeException('failed to get upload URL from response');
-        }
+        $contentHash = (string) md5_file($sourceFile);
+        $checkpoint = UploadCheckpoint::forUpload(
+            'onedrive',
+            $this->storage,
+            $targetPath,
+            $size,
+            $contentHash
+        );
+        $saved = $checkpoint->load();
         $chunk = max(1, $this->chunkSize) * 1024 * 1024;
-        $fh = @fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
-        }
-        try {
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $uploadUrl = '';
+            $expiresAt = 0;
             $offset = 0;
-            while ($offset < $size) {
-                $len = min($chunk, $size - $offset);
-                fseek($fh, $offset);
-                $data = fread($fh, $len);
-                if ($data === false || strlen($data) !== $len) {
-                    throw new \RuntimeException('failed to read upload chunk');
+            if ($attempt === 1 && is_array($saved)) {
+                $candidateUrl = trim((string) ($saved['upload_url'] ?? ''));
+                $savedOffset = UploadCheckpoint::offsetFromState($saved, $size);
+                $valid = $candidateUrl !== ''
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && $savedOffset < $size
+                    && !UploadCheckpoint::isSessionExpired($saved, 30);
+                if ($valid) {
+                    $resumed = true;
+                    $uploadUrl = $candidateUrl;
+                    $offset = $savedOffset;
+                    $expiresAt = (int) ($saved['expires_at'] ?? 0);
+                } else {
+                    $checkpoint->delete();
                 }
-                $end = $offset + $len - 1;
-                $ok = false;
-                $lastStatus = 0;
-                for ($attempt = 0; $attempt < 3; $attempt++) {
-                    $r = $this->http('PUT', $uploadUrl, [
-                        'Content-Length: ' . $len,
-                        'Content-Range: bytes ' . $offset . '-' . $end . '/' . $size,
-                        'Expect:',
-                    ], $data);
-                    $lastStatus = $r['status'];
-                    if (in_array($lastStatus, [200, 201, 202], true)) {
-                        $ok = true;
-                        break;
-                    }
-                    if ($lastStatus < 500 || $lastStatus > 504) {
-                        break;
-                    }
-                }
-                if (!$ok) {
-                    throw new \RuntimeException('onedrive upload chunk failed, status: ' . $lastStatus);
-                }
-                $offset += $len;
             }
-        } finally {
-            fclose($fh);
+            try {
+                if (!$resumed) {
+                    $url = $this->getMetaUrl(false, $remote) . '/createUploadSession';
+                    $res = $this->request($url, 'POST', ['item' => $this->metadataBody($mtime)]);
+                    $uploadUrl = trim((string) ($res['uploadUrl'] ?? ''));
+                    if ($uploadUrl === '') {
+                        throw new \RuntimeException('failed to get upload URL from response');
+                    }
+                    $expiresAt = UploadCheckpoint::parseExpiresAt($res['expirationDateTime'] ?? 0);
+                    $offset = 0;
+                    $checkpoint->save([
+                        'upload_url' => $uploadUrl,
+                        'expires_at' => $expiresAt,
+                        'offset' => 0,
+                        'file_size' => $size,
+                        'done_parts' => [],
+                    ]);
+                }
+                $fh = @fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
+                }
+                try {
+                    while ($offset < $size) {
+                        $len = min($chunk, $size - $offset);
+                        fseek($fh, $offset);
+                        $data = fread($fh, $len);
+                        if ($data === false || strlen($data) !== $len) {
+                            throw new \RuntimeException('failed to read upload chunk');
+                        }
+                        $end = $offset + $len - 1;
+                        $ok = false;
+                        $lastStatus = 0;
+                        for ($chunkAttempt = 0; $chunkAttempt < 3; $chunkAttempt++) {
+                            $r = $this->http('PUT', $uploadUrl, [
+                                'Content-Length: ' . $len,
+                                'Content-Range: bytes ' . $offset . '-' . $end . '/' . $size,
+                                'Expect:',
+                            ], $data);
+                            $lastStatus = $r['status'];
+                            if (in_array($lastStatus, [200, 201, 202], true)) {
+                                $ok = true;
+                                break;
+                            }
+                            if ($lastStatus < 500 || $lastStatus > 504) {
+                                break;
+                            }
+                        }
+                        if (!$ok) {
+                            throw new \RuntimeException('onedrive upload chunk failed, status: ' . $lastStatus);
+                        }
+                        $offset += $len;
+                        if ($offset >= $size) {
+                            $checkpoint->delete();
+                            break;
+                        }
+                        $checkpoint->save([
+                            'upload_url' => $uploadUrl,
+                            'expires_at' => $expiresAt,
+                            'offset' => $offset,
+                            'file_size' => $size,
+                            'done_parts' => [],
+                        ]);
+                    }
+                } finally {
+                    fclose($fh);
+                }
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt === 1) {
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
+            }
         }
+        throw new \RuntimeException('onedrive upload failed');
     }
 
     public function details(): ?array

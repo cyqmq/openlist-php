@@ -80,7 +80,7 @@ final class MediaService
         foreach ($this->pdo->query('PRAGMA table_info("' . $p . 'media_items")')->fetchAll() as $ci) {
             $cols[(string) $ci['name']] = true;
         }
-        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0', 'poster' => "TEXT DEFAULT ''", 'artist' => "TEXT DEFAULT ''", 'album' => "TEXT DEFAULT ''", 'album_artist' => "TEXT DEFAULT ''", 'cover' => "TEXT DEFAULT ''", 'release_date' => "TEXT DEFAULT ''", 'genre' => "TEXT DEFAULT ''", 'plot' => "TEXT DEFAULT ''"] as $col => $decl) {
+        foreach (['description' => "TEXT DEFAULT ''", 'year' => 'INTEGER DEFAULT 0', 'rating' => 'REAL DEFAULT 0', 'poster' => "TEXT DEFAULT ''", 'artist' => "TEXT DEFAULT ''", 'album' => "TEXT DEFAULT ''", 'album_artist' => "TEXT DEFAULT ''", 'cover' => "TEXT DEFAULT ''", 'release_date' => "TEXT DEFAULT ''", 'genre' => "TEXT DEFAULT ''", 'plot' => "TEXT DEFAULT ''", 'series_name' => "TEXT DEFAULT ''", 'season_number' => 'INTEGER DEFAULT 0', 'episode_number' => 'INTEGER DEFAULT 0', 'episode_title' => "TEXT DEFAULT ''"] as $col => $decl) {
             if (!isset($cols[$col])) {
                 try {
                     $this->pdo->exec('ALTER TABLE "' . $p . 'media_items" ADD COLUMN "' . $col . '" ' . $decl);
@@ -158,6 +158,10 @@ final class MediaService
             'release_date' => (string) ($r['release_date'] ?? ''),
             'genre' => (string) ($r['genre'] ?? ''),
             'plot' => (string) ($r['plot'] ?? ''),
+            'series_name' => (string) ($r['series_name'] ?? ''),
+            'season_number' => (int) ($r['season_number'] ?? 0),
+            'episode_number' => (int) ($r['episode_number'] ?? 0),
+            'episode_title' => (string) ($r['episode_title'] ?? ''),
             'full_path' => (string) $r['full_path'],
             'folder_path' => (string) $r['folder_path'],
             'modified' => Util::rfc3339((int) ($r['modified'] ?? 0)),
@@ -294,12 +298,62 @@ final class MediaService
                 }
             };
             $walk((string) $sp['path']);
+            ksort($found);
             $now = time();
-            $upsert = $this->pdo->prepare('INSERT INTO "' . $this->p . 'media_items" ("media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,0,?,?,?,?,?,?)
-                ON CONFLICT("full_path") DO UPDATE SET "media_type"=excluded."media_type","scan_path_id"=excluded."scan_path_id","file_name"=excluded."file_name","file_size"=excluded."file_size","mime_type"=excluded."mime_type","title"=excluded."title","folder_path"=excluded."folder_path","modified"=excluded."modified","updated_at"=excluded."updated_at"');
+            $typeTag = (string) ($sp['type_tag'] ?? '');
+            $tvTag = self::isTvTypeTag($typeTag);
+            $fallbackSeries = trim((string) ($sp['name'] ?? ''));
+            if ($fallbackSeries === '') {
+                $fallbackSeries = Path::base((string) $sp['path']);
+            }
+            $rootPath = rtrim((string) $sp['path'], '/');
+            if ($rootPath === '') {
+                $rootPath = '/';
+            }
+            $metaByPath = [];
+            if ($type === 'video') {
+                foreach ($found as $full => $f) {
+                    $rel = str_starts_with((string) $full, $rootPath . '/')
+                        ? substr((string) $full, strlen($rootPath) + 1)
+                        : (string) $f['name'];
+                    $metaByPath[$full] = self::inferEpisode($rel, (string) $f['name'], $typeTag, $fallbackSeries);
+                }
+                if ($tvTag) {
+                    // Explicitly tagged TV libraries treat every video as an episode.
+                    // Files without an episode marker get sequential numbers per series/season.
+                    $used = [];
+                    foreach ($metaByPath as $meta) {
+                        if ($meta['episode_number'] > 0) {
+                            $used[$meta['series_name'] . "\x1f" . $meta['season_number']][$meta['episode_number']] = true;
+                        }
+                    }
+                    foreach ($metaByPath as &$meta) {
+                        if ($meta['series_name'] === '') {
+                            $meta['series_name'] = $fallbackSeries;
+                        }
+                        if ($meta['season_number'] <= 0) {
+                            $meta['season_number'] = 1;
+                        }
+                        if ($meta['episode_number'] <= 0) {
+                            $key = $meta['series_name'] . "\x1f" . $meta['season_number'];
+                            $n = 1;
+                            while (isset($used[$key][$n])) {
+                                $n++;
+                            }
+                            $used[$key][$n] = true;
+                            $meta['episode_number'] = $n;
+                        }
+                    }
+                    unset($meta);
+                }
+            }
+            $upsert = $this->pdo->prepare('INSERT INTO "' . $this->p . 'media_items" ("media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","series_name","season_number","episode_number","episode_title","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT("full_path") DO UPDATE SET "media_type"=excluded."media_type","scan_path_id"=excluded."scan_path_id","file_name"=excluded."file_name","file_size"=excluded."file_size","mime_type"=excluded."mime_type","title"=excluded."title","series_name"=excluded."series_name","season_number"=excluded."season_number","episode_number"=excluded."episode_number","episode_title"=excluded."episode_title","folder_path"=excluded."folder_path","modified"=excluded."modified","updated_at"=excluded."updated_at"');
             foreach ($found as $full => $f) {
-                $title = (string) preg_replace('/\.[^.]+$/', '', $f['name']);
-                $upsert->execute([$type, $id, $f['name'], $f['size'], StaticController::mimeType($f['name']), $title, $full, Path::dir($full), $f['modified'], $now, $now]);
+                $stem = (string) preg_replace('/\.[^.]+$/', '', $f['name']);
+                $meta = $metaByPath[$full] ?? ['series_name' => '', 'season_number' => 0, 'episode_number' => 0, 'episode_title' => ''];
+                $title = ($meta['episode_number'] > 0 && $meta['episode_title'] !== '') ? $meta['episode_title'] : $stem;
+                $upsert->execute([$type, $id, $f['name'], $f['size'], StaticController::mimeType($f['name']), $title, $meta['series_name'], $meta['season_number'], $meta['episode_number'], $meta['episode_title'], $full, Path::dir($full), $f['modified'], $now, $now]);
             }
             // Remove items under this scan path that no longer exist.
             $existing = $this->pdo->prepare('SELECT "id","full_path" FROM "' . $this->p . 'media_items" WHERE "scan_path_id" = ?');
@@ -314,6 +368,168 @@ final class MediaService
             $totalScanned += count($found);
         }
         return ['total' => $this->countItems(null), 'paths' => count($paths), 'scanned' => $totalScanned];
+    }
+
+    /** True when a scan path's type_tag marks the library as TV/series. */
+    public static function isTvTypeTag(string $tag): bool
+    {
+        if (trim($tag) === '') {
+            return false;
+        }
+        $tokens = preg_split('/[^a-z0-9]+/', strtolower($tag)) ?: [];
+        foreach ($tokens as $tok) {
+            if (in_array($tok, ['tv', 'series', 'tvshow', 'tvshows', 'anime'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function seasonFromSegment(string $seg): ?int
+    {
+        $seg = trim($seg);
+        if ($seg === '') {
+            return null;
+        }
+        if (preg_match('/^(?:season|series|s)[ ._-]*(\d{1,3})$/i', $seg, $m)) {
+            return (int) $m[1];
+        }
+        if (preg_match('/第\s*([0-9]+|[零〇一二两三四五六七八九十]+)\s*季/u', $seg, $m)) {
+            $n = self::cnNumberToInt((string) $m[1]);
+            return $n > 0 ? $n : null;
+        }
+        return null;
+    }
+
+    private static function cnNumberToInt(string $s): int
+    {
+        $s = trim($s);
+        if ($s === '') {
+            return 0;
+        }
+        if (ctype_digit($s)) {
+            return (int) $s;
+        }
+        $digits = ['零' => 0, '〇' => 0, '一' => 1, '二' => 2, '两' => 2, '三' => 3, '四' => 4, '五' => 5, '六' => 6, '七' => 7, '八' => 8, '九' => 9];
+        if ($s === '十') {
+            return 10;
+        }
+        if (str_contains($s, '十')) {
+            [$a, $b] = explode('十', $s, 2);
+            $tens = $a === '' ? 1 : ($digits[$a] ?? 0);
+            $ones = $b === '' ? 0 : ($digits[$b] ?? 0);
+            return $tens * 10 + $ones;
+        }
+        return $digits[$s] ?? 0;
+    }
+
+    /**
+     * Infer TV episode metadata from a file path relative to the scan root.
+     * Recognises S01E02 / s1e2, 1x02, Season 1 + Episode 2, 第1季/第1集 and
+     * My Show - S01E02 - Title names. Without a marker, only a TV-tagged scan
+     * path yields a (zero-numbered) episode so the scanner can number it.
+     *
+     * @return array{series_name:string,season_number:int,episode_number:int,episode_title:string}
+     */
+    public static function inferEpisode(string $relativePath, string $fileName, string $typeTag = '', string $fallbackSeries = ''): array
+    {
+        $empty = ['series_name' => '', 'season_number' => 0, 'episode_number' => 0, 'episode_title' => ''];
+        $tvTag = self::isTvTypeTag($typeTag);
+        $rel = ltrim(str_replace('\\', '/', $relativePath), '/');
+        if ($rel === '') {
+            $rel = $fileName;
+        }
+        $segments = array_values(array_filter(explode('/', $rel), static fn (string $s): bool => $s !== ''));
+        if ($segments !== []) {
+            array_pop($segments); // drop the file name
+        }
+        $dirs = $segments;
+        $stem = (string) preg_replace('/\.[^.]+$/', '', $fileName);
+
+        $folderSeason = 0;
+        $seasonDirIndex = -1;
+        foreach ($dirs as $i => $d) {
+            $season = self::seasonFromSegment($d);
+            if ($season !== null) {
+                $folderSeason = $season;
+                $seasonDirIndex = $i;
+            }
+        }
+        $seriesDir = '';
+        if ($seasonDirIndex > 0) {
+            $seriesDir = trim($dirs[$seasonDirIndex - 1]);
+        } elseif ($dirs !== []) {
+            $seriesDir = trim($dirs[count($dirs) - 1]);
+        }
+        if ($seriesDir === '') {
+            $seriesDir = trim($fallbackSeries);
+        }
+
+        $season = 0;
+        $episode = 0;
+        $title = '';
+        $prefix = '';
+        if (preg_match('/(?<![A-Za-z0-9])[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})(?![0-9])/', $stem, $m, PREG_OFFSET_CAPTURE)) {
+            $full = (string) $m[0][0];
+            $start = (int) $m[0][1];
+            $season = (int) $m[1][0];
+            $episode = (int) $m[2][0];
+            $prefix = substr($stem, 0, $start);
+            $title = substr($stem, $start + strlen($full));
+        } elseif (preg_match('/(?<![A-Za-z0-9])(\d{1,2})[xX](\d{1,3})(?![0-9])/', $stem, $m, PREG_OFFSET_CAPTURE)) {
+            $full = (string) $m[0][0];
+            $start = (int) $m[0][1];
+            $season = (int) $m[1][0];
+            $episode = (int) $m[2][0];
+            $prefix = substr($stem, 0, $start);
+            $title = substr($stem, $start + strlen($full));
+        } else {
+            $fileSeason = self::seasonFromSegment($stem);
+            if (preg_match('/第\s*([0-9]+|[零〇一二两三四五六七八九十]+)\s*[集话話]/u', $stem, $m, PREG_OFFSET_CAPTURE)) {
+                $episode = self::cnNumberToInt((string) $m[1][0]);
+                $prefix = substr($stem, 0, (int) $m[0][1]);
+                $title = substr($stem, (int) $m[0][1] + strlen((string) $m[0][0]));
+            } elseif (preg_match('/(?:^|[^A-Za-z0-9])episode[ ._-]*(\d{1,3})(?![0-9])/i', $stem, $m, PREG_OFFSET_CAPTURE)) {
+                $episode = (int) $m[1][0];
+                $prefix = substr($stem, 0, (int) $m[0][1]);
+                $title = substr($stem, (int) $m[0][1] + strlen((string) $m[0][0]));
+            } elseif (preg_match('/(?:^|[^A-Za-z0-9])ep[ ._-]*(\d{1,3})(?![0-9])/i', $stem, $m, PREG_OFFSET_CAPTURE)) {
+                $episode = (int) $m[1][0];
+                $prefix = substr($stem, 0, (int) $m[0][1]);
+                $title = substr($stem, (int) $m[0][1] + strlen((string) $m[0][0]));
+            }
+            if ($episode > 0) {
+                $season = $fileSeason !== null ? $fileSeason : ($folderSeason > 0 ? $folderSeason : 1);
+            }
+        }
+
+        if ($episode <= 0) {
+            if (!$tvTag) {
+                return $empty;
+            }
+            return [
+                'series_name' => $seriesDir !== '' ? $seriesDir : trim($fallbackSeries),
+                'season_number' => $folderSeason > 0 ? $folderSeason : 1,
+                'episode_number' => 0,
+                'episode_title' => '',
+            ];
+        }
+
+        $prefixClean = trim((string) preg_replace('/^[\s._-]+|[\s._-]+$/u', '', $prefix));
+        $titleClean = trim((string) preg_replace('/^[\s._-]+|[\s._-]+$/u', '', $title));
+        $seriesName = $prefixClean !== '' ? $prefixClean : $seriesDir;
+        if ($seriesName === '') {
+            $seriesName = trim($fallbackSeries);
+        }
+        if ($seriesName === '') {
+            $seriesName = 'Unknown Series';
+        }
+        return [
+            'series_name' => $seriesName,
+            'season_number' => max(0, $season),
+            'episode_number' => $episode,
+            'episode_title' => $titleClean,
+        ];
     }
 
     public function countItems(?string $mediaType): int
@@ -368,6 +584,146 @@ final class MediaService
         return ['content' => array_map(fn (array $r): array => $this->formatItem($r), $st->fetchAll()), 'total' => $total];
     }
 
+    /**
+     * All visible (non-hidden by default) media items without paging.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function allItems(?string $mediaType = null, int $scanPathId = 0, bool $includeHidden = false, string $folderPath = ''): array
+    {
+        $where = [];
+        $params = [];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        if ($mediaType !== null && $mediaType !== '') {
+            $where[] = '"media_type" = ?';
+            $params[] = $mediaType;
+        }
+        if ($scanPathId > 0) {
+            $where[] = '"scan_path_id" = ?';
+            $params[] = $scanPathId;
+        }
+        if ($folderPath !== '') {
+            $where[] = '"folder_path" = ?';
+            $params[] = $folderPath;
+        }
+        $w = $where === [] ? '' : ' WHERE ' . implode(' AND ', $where);
+        $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_items"' . $w . ' ORDER BY "title" COLLATE NOCASE ASC, "id" ASC');
+        $st->execute($params);
+        return array_map(fn (array $r): array => $this->formatItem($r), $st->fetchAll());
+    }
+
+    /**
+     * Episodes (video items carrying TV metadata), ordered by series/season/episode.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function episodes(?string $seriesName = null, ?int $season = null, bool $includeHidden = false): array
+    {
+        $where = ['"media_type" = \'video\'', '"episode_number" > 0', 'TRIM("series_name") <> \'\''];
+        $params = [];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        if ($seriesName !== null) {
+            $where[] = 'TRIM("series_name") = ?';
+            $params[] = trim($seriesName);
+        }
+        if ($season !== null) {
+            $where[] = '"season_number" = ?';
+            $params[] = (int) $season;
+        }
+        $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_items" WHERE ' . implode(' AND ', $where)
+            . ' ORDER BY TRIM("series_name") COLLATE NOCASE ASC, "season_number" ASC, "episode_number" ASC, "file_name" ASC, "id" ASC');
+        $st->execute($params);
+        return array_map(fn (array $r): array => $this->formatItem($r), $st->fetchAll());
+    }
+
+    /**
+     * Aggregate TV series from episode rows.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function seriesList(bool $includeHidden = false): array
+    {
+        $where = ['"media_type" = \'video\'', '"episode_number" > 0', 'TRIM("series_name") <> \'\''];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        $sql = 'SELECT TRIM("series_name") AS series_name, COUNT(*) AS episode_count, COUNT(DISTINCT "season_number") AS season_count,'
+            . ' MAX("cover") AS cover, MAX("poster") AS poster, MAX("year") AS year, MAX("rating") AS rating,'
+            . ' MAX("plot") AS plot, MAX("description") AS description, MAX("genre") AS genre,'
+            . ' MAX("scan_path_id") AS scan_path_id, MIN("created_at") AS created_at, MAX("updated_at") AS updated_at'
+            . ' FROM "' . $this->p . 'media_items" WHERE ' . implode(' AND ', $where)
+            . ' GROUP BY TRIM("series_name") ORDER BY TRIM("series_name") COLLATE NOCASE ASC, TRIM("series_name") ASC';
+        $out = [];
+        foreach ($this->pdo->query($sql)->fetchAll() as $r) {
+            $cover = trim((string) ($r['cover'] ?? ''));
+            if ($cover === '') {
+                $cover = trim((string) ($r['poster'] ?? ''));
+            }
+            $plot = trim((string) ($r['plot'] ?? ''));
+            if ($plot === '') {
+                $plot = trim((string) ($r['description'] ?? ''));
+            }
+            $out[] = [
+                'series_name' => (string) $r['series_name'],
+                'episode_count' => (int) ($r['episode_count'] ?? 0),
+                'season_count' => (int) ($r['season_count'] ?? 0),
+                'cover' => $cover,
+                'year' => (int) ($r['year'] ?? 0),
+                'rating' => (float) ($r['rating'] ?? 0),
+                'plot' => $plot,
+                'genre' => (string) ($r['genre'] ?? ''),
+                'scan_path_id' => (int) ($r['scan_path_id'] ?? 0),
+                'created_at' => !empty($r['created_at']) ? Util::rfc3339((int) $r['created_at']) : null,
+                'updated_at' => !empty($r['updated_at']) ? Util::rfc3339((int) $r['updated_at']) : null,
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Aggregate seasons for a series from episode rows.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function seasonList(string $seriesName, bool $includeHidden = false): array
+    {
+        $where = ['"media_type" = \'video\'', '"episode_number" > 0', 'TRIM("series_name") = ?'];
+        $params = [trim($seriesName)];
+        if (!$includeHidden) {
+            $where[] = '"hidden" = 0';
+        }
+        $sql = 'SELECT "season_number", COUNT(*) AS episode_count, MAX("cover") AS cover, MAX("poster") AS poster,'
+            . ' MAX("year") AS year, MAX("plot") AS plot, MAX("description") AS description, MIN("created_at") AS created_at'
+            . ' FROM "' . $this->p . 'media_items" WHERE ' . implode(' AND ', $where)
+            . ' GROUP BY "season_number" ORDER BY "season_number" ASC';
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        $out = [];
+        foreach ($st->fetchAll() as $r) {
+            $cover = trim((string) ($r['cover'] ?? ''));
+            if ($cover === '') {
+                $cover = trim((string) ($r['poster'] ?? ''));
+            }
+            $plot = trim((string) ($r['plot'] ?? ''));
+            if ($plot === '') {
+                $plot = trim((string) ($r['description'] ?? ''));
+            }
+            $out[] = [
+                'season_number' => (int) ($r['season_number'] ?? 0),
+                'episode_count' => (int) ($r['episode_count'] ?? 0),
+                'cover' => $cover,
+                'year' => (int) ($r['year'] ?? 0),
+                'plot' => $plot,
+                'created_at' => !empty($r['created_at']) ? Util::rfc3339((int) $r['created_at']) : null,
+            ];
+        }
+        return $out;
+    }
+
     public function item(int $id): ?array
     {
         $st = $this->pdo->prepare('SELECT * FROM "' . $this->p . 'media_items" WHERE "id" = ?');
@@ -387,6 +743,7 @@ final class MediaService
             'hidden' => null, 'title' => 'scraped_name', 'description' => null, 'year' => null, 'rating' => null,
             'poster' => null, 'artist' => null, 'album' => null, 'album_artist' => null, 'cover' => null,
             'release_date' => null, 'genre' => null, 'plot' => null,
+            'series_name' => null, 'season_number' => null, 'episode_number' => null, 'episode_title' => null,
         ];
         foreach ($fields as $col => $alias) {
             $key = null;
@@ -401,6 +758,8 @@ final class MediaService
             $sets[] = '"' . $col . '" = ?';
             if ($col === 'hidden') {
                 $params[] = !empty($d[$key]) ? 1 : 0;
+            } elseif (in_array($col, ['season_number', 'episode_number'], true)) {
+                $params[] = (int) $d[$key];
             } elseif (in_array($col, ['year', 'rating'], true)) {
                 $params[] = $d[$key];
             } else {
@@ -612,7 +971,7 @@ final class MediaService
                     !empty($p['updated_at']) ? (int) strtotime((string) $p['updated_at']) : time(),
                 ]);
             }
-            $is = $this->pdo->prepare('INSERT OR REPLACE INTO "' . $this->p . 'media_items" ("id","media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","description","year","rating","poster","artist","album","album_artist","cover","release_date","genre","plot","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+            $is = $this->pdo->prepare('INSERT OR REPLACE INTO "' . $this->p . 'media_items" ("id","media_type","scan_path_id","file_name","file_size","mime_type","hidden","title","description","year","rating","poster","artist","album","album_artist","cover","release_date","genre","plot","series_name","season_number","episode_number","episode_title","full_path","folder_path","modified","created_at","updated_at") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
             foreach ($items as $it) {
                 if (!is_array($it) || empty($it['full_path'])) {
                     continue;
@@ -625,6 +984,8 @@ final class MediaService
                     (float) ($it['rating'] ?? 0), (string) ($it['poster'] ?? ''), (string) ($it['artist'] ?? ''),
                     (string) ($it['album'] ?? ''), (string) ($it['album_artist'] ?? ''), (string) ($it['cover'] ?? ''),
                     (string) ($it['release_date'] ?? ''), (string) ($it['genre'] ?? ''), (string) ($it['plot'] ?? ''),
+                    (string) ($it['series_name'] ?? ''), (int) ($it['season_number'] ?? 0),
+                    (int) ($it['episode_number'] ?? 0), (string) ($it['episode_title'] ?? ''),
                     (string) $it['full_path'], (string) ($it['folder_path'] ?? Path::dir((string) $it['full_path'])),
                     !empty($it['modified']) ? (int) strtotime((string) $it['modified']) : time(),
                     !empty($it['created_at']) ? (int) strtotime((string) $it['created_at']) : time(),
@@ -721,7 +1082,7 @@ final class MediaService
     {
         $items = $this->items($mediaType !== null && $mediaType !== '' ? $mediaType : null, 1, 200, '', $scanPathId, '', true)['content'];
         $scraped = 0;
-        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "poster" = ?, "artist" = ?, "album" = ?, "cover" = ?, "release_date" = ?, "genre" = ?, "updated_at" = ? WHERE "id" = ?');
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = ?, "year" = ?, "rating" = ?, "poster" = ?, "artist" = ?, "album" = ?, "album_artist" = ?, "cover" = ?, "release_date" = ?, "genre" = ?, "series_name" = ?, "season_number" = ?, "episode_number" = ?, "episode_title" = ?, "updated_at" = ? WHERE "id" = ?');
         $tmdbKey = trim($this->app->settings->get('media_tmdb_key', ''));
         $thumbMode = $this->thumbMode();
         $thumbPath = $this->thumbPath();
@@ -732,11 +1093,18 @@ final class MediaService
             $title = $desc = $poster = '';
             $year = 0;
             $rating = 0.0;
-            $artist = $album = '';
+            $artist = $album = $albumArtist = '';
+            $seriesName = (string) ($item['series_name'] ?? '');
+            $seasonNumber = (int) ($item['season_number'] ?? 0);
+            $episodeNumber = (int) ($item['episode_number'] ?? 0);
+            $episodeTitle = (string) ($item['episode_title'] ?? '');
             $releaseDate = $genre = '';
             $prevCover = (string) ($item['cover'] ?? '');
             $cover = $prevCover;
             $scrapedAny = false;
+            $nfoShow = '';
+            $nfoSeason = '';
+            $nfoEpisode = '';
             if ($raw !== null && trim($raw) !== '') {
                 $prev = libxml_use_internal_errors(true);
                 $dom = new \DOMDocument();
@@ -759,7 +1127,27 @@ final class MediaService
                     if ($rt !== '' && is_numeric($rt)) {
                         $rating = (float) $rt;
                     }
-                    $scrapedAny = ($title !== '' || $desc !== '' || $year > 0 || $rating > 0.0);
+                    $nfoShow = $get('showtitle');
+                    $nfoSeason = $get('season');
+                    $nfoEpisode = $get('episode');
+                    $nfoIsEpisode = $nfoShow !== ''
+                        || ($nfoSeason !== '' && is_numeric($nfoSeason))
+                        || ($nfoEpisode !== '' && is_numeric($nfoEpisode));
+                    if ($nfoIsEpisode) {
+                        if ($nfoShow !== '') {
+                            $seriesName = $nfoShow;
+                        }
+                        if ($nfoSeason !== '' && is_numeric($nfoSeason)) {
+                            $seasonNumber = (int) $nfoSeason;
+                        }
+                        if ($nfoEpisode !== '' && is_numeric($nfoEpisode)) {
+                            $episodeNumber = (int) $nfoEpisode;
+                        }
+                        if ($title !== '') {
+                            $episodeTitle = $title;
+                        }
+                    }
+                    $scrapedAny = ($title !== '' || $desc !== '' || $year > 0 || $rating > 0.0 || $nfoIsEpisode);
                 }
             }
             if (!$scrapedAny && ($item['media_type'] ?? '') === 'music' && $raw === null) {
@@ -768,6 +1156,7 @@ final class MediaService
                     $title = $tags['title'];
                     $artist = $tags['artist'];
                     $album = $tags['album'];
+                    $albumArtist = $tags['album_artist'] !== '' ? $tags['album_artist'] : $tags['artist'];
                     if ($title === '') {
                         $title = (string) $item['title'];
                     }
@@ -860,7 +1249,8 @@ final class MediaService
             }
             $releaseOut = $releaseDate !== '' ? $releaseDate : (string) ($item['release_date'] ?? '');
             $genreOut = $genre !== '' ? $genre : (string) ($item['genre'] ?? '');
-            $upd->execute([$title, $desc, $year, $rating, $poster, $artist, $album, $cover, $releaseOut, $genreOut, time(), (int) $item['id']]);
+            $albumArtistOut = $albumArtist !== '' ? $albumArtist : (string) ($item['album_artist'] ?? '');
+            $upd->execute([$title, $desc, $year, $rating, $poster, $artist, $album, $albumArtistOut, $cover, $releaseOut, $genreOut, $seriesName, $seasonNumber, $episodeNumber, $episodeTitle, time(), (int) $item['id']]);
             $scraped++;
         }
         $res = ['total' => count($items), 'scraped' => $scraped];
@@ -879,9 +1269,9 @@ final class MediaService
     }
 
     /**
-     * Read ID3v2.3/2.4 text frames (TIT2/TPE1/TALB) from an audio file.
+     * Read ID3v2.3/2.4 text frames (TIT2/TPE1/TALB/TPE2) from an audio file.
      *
-     * @return array{title:string,artist:string,album:string}|null
+     * @return array{title:string,artist:string,album:string,album_artist:string}|null
      */
     private function readId3Tags(string $path): ?array
     {
@@ -896,8 +1286,8 @@ final class MediaService
         $size = ((ord($data[6]) & 0x7F) << 21) | ((ord($data[7]) & 0x7F) << 14) | ((ord($data[8]) & 0x7F) << 7) | (ord($data[9]) & 0x7F);
         $end = min(strlen($data), 10 + $size);
         $pos = 10;
-        $tags = ['title' => '', 'artist' => '', 'album' => ''];
-        $wanted = ['TIT2' => 'title', 'TPE1' => 'artist', 'TALB' => 'album'];
+        $tags = ['title' => '', 'artist' => '', 'album' => '', 'album_artist' => ''];
+        $wanted = ['TIT2' => 'title', 'TPE1' => 'artist', 'TALB' => 'album', 'TPE2' => 'album_artist'];
         while ($pos + 10 <= $end) {
             $id = substr($data, $pos, 4);
             if ($id === "\0\0\0\0") {
@@ -923,7 +1313,7 @@ final class MediaService
             }
             $pos += $len;
         }
-        return ($tags['title'] !== '' || $tags['artist'] !== '' || $tags['album'] !== '') ? $tags : null;
+        return ($tags['title'] !== '' || $tags['artist'] !== '' || $tags['album'] !== '' || $tags['album_artist'] !== '') ? $tags : null;
     }
 
     /**
@@ -1126,15 +1516,17 @@ final class MediaService
     {
         $type = $mediaType !== null && $mediaType !== '' ? $mediaType : null;
         if ($type === null) {
-            $rows = $this->pdo->query('SELECT "id","file_name" FROM "' . $this->p . 'media_items"')->fetchAll();
+            $rows = $this->pdo->query('SELECT "id","file_name","episode_title" FROM "' . $this->p . 'media_items"')->fetchAll();
         } else {
-            $st = $this->pdo->prepare('SELECT "id","file_name" FROM "' . $this->p . 'media_items" WHERE "media_type" = ?');
+            $st = $this->pdo->prepare('SELECT "id","file_name","episode_title" FROM "' . $this->p . 'media_items" WHERE "media_type" = ?');
             $st->execute([$type]);
             $rows = $st->fetchAll();
         }
-        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = \'\', "year" = 0, "rating" = 0, "poster" = \'\', "artist" = \'\', "album" = \'\', "updated_at" = ? WHERE "id" = ?');
+        $upd = $this->pdo->prepare('UPDATE "' . $this->p . 'media_items" SET "title" = ?, "description" = \'\', "year" = 0, "rating" = 0, "poster" = \'\', "artist" = \'\', "album" = \'\', "album_artist" = \'\', "updated_at" = ? WHERE "id" = ?');
         foreach ($rows as $r) {
-            $upd->execute([(string) preg_replace('/\.[^.]+$/', '', (string) $r['file_name']), time(), (int) $r['id']]);
+            $epTitle = trim((string) ($r['episode_title'] ?? ''));
+            $title = $epTitle !== '' ? $epTitle : (string) preg_replace('/\.[^.]+$/', '', (string) $r['file_name']);
+            $upd->execute([$title, time(), (int) $r['id']]);
         }
     }
 

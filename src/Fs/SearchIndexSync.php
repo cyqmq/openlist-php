@@ -74,8 +74,8 @@ final class SearchIndexSync
                 return false;
             }
         }
-        $backend = $this->settings->get('search_index', 'none');
-        if ($backend === 'meilisearch') {
+        $resolved = IndexBackend::resolve($this->config, $this->settings);
+        if ($resolved['backend'] !== IndexBackend::SQLITE) {
             return true;
         }
         $pdo = $this->store->pdo();
@@ -107,10 +107,11 @@ final class SearchIndexSync
         $this->busy = true;
         try {
             $maxDepth = max(1, $this->settings->getInt('max_index_depth', 20));
-            if ($this->settings->get('search_index', 'none') === 'meilisearch') {
-                $ms = new MeilisearchService($this->config);
-                $ms->ensureIndex();
-                $this->syncMeiliOne($ms, $parent, $recursive, 0, $maxDepth);
+            $resolved = IndexBackend::resolve($this->config, $this->settings);
+            $service = IndexBackend::createService($this->config, $resolved);
+            if ($service !== null) {
+                $service->ensureIndex();
+                $this->syncExternalOne($service, $parent, $recursive, 0, $maxDepth);
             } else {
                 $this->syncOne($parent, $recursive, 0, $maxDepth);
             }
@@ -121,7 +122,7 @@ final class SearchIndexSync
         }
     }
 
-    private function syncMeiliOne(MeilisearchService $ms, string $parent, bool $recursive, int $depth, int $maxDepth): void
+    private function syncExternalOne(MeilisearchService|ElasticsearchService $ms, string $parent, bool $recursive, int $depth, int $maxDepth): void
     {
         if ($this->isIgnored($parent)) {
             return;
@@ -173,7 +174,7 @@ final class SearchIndexSync
         if ($recursive && $depth + 1 < $maxDepth) {
             foreach ($now as $name => $obj) {
                 if ($obj->isDir) {
-                    $this->syncMeiliOne($ms, Path::join($parent, (string) $name), true, $depth + 1, $maxDepth);
+                    $this->syncExternalOne($ms, Path::join($parent, (string) $name), true, $depth + 1, $maxDepth);
                 }
             }
         }

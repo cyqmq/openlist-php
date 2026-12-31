@@ -11,10 +11,11 @@
 | `OPENLIST_BASE_PATH` | 反向代理子路径，例如 `/openlist`；未设置时从 `config.json` 的 `site_url` 路径部分推导（PHP 版专用） |
 | `OPENLIST_SITE_URL` / `OPENLIST_CDN` / `OPENLIST_FORCE` | 覆盖 `site_url`、`cdn`、`force` |
 | `OPENLIST_JWT_SECRET` / `OPENLIST_TOKEN_EXPIRES_IN` | 覆盖 JWT 密钥与 token 有效小时数 |
-| `OPENLIST_DB_TYPE` / `_HOST` / `_PORT` / `_USER` / `_PASS` / `_NAME` / `_FILE` / `_TABLE_PREFIX` / `_SSL_MODE` / `_DSN` | 覆盖 `database.*`（PHP 版仍只实际使用 SQLite 的 `db_file`/`table_prefix`） |
+| `OPENLIST_DB_TYPE` / `_HOST` / `_PORT` / `_USER` / `_PASS` / `_NAME` / `_FILE` / `_TABLE_PREFIX` / `_SSL_MODE` / `_DSN` | 覆盖 `database.*`；`type` 支持 `sqlite3`（默认）、`mysql`/`mariadb`、`postgres`/`postgresql`。MySQL/PostgreSQL 需启用 `pdo_mysql`/`pdo_pgsql`，通过 `SqlCompatPdo` 兼容层转换 SQLite 风格 SQL；当前环境无真实 MySQL/PostgreSQL 服务，未做真实数据库联调 |
 | `OPENLIST_MEILISEARCH_HOST` / `_API_KEY` / `_INDEX` | 覆盖 `meilisearch.*`；`search_index=meilisearch` 时作为 Meilisearch 后端连接配置 |
+| `OPENLIST_BLEVE_DIR` | 覆盖 `bleve_dir`；`search_index=bleve` 时可配合 `config.json` 的 `bleve.engine/endpoint/index/api_key/username/password` 使用外部搜索适配（见下） |
 | `OPENLIST_SCHEME_ADDR` / `_HTTP_PORT` / `_HTTPS_PORT` / `_FORCE_HTTPS` / `_CERT_FILE` / `_KEY_FILE` / `_UNIX_FILE` / `_UNIX_FILE_PERM` / `_ENABLE_H2C` / `_ENABLE_H3` | 覆盖 `scheme.*`（PHP 版内置服务器实际只使用端口/HTTPS 推导，其余保存兼容） |
-| `OPENLIST_TEMP_DIR` / `OPENLIST_BLEVE_DIR` | 覆盖 `temp_dir`、`bleve_dir` |
+| `OPENLIST_TEMP_DIR` | 覆盖 `temp_dir` |
 | `OPENLIST_LOG_ENABLE` / `_NAME` / `_MAX_SIZE` / `_MAX_BACKUPS` / `_MAX_AGE` / `_COMPRESS` / `_FILTER_ENABLE` | 覆盖 `log.*`（见下方日志配置） |
 | `OPENLIST_TASKS_<TASK>_WORKERS` / `_MAX_RETRY` / `_TASK_PERSISTANT` | 覆盖 `tasks.download/transfer/upload/copy/move/decompress/decompress_upload.*`；另有 `OPENLIST_TASKS_ALLOW_RETRY_CANCELED` |
 | `OPENLIST_CORS_ALLOW_ORIGINS` / `_ALLOW_METHODS` / `_ALLOW_HEADERS` | 逗号分隔列表，覆盖 `cors.*` |
@@ -35,7 +36,9 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `database.db_file` | SQLite 文件路径；相对路径先按项目根目录、再按数据目录解析。**新建配置时写入绝对路径** |
+| `database.type` | 数据库类型：`sqlite3`（默认）、`mysql`/`mariadb`、`postgres`/`postgresql`；后两者通过兼容层翻译 SQLite 风格 SQL，FTS5 `MATCH` 不可用，未在真实 MySQL/PostgreSQL 服务器联调 |
+| `database.db_file` | SQLite 文件路径；相对路径先按项目根目录、再按数据目录解析。**新建配置时写入绝对路径**；非 SQLite 类型不使用 |
+| `database.host` / `port` / `user` / `password` / `name` / `ssl_mode` / `dsn` | MySQL/PostgreSQL 连接字段；`dsn` 非空时可直接覆盖 PDO DSN；MySQL 需 `pdo_mysql`，PostgreSQL 需 `pdo_pgsql` |
 | `database.table_prefix` | 表前缀，默认 `x_` |
 | `jwt_secret` | JWT 签名密钥（首次启动随机生成） |
 | `token_expires_in` | 登录 token 有效小时数，默认 48 |
@@ -49,6 +52,7 @@
 | `tasks.*` / `ftp.*` / `sftp.*` | 与 Go 版同名配置项兼容保存，并通过对应 `OPENLIST_*` 环境变量覆盖；FTP/SFTP 独立服务读取部分对应参数 |
 | `s3.enable` / `s3.port` / `s3.multipart_ttl` | 内置 S3 服务端开关、端口（`-1` 启用 `/s3` 单端口挂载；正数表示 S3 独立端口，需用 `public/s3.php` 路由启动，默认 `5246` 与原版一致）、分片临时文件过期时间（默认 `24h`） |
 | `mcp.enable` | 启用 `/mcp` MCP 服务端（默认 `false`），仅管理员可访问 |
+| `bleve.engine` / `endpoint` / `index` / `api_key` / `username` / `password` | `search_index=bleve` 的外部搜索适配：`engine=elasticsearch`/`opensearch`/`es` 使用 Elasticsearch/OpenSearch REST 服务；`engine=meilisearch` 复用 Meilisearch 后端；不配置或未知引擎时回退 SQLite FTS5 并在索引进度 `warning` 中说明。支持 `api_key` 或 Basic 认证 |
 
 > 日志说明：启用 `log.enable` 后，HTTP 访问日志（方法/路径/状态码/耗时/客户端 IP/UA）与 PHP `error_log()` 错误日志写入 `log.name`；文件达到 `log.max_size` MB 时自动轮转（`log.max_backups`/`log.max_age` 清理旧备份，`log.compress=true` 使用 gzip）。日志目录不可写时回退到 PHP 默认 `error_log`。访问日志格式与 Go gin 默认格式不同，且未设置 `log.name` 的相对路径与 Go 一样按项目根目录解析。
 

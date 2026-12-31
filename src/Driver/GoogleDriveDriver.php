@@ -6,6 +6,7 @@ namespace OpenList\Driver;
 
 use OpenList\Fs\Obj;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -20,7 +21,7 @@ use OpenList\Support\Util;
  * Notes:
  *  - Copy is not supported (upstream returns NotSupport).
  *  - Service-account JSON key files are not supported; use refresh token modes.
- *  - Rotated tokens are kept in memory only. Hidden addition `api_base`
+ *  - Rotated tokens are persisted via persistAddition(). Hidden addition `api_base`
  *    overrides https://www.googleapis.com for tests/proxies.
  */
 final class GoogleDriveDriver extends AbstractDriver
@@ -549,6 +550,24 @@ final class GoogleDriveDriver extends AbstractDriver
         return ['status' => $res['status'], 'headers' => $res['headers'], 'body' => $res['body'], 'json' => $res['json']];
     }
 
+    /** @param array<int,string> $sessionHeaders */
+    private function createResumableSession(string $existingId, array $sessionHeaders, string $name, string $dstId): string
+    {
+        if ($existingId !== '') {
+            $url = $this->apiBase . '/upload/drive/v3/files/' . rawurlencode($existingId) . '?uploadType=resumable&supportsAllDrives=true';
+            $res = $this->uploadHttp('PATCH', $url, $sessionHeaders, '{}');
+        } else {
+            $url = $this->apiBase . '/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true';
+            $body = (string) json_encode(['name' => $name, 'parents' => [$dstId]], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $res = $this->uploadHttp('POST', $url, $sessionHeaders, $body);
+        }
+        $putUrl = trim((string) ($res['headers']['location'] ?? ''));
+        if ($putUrl === '') {
+            throw new \RuntimeException('missing resumable upload Location header');
+        }
+        return $putUrl;
+    }
+
     public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
     {
         $dstId = $this->resolveId($dstDir);
@@ -572,25 +591,14 @@ final class GoogleDriveDriver extends AbstractDriver
             'X-Upload-Content-Length: ' . $size,
             'Content-Type: application/json',
         ];
-        if ($existingId !== '') {
-            $url = $this->apiBase . '/upload/drive/v3/files/' . rawurlencode($existingId) . '?uploadType=resumable&supportsAllDrives=true';
-            $res = $this->uploadHttp('PATCH', $url, $sessionHeaders, '{}');
-        } else {
-            $url = $this->apiBase . '/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true';
-            $body = (string) json_encode(['name' => $name, 'parents' => [$dstId]], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-            $res = $this->uploadHttp('POST', $url, $sessionHeaders, $body);
-        }
-        $putUrl = trim((string) ($res['headers']['location'] ?? ''));
-        if ($putUrl === '') {
-            throw new \RuntimeException('missing resumable upload Location header');
-        }
         $chunkBytes = $this->chunkSize * 1024 * 1024;
-        $fh = @fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
-        }
-        try {
-            if ($size < $chunkBytes) {
+        if ($size < $chunkBytes) {
+            $putUrl = $this->createResumableSession($existingId, $sessionHeaders, $name, $dstId);
+            $fh = @fopen($sourceFile, 'rb');
+            if ($fh === false) {
+                throw new \RuntimeException('failed to open upload file');
+            }
+            try {
                 $data = $size > 0 ? (string) fread($fh, $size) : '';
                 $r = $this->uploadHttp('PUT', $putUrl, [
                     'Content-Length: ' . $size,
@@ -600,39 +608,117 @@ final class GoogleDriveDriver extends AbstractDriver
                 if (!in_array($r['status'], [200, 201], true)) {
                     throw new \RuntimeException('google drive upload failed, status: ' . $r['status']);
                 }
-            } else {
-                $uploadUrl = $putUrl . (str_contains($putUrl, '?') ? '&' : '?') . 'includeItemsFromAllDrives=true&supportsAllDrives=true';
-                $offset = 0;
-                while ($offset < $size) {
-                    $len = min($chunkBytes, $size - $offset);
-                    fseek($fh, $offset);
-                    $data = fread($fh, $len);
-                    if ($data === false || strlen($data) !== $len) {
-                        throw new \RuntimeException('failed to read upload chunk');
-                    }
-                    $end = $offset + $len - 1;
-                    $r = $this->uploadHttp('PUT', $uploadUrl, [
-                        'Content-Length: ' . $len,
-                        'Content-Range: bytes ' . $offset . '-' . $end . '/' . $size,
-                        'Expect:',
-                    ], $data);
-                    $isLast = $end + 1 >= $size;
-                    if ($isLast) {
-                        if (!in_array($r['status'], [200, 201], true)) {
-                            throw new \RuntimeException('google drive chunk upload failed, status: ' . $r['status']);
-                        }
-                    } else {
-                        if (!in_array($r['status'], [200, 201, 308], true)) {
-                            throw new \RuntimeException('google drive chunk upload failed, status: ' . $r['status']);
-                        }
-                    }
-                    $offset += $len;
+            } finally {
+                fclose($fh);
+            }
+            $this->infoCache = [];
+            return;
+        }
+
+        $contentHash = (string) md5_file($sourceFile);
+        $checkpoint = UploadCheckpoint::forUpload(
+            'google_drive',
+            $this->storage,
+            $targetPath,
+            $size,
+            $contentHash
+        );
+        $saved = $checkpoint->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $putUrl = '';
+            $offset = 0;
+            if ($attempt === 1 && is_array($saved)) {
+                $candidateUrl = trim((string) ($saved['upload_url'] ?? ''));
+                $savedOffset = UploadCheckpoint::offsetFromState($saved, $size);
+                $valid = $candidateUrl !== ''
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && $savedOffset < $size
+                    && !UploadCheckpoint::isSessionExpired($saved);
+                if ($valid) {
+                    $resumed = true;
+                    $putUrl = $candidateUrl;
+                    $offset = $savedOffset;
+                } else {
+                    $checkpoint->delete();
                 }
             }
-        } finally {
-            fclose($fh);
+            try {
+                if (!$resumed) {
+                    $putUrl = $this->createResumableSession($existingId, $sessionHeaders, $name, $dstId);
+                    $offset = 0;
+                    $checkpoint->save([
+                        'upload_url' => $putUrl,
+                        'offset' => 0,
+                        'file_size' => $size,
+                        'expires_at' => 0,
+                        'done_parts' => [],
+                    ]);
+                }
+                $uploadUrl = $putUrl . (str_contains($putUrl, '?') ? '&' : '?') . 'includeItemsFromAllDrives=true&supportsAllDrives=true';
+                $fh = @fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
+                }
+                try {
+                    while ($offset < $size) {
+                        $len = min($chunkBytes, $size - $offset);
+                        fseek($fh, $offset);
+                        $data = fread($fh, $len);
+                        if ($data === false || strlen($data) !== $len) {
+                            throw new \RuntimeException('failed to read upload chunk');
+                        }
+                        $end = $offset + $len - 1;
+                        $r = $this->uploadHttp('PUT', $uploadUrl, [
+                            'Content-Length: ' . $len,
+                            'Content-Range: bytes ' . $offset . '-' . $end . '/' . $size,
+                            'Expect:',
+                        ], $data);
+                        $isLast = $end + 1 >= $size;
+                        if ($isLast) {
+                            if (!in_array($r['status'], [200, 201], true)) {
+                                throw new \RuntimeException('google drive chunk upload failed, status: ' . $r['status']);
+                            }
+                        } elseif (!in_array($r['status'], [200, 201, 308], true)) {
+                            throw new \RuntimeException('google drive chunk upload failed, status: ' . $r['status']);
+                        }
+                        $nextOffset = $offset + $len;
+                        if (!$isLast && $r['status'] === 308) {
+                            $rangeHeader = trim((string) ($r['headers']['range'] ?? ''));
+                            if ($rangeHeader !== '' && preg_match('/bytes=\d+-(\d+)/i', $rangeHeader, $rm) === 1) {
+                                $serverEnd = (int) $rm[1];
+                                if ($serverEnd >= $offset && $serverEnd < $size) {
+                                    $nextOffset = $serverEnd + 1;
+                                }
+                            }
+                        }
+                        $offset = $nextOffset;
+                        if ($isLast) {
+                            $checkpoint->delete();
+                            break;
+                        }
+                        $checkpoint->save([
+                            'upload_url' => $putUrl,
+                            'offset' => $offset,
+                            'file_size' => $size,
+                            'expires_at' => 0,
+                            'done_parts' => [],
+                        ]);
+                    }
+                } finally {
+                    fclose($fh);
+                }
+                $this->infoCache = [];
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt === 1) {
+                    $checkpoint->delete();
+                    continue;
+                }
+                throw $e;
+            }
         }
-        $this->infoCache = [];
+        throw new \RuntimeException('google drive upload failed');
     }
 
     public function details(): ?array

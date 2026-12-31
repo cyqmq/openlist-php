@@ -6,6 +6,7 @@ namespace OpenList\Fs;
 
 use OpenList\App;
 use OpenList\Http\ApiException;
+use OpenList\Support\Log;
 use OpenList\Support\Path;
 
 /**
@@ -47,20 +48,41 @@ final class IndexService
         }
     }
 
-    /** @return array{obj_count:int,is_done:bool,last_done_time:?string,error:string} */
+    /**
+     * @return array{obj_count:int,is_done:bool,last_done_time:?string,error:string,backend:string,engine:string,warning:string}
+     */
     public function progress(): array
     {
         $raw = $this->app->settings->get('index_progress', '');
         $data = $raw !== '' ? json_decode($raw, true) : null;
         if (!is_array($data)) {
-            return ['obj_count' => 0, 'is_done' => true, 'last_done_time' => null, 'error' => ''];
+            $out = ['obj_count' => 0, 'is_done' => true, 'last_done_time' => null, 'error' => ''];
+        } else {
+            $out = [
+                'obj_count' => (int) ($data['obj_count'] ?? 0),
+                'is_done' => (bool) ($data['is_done'] ?? true),
+                'last_done_time' => $data['last_done_time'] ?? null,
+                'error' => (string) ($data['error'] ?? ''),
+            ];
         }
-        return [
-            'obj_count' => (int) ($data['obj_count'] ?? 0),
-            'is_done' => (bool) ($data['is_done'] ?? true),
-            'last_done_time' => $data['last_done_time'] ?? null,
-            'error' => (string) ($data['error'] ?? ''),
-        ];
+        // Additive diagnostics: expose which backend actually serves search_index
+        // and an explicit warning when bleve falls back to SQLite FTS5.
+        $resolved = IndexBackend::resolve($this->app);
+        $out['backend'] = $resolved['backend'];
+        $out['engine'] = $resolved['engine'];
+        $out['warning'] = $resolved['reason'];
+        return $out;
+    }
+
+    /**
+     * Backend resolution for the current settings/config (backend, engine,
+     * fallback flag/reason and service class).
+     *
+     * @return array{backend:string,search_index:string,engine:string,requested_engine:string,fallback:bool,reason:string,service:?string}
+     */
+    public function resolveBackend(): array
+    {
+        return IndexBackend::resolve($this->app);
     }
 
     /** @param array{obj_count?:int,is_done?:bool,last_done_time?:?string,error?:string} $progress */
@@ -108,12 +130,20 @@ final class IndexService
         if ($this->isRunning()) {
             throw new ApiException('index is running', 400);
         }
-        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
-            (new MeilisearchService($this->app))->ensureIndex();
+        $resolved = IndexBackend::resolve($this->app);
+        if ($resolved['backend'] !== IndexBackend::SQLITE) {
+            $service = IndexBackend::createService($this->app, $resolved);
+            if ($service === null) {
+                throw new ApiException('index backend is not available', 500);
+            }
+            $service->ensureIndex();
             $this->writeProgress(['obj_count' => 0, 'is_done' => false, 'last_done_time' => null, 'error' => '']);
             @unlink($this->stopFile());
             $this->spawn('build', ['/'], (int) $this->app->settings->getInt('max_index_depth', 20));
             return;
+        }
+        if ($resolved['fallback']) {
+            Log::debug($resolved['reason']);
         }
         $this->ensureTable();
         try {
@@ -144,9 +174,17 @@ final class IndexService
         if ($clean === []) {
             throw new ApiException('paths is required', 400);
         }
-        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
-            (new MeilisearchService($this->app))->ensureIndex();
+        $resolved = IndexBackend::resolve($this->app);
+        if ($resolved['backend'] !== IndexBackend::SQLITE) {
+            $service = IndexBackend::createService($this->app, $resolved);
+            if ($service === null) {
+                throw new ApiException('index backend is not available', 500);
+            }
+            $service->ensureIndex();
         } else {
+            if ($resolved['fallback']) {
+                Log::debug($resolved['reason']);
+            }
             $this->ensureTable();
         }
         $progress = $this->progress();
@@ -169,14 +207,22 @@ final class IndexService
         if ($this->isRunning()) {
             throw new ApiException('index is running', 400);
         }
-        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
+        $resolved = IndexBackend::resolve($this->app);
+        if ($resolved['backend'] !== IndexBackend::SQLITE) {
+            $service = IndexBackend::createService($this->app, $resolved);
+            if ($service === null) {
+                throw new ApiException('index backend is not available', 500);
+            }
             try {
-                (new MeilisearchService($this->app))->clearAll();
+                $service->clearAll();
             } catch (\Throwable $e) {
                 throw new ApiException($e->getMessage(), 500);
             }
             $this->writeProgress(['obj_count' => 0, 'is_done' => true, 'last_done_time' => null, 'error' => '']);
             return;
+        }
+        if ($resolved['fallback']) {
+            Log::debug($resolved['reason']);
         }
         $this->ensureTable();
         try {
@@ -229,25 +275,31 @@ final class IndexService
             fclose($fp);
             return;
         }
-        $meili = null;
-        $backend = $this->app->settings->get('search_index', 'none');
-        if ($backend === 'meilisearch') {
-            $meili = new MeilisearchService($this->app);
+        $external = null;
+        $resolved = IndexBackend::resolve($this->app);
+        if ($resolved['backend'] !== IndexBackend::SQLITE) {
+            $external = IndexBackend::createService($this->app, $resolved);
+            if ($external === null) {
+                throw new \RuntimeException('index backend is not available');
+            }
         } else {
+            if ($resolved['fallback']) {
+                Log::debug($resolved['reason']);
+            }
             $this->ensureTable();
         }
         $count = 0;
         $stopped = false;
         $error = '';
         try {
-            if ($meili !== null) {
-                $meili->ensureIndex();
+            if ($external !== null) {
+                $external->ensureIndex();
             }
             $progress = $this->progress();
             $count = max(0, $progress['obj_count']);
             if ($mode === 'build') {
-                if ($meili !== null) {
-                    $meili->clearAll();
+                if ($external !== null) {
+                    $external->clearAll();
                 } else {
                     $this->app->store->pdo()->exec('DELETE FROM ' . $this->table());
                 }
@@ -256,8 +308,8 @@ final class IndexService
             } else {
                 foreach ($paths as $p) {
                     $clean = Path::fixAndClean($p);
-                    if ($meili !== null) {
-                        $meili->deletePrefix($clean);
+                    if ($external !== null) {
+                        $external->deletePrefix($clean);
                     } else {
                         $this->deleteNodesUnder($clean);
                     }
@@ -272,17 +324,17 @@ final class IndexService
                 }
             }
             $lastUpdate = microtime(true);
-            if ($meili !== null) {
+            if ($external !== null) {
                 $docs = [];
-                $flush = static function () use (&$docs, $meili): void {
+                $flush = static function () use (&$docs, $external): void {
                     if ($docs !== []) {
-                        $meili->addDocuments($docs);
+                        $external->addDocuments($docs);
                         $docs = [];
                     }
                 };
                 foreach ($paths as $p) {
                     $p = Path::fixAndClean($p);
-                    $ok = $this->collectMeiliPath($p, 0, $maxDepth, $ignore, $docs, $count, $lastUpdate, $flush);
+                    $ok = $this->collectExternalPath($p, 0, $maxDepth, $ignore, $docs, $count, $lastUpdate, $flush);
                     if (!$ok) {
                         $stopped = true;
                         break;
@@ -318,7 +370,7 @@ final class IndexService
     }
 
     /** @param array<int,string> $ignore @param array<int,array<string,mixed>> $docs */
-    private function collectMeiliPath(
+    private function collectExternalPath(
         string $dirPath,
         int $depth,
         int $maxDepth,
@@ -354,7 +406,7 @@ final class IndexService
                 $flush();
             }
             if ($obj->isDir && $depth + 1 < $maxDepth && file_exists($this->stopFile()) === false) {
-                if (!$this->collectMeiliPath($childPath, $depth + 1, $maxDepth, $ignore, $docs, $count, $lastUpdate, $flush)) {
+                if (!$this->collectExternalPath($childPath, $depth + 1, $maxDepth, $ignore, $docs, $count, $lastUpdate, $flush)) {
                     return false;
                 }
             }
@@ -440,8 +492,12 @@ final class IndexService
      */
     public function search(array $user, string $reqParent, string $keywords, int $scope, int $page, int $perPage, string $password): array
     {
-        if ($this->app->settings->get('search_index', 'none') === 'meilisearch') {
+        $resolved = IndexBackend::resolve($this->app);
+        if ($resolved['backend'] === IndexBackend::MEILISEARCH) {
             return $this->searchMeilisearch($user, $reqParent, $keywords, $scope, $page, $perPage, $password);
+        }
+        if ($resolved['backend'] === IndexBackend::ELASTICSEARCH) {
+            return $this->searchElasticsearch($user, $reqParent, $keywords, $scope, $page, $perPage, $password);
         }
         $this->ensureTable();
         $terms = preg_split('/\s+/u', trim($keywords), -1, PREG_SPLIT_NO_EMPTY) ?: [];
@@ -521,6 +577,50 @@ final class IndexService
         $reqParent = Path::fixAndClean($reqParent);
         try {
             [$nodes] = (new MeilisearchService($this->app))->search($keywords, $reqParent, $scope, 1, 5000);
+        } catch (\Throwable $e) {
+            throw new ApiException('search index query failed: ' . $e->getMessage(), 500);
+        }
+        $matched = [];
+        foreach ($nodes as $node) {
+            $nodeParent = (string) ($node['parent'] ?? '/');
+            $name = (string) ($node['name'] ?? '');
+            $isDir = (bool) ($node['is_dir'] ?? false);
+            if (!Path::isSubPath($reqParent, $nodeParent)) {
+                continue;
+            }
+            $nodePath = Path::join($nodeParent, $name);
+            $metaPath = $isDir ? $nodePath : $nodeParent;
+            $meta = $this->app->fs->nearestMeta($metaPath);
+            if (!Policy::canAccess($user, $meta, $nodePath, $password)) {
+                continue;
+            }
+            $matched[] = [
+                'parent' => $nodeParent,
+                'name' => $name,
+                'is_dir' => $isDir,
+                'size' => (int) ($node['size'] ?? 0),
+            ];
+        }
+        usort($matched, static fn (array $a, array $b): int => strcmp($a['name'], $b['name']));
+        $total = count($matched);
+        $start = ($page - 1) * $perPage;
+        $slice = $start >= $total ? [] : array_slice($matched, $start, $perPage);
+        return [$slice, $total];
+    }
+
+    /**
+     * @param array<string,mixed> $user
+     * @return array{0:array<int,array<string,mixed>>,1:int}
+     */
+    private function searchElasticsearch(array $user, string $reqParent, string $keywords, int $scope, int $page, int $perPage, string $password): array
+    {
+        if (trim($keywords) === '') {
+            return [[], 0];
+        }
+        $reqParent = Path::fixAndClean($reqParent);
+        try {
+            $result = (new ElasticsearchService($this->app))->search($keywords, $reqParent, $scope, 1, 5000);
+            $nodes = is_array($result['content'] ?? null) ? $result['content'] : [];
         } catch (\Throwable $e) {
             throw new ApiException('search index query failed: ' . $e->getMessage(), 500);
         }

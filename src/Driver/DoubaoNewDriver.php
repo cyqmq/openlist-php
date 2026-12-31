@@ -20,9 +20,8 @@ use OpenList\Support\Util;
  * checksum merge and v3 fallback, and storage details.
  *
  * Notes:
- *  - Rotated tokens are kept in memory and reflected in cookie/addition arrays
- *    but are not persisted to the storage DB (PHP driver interface has no save
- *    callback).
+ *  - Rotated authorization tokens are written back into the cookie addition
+ *    via persistAddition() so refreshed credentials survive across requests.
  *  - Copy is not implemented upstream.
  *  - Upload merge uses sequential groups of up to 20 blocks.
  */
@@ -742,6 +741,10 @@ final class DoubaoNewDriver extends AbstractDriver
             throw $e;
         }
         $this->authorization = self::trimTokenScheme($newToken);
+        if ($this->cookie !== '') {
+            $this->cookie = self::cookieSet($this->cookie, 'LARK_SUITE_ACCESS_TOKEN', $this->authorization);
+            $this->persistAddition(['cookie' => $this->cookie]);
+        }
         return $this->resolveAuthorization();
     }
 

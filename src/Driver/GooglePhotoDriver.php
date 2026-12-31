@@ -88,6 +88,11 @@ final class GooglePhotoDriver extends AbstractDriver
             throw new \RuntimeException('empty access token: ' . $res['body']);
         }
         $this->accessToken = $access;
+        $rotated = trim((string) ($json['refresh_token'] ?? ''));
+        if ($rotated !== '' && $rotated !== $this->refreshToken) {
+            $this->refreshToken = $rotated;
+            $this->persistAddition(['refresh_token' => $rotated]);
+        }
     }
 
     /**

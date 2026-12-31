@@ -267,10 +267,10 @@ $r = mr('GET', $base . '/@rest/ping?f=json&u=admin&p=enc%3A' . bin2hex('wrongpas
 mck(($r['json']['subsonic-response']['status'] ?? '') === 'failed', 'Subsonic enc: hex wrong password rejected', $r['json'] ?? $r['body']);
 $r = mr('GET', $base . '/@rest/ping?f=json&u=admin&p=enc%3A' . bin2hex($adminPassword));
 mck(($r['json']['subsonic-response']['status'] ?? '') === 'ok', 'Subsonic enc: hex password accepted', $r['json'] ?? $r['body']);
-// Emby with app key
-$r = mr('GET', $base . '/@emby/System/Info?api_key=' . rawurlencode($key2));
-mck(($r['status'] ?? 0) === 200 && ($r['json']['ProductName'] ?? '') === 'Emby Server', 'Emby accepts media app key via api_key', $r['json'] ?? $r['body']);
-$r = mr('GET', $base . '/@emby/System/Info?api_key=olmp_wrong');
+// Emby with app key (System/Info is public in Go Emby; verify auth on protected Users)
+$r = mr('GET', $base . '/@emby/Users?api_key=' . rawurlencode($key2));
+mck(($r['status'] ?? 0) === 200 && is_array($r['json'] ?? null) && count($r['json']) >= 1, 'Emby accepts media app key via api_key', $r['json'] ?? $r['body']);
+$r = mr('GET', $base . '/@emby/Users?api_key=olmp_wrong');
 mck(($r['status'] ?? 0) === 401, 'Emby rejects wrong app key', $r['status']);
 $r = ma('GET', '/api/me/appkey/list');
 $used = $list[0]['last_used_at'] ?? null;

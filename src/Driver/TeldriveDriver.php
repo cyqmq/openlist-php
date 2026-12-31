@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 use OpenList\Support\Util;
 
 /**
@@ -487,80 +488,165 @@ final class TeldriveDriver extends AbstractDriver
 
     public function put(string $dstDir, string $name, string $sourceFile, int $mtime): void
     {
-        $fileId = self::uuid4();
         $dirRemote = $this->remotePath($dstDir);
         $totalSize = (int) filesize($sourceFile);
         $chunkBytes = max(1, $this->chunkSize) * 1024 * 1024;
         $totalParts = $totalSize === 0 ? 0 : (int) ceil($totalSize / $chunkBytes);
         $maxRetried = 3;
-
-        try {
-            $existing = $this->findFile($dirRemote, $name, 'file');
-            if ($existing !== null && !empty($existing['id'])) {
-                $this->removeById((string) $existing['id']);
-            }
-            // Initialize upload task on server.
-            try {
-                $this->api('GET', $this->pathParam('/api/uploads/{id}', $fileId));
-            } catch (\Throwable) {
-                // Some Teldrive deployments create the upload lazily on first chunk.
-            }
-            if ($totalSize === 0) {
-                $this->touch($name, $dirRemote);
-                return;
-            }
-            $fh = @fopen($sourceFile, 'rb');
-            if ($fh === false) {
-                throw new \RuntimeException('failed to open upload file');
-            }
-            try {
-                $fileParts = [];
-                if ($totalParts <= 1) {
-                    $data = $totalSize > 0 ? (string) fread($fh, $totalSize) : '';
-                    if (strlen($data) !== $totalSize) {
-                        throw new \RuntimeException('failed to read upload data');
-                    }
-                    $partName = $this->randomChunkName ? md5(self::uuid4()) : $name;
-                    $filePart = $this->uploadChunkWithRetry($fileId, $partName, 1, $name, $data, $maxRetried);
-                    $fileParts[] = $filePart;
+        $checkpoint = null;
+        $saved = null;
+        if ($totalSize > 0) {
+            $checkpoint = UploadCheckpoint::forUpload(
+                'teldrive',
+                $this->storage,
+                Path::join($dstDir, $name),
+                $totalSize,
+                (string) md5_file($sourceFile)
+            );
+            $saved = $checkpoint->load();
+        }
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $fileId = self::uuid4();
+            $doneParts = [];
+            if ($attempt === 1 && is_array($saved)) {
+                $candidate = trim((string) ($saved['file_id'] ?? ''));
+                $valid = $candidate !== ''
+                    && (int) ($saved['file_size'] ?? -1) === $totalSize
+                    && (int) ($saved['total_parts'] ?? -1) === $totalParts;
+                if ($valid) {
+                    $resumed = true;
+                    $fileId = $candidate;
+                    $doneParts = UploadCheckpoint::partsFromState($saved);
                 } else {
-                    for ($idx = 1; $idx <= $totalParts; $idx++) {
-                        $existingPart = null;
-                        try {
-                            foreach ($this->getFilePart($fileId) as $p) {
-                                if ((int) ($p['partNo'] ?? 0) === $idx && !empty($p['name'])) {
-                                    $existingPart = $p;
-                                    break;
-                                }
-                            }
-                        } catch (\Throwable) {
+                    $checkpoint?->delete();
+                }
+            }
+            $state = [
+                'file_id' => $fileId,
+                'file_size' => $totalSize,
+                'total_parts' => $totalParts,
+                'done_parts' => $doneParts,
+            ];
+            try {
+                $existing = $this->findFile($dirRemote, $name, 'file');
+                if ($existing !== null && !empty($existing['id'])) {
+                    $this->removeById((string) $existing['id']);
+                }
+                if ($totalSize === 0) {
+                    $this->touch($name, $dirRemote);
+                    $checkpoint?->delete();
+                    return;
+                }
+                // Initialize upload task on server (or validate a checkpointed one).
+                $remoteParts = [];
+                if ($resumed) {
+                    try {
+                        $remoteParts = $this->getFilePart($fileId);
+                    } catch (\Throwable $e) {
+                        if ($doneParts !== []) {
+                            throw new \RuntimeException('stale upload session', 0, $e);
                         }
-                        if ($existingPart !== null) {
-                            $fileParts[] = $existingPart;
-                            continue;
-                        }
-                        $offset = ($idx - 1) * $chunkBytes;
-                        $len = min($chunkBytes, $totalSize - $offset);
-                        fseek($fh, $offset);
-                        $data = fread($fh, $len);
-                        if ($data === false || strlen($data) !== $len) {
-                            throw new \RuntimeException('failed to read upload chunk');
-                        }
-                        $partName = $this->randomChunkName ? md5(self::uuid4()) : sprintf('%s.part.%03d', $name, $idx);
-                        $fileParts[] = $this->uploadChunkWithRetry($fileId, $partName, $idx, $name, $data, $maxRetried);
+                    }
+                    if ($doneParts !== [] && $remoteParts === []) {
+                        throw new \RuntimeException('stale upload session: server has no uploaded parts');
+                    }
+                } else {
+                    try {
+                        $this->api('GET', $this->pathParam('/api/uploads/{id}', $fileId));
+                    } catch (\Throwable) {
+                        // Some Teldrive deployments create the upload lazily on first chunk.
+                    }
+                    $checkpoint?->save($state);
+                }
+                $existingByNo = [];
+                foreach ($remoteParts as $p) {
+                    $no = (int) ($p['partNo'] ?? 0);
+                    if ($no > 0 && !empty($p['name'])) {
+                        $existingByNo[$no] = $p;
+                        $state = UploadCheckpoint::markPartDone($state, $no);
                     }
                 }
-            } finally {
-                fclose($fh);
-            }
-            usort($fileParts, static fn (array $a, array $b): int => ((int) ($a['partNo'] ?? 0)) <=> ((int) ($b['partNo'] ?? 0)));
-            $this->createFileOnUploadSuccess($name, $fileId, $dirRemote, $fileParts, $totalSize);
-        } finally {
-            try {
-                $this->api('DELETE', $this->pathParam('/api/uploads/{id}', $fileId));
-            } catch (\Throwable) {
+                $fh = @fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
+                }
+                try {
+                    $fileParts = [];
+                    if ($totalParts <= 1) {
+                        $data = $totalSize > 0 ? (string) fread($fh, $totalSize) : '';
+                        if (strlen($data) !== $totalSize) {
+                            throw new \RuntimeException('failed to read upload data');
+                        }
+                        if (isset($existingByNo[1])) {
+                            $fileParts[] = $existingByNo[1];
+                        } else {
+                            $partName = $this->randomChunkName ? md5(self::uuid4()) : $name;
+                            $filePart = $this->uploadChunkWithRetry($fileId, $partName, 1, $name, $data, $maxRetried);
+                            $fileParts[] = $filePart;
+                            $state = UploadCheckpoint::markPartDone($state, 1);
+                            $checkpoint?->save($state);
+                        }
+                    } else {
+                        for ($idx = 1; $idx <= $totalParts; $idx++) {
+                            if (isset($existingByNo[$idx])) {
+                                $fileParts[] = $existingByNo[$idx];
+                                continue;
+                            }
+                            $existingPart = null;
+                            try {
+                                foreach ($this->getFilePart($fileId) as $p) {
+                                    if ((int) ($p['partNo'] ?? 0) === $idx && !empty($p['name'])) {
+                                        $existingPart = $p;
+                                        break;
+                                    }
+                                }
+                            } catch (\Throwable) {
+                            }
+                            if ($existingPart !== null) {
+                                $fileParts[] = $existingPart;
+                                $existingByNo[$idx] = $existingPart;
+                                $state = UploadCheckpoint::markPartDone($state, $idx);
+                                $checkpoint?->save($state);
+                                continue;
+                            }
+                            $offset = ($idx - 1) * $chunkBytes;
+                            $len = min($chunkBytes, $totalSize - $offset);
+                            fseek($fh, $offset);
+                            $data = fread($fh, $len);
+                            if ($data === false || strlen($data) !== $len) {
+                                throw new \RuntimeException('failed to read upload chunk');
+                            }
+                            $partName = $this->randomChunkName ? md5(self::uuid4()) : sprintf('%s.part.%03d', $name, $idx);
+                            $fileParts[] = $this->uploadChunkWithRetry($fileId, $partName, $idx, $name, $data, $maxRetried);
+                            $state = UploadCheckpoint::markPartDone($state, $idx);
+                            $checkpoint?->save($state);
+                        }
+                    }
+                } finally {
+                    fclose($fh);
+                }
+                usort($fileParts, static fn (array $a, array $b): int => ((int) ($a['partNo'] ?? 0)) <=> ((int) ($b['partNo'] ?? 0)));
+                $this->createFileOnUploadSuccess($name, $fileId, $dirRemote, $fileParts, $totalSize);
+                $checkpoint?->delete();
+                try {
+                    $this->api('DELETE', $this->pathParam('/api/uploads/{id}', $fileId));
+                } catch (\Throwable) {
+                }
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt === 1) {
+                    $checkpoint?->delete();
+                    try {
+                        $this->api('DELETE', $this->pathParam('/api/uploads/{id}', $fileId));
+                    } catch (\Throwable) {
+                    }
+                    continue;
+                }
+                throw $e;
             }
         }
+        throw new \RuntimeException('[Teldrive] upload failed');
     }
 
     public function details(): ?array

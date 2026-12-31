@@ -18,26 +18,115 @@ final class Store
     private PDO $pdo;
     private string $prefix;
     private Config $config;
+    private string $databaseType;
+    /** @var array<string,mixed> */
+    private array $databaseConfig;
+    private string $dsn;
 
     public function __construct(Config $config)
     {
         $this->config = $config;
         $this->prefix = $config->tablePrefix;
-        if (!extension_loaded('pdo_sqlite')) {
-            throw new \RuntimeException('The pdo_sqlite PHP extension is required');
+        $this->databaseConfig = is_array($config->data['database'] ?? null) ? $config->data['database'] : [];
+        $configuredType = (string) ($this->databaseConfig['type'] ?? ($config->databaseType !== '' ? $config->databaseType : 'sqlite3'));
+        if ($configuredType === '') {
+            $configuredType = 'sqlite3';
         }
-        $this->pdo = new PDO('sqlite:' . $config->dbPath, null, null, [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        ]);
-        $this->pdo->exec('PRAGMA busy_timeout = 10000');
-        try {
-            $this->pdo->exec('PRAGMA journal_mode = WAL');
-        } catch (\Throwable) {
-            // ignore, some filesystems do not support WAL
+        $this->databaseType = SqlDialect::normalize($configuredType);
+
+        if ($this->databaseType === SqlDialect::SQLITE) {
+            if (!extension_loaded('pdo_sqlite')) {
+                throw new \RuntimeException('The pdo_sqlite PHP extension is required for database type "sqlite3"');
+            }
+            $this->dsn = 'sqlite:' . $config->dbPath;
+            $this->pdo = new SqlCompatPdo($this->dsn, null, null, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            ], SqlDialect::SQLITE);
+            $this->pdo->exec('PRAGMA busy_timeout = 10000');
+            try {
+                $this->pdo->exec('PRAGMA journal_mode = WAL');
+            } catch (\Throwable) {
+                // ignore, some filesystems do not support WAL
+            }
+            $this->pdo->exec('PRAGMA foreign_keys = OFF');
+            $this->initSchema();
+            return;
         }
-        $this->pdo->exec('PRAGMA foreign_keys = OFF');
-        $this->initSchema();
+
+        if ($this->databaseType === SqlDialect::MYSQL) {
+            if (!extension_loaded('pdo_mysql')) {
+                throw new \RuntimeException('The pdo_mysql PHP extension is required for database type "mysql"');
+            }
+            $this->dsn = SqlDialect::buildDsn(SqlDialect::MYSQL, $this->databaseConfig);
+            $user = (string) ($this->databaseConfig['user'] ?? '');
+            $password = (string) ($this->databaseConfig['password'] ?? '');
+            $name = (string) ($this->databaseConfig['name'] ?? '');
+            try {
+                $this->pdo = new SqlCompatPdo($this->dsn, $user, $password, [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                    PDO::ATTR_EMULATE_PREPARES => false,
+                ], SqlDialect::MYSQL);
+            } catch (\Throwable $e) {
+                throw new \RuntimeException(
+                    'Failed to connect to MySQL database "' . $name . '": ' . $e->getMessage(),
+                    0,
+                    $e
+                );
+            }
+            try {
+                $this->pdo->exec('SET NAMES utf8mb4');
+            } catch (\Throwable $e) {
+                throw new \RuntimeException('Failed to initialize MySQL connection: ' . $e->getMessage(), 0, $e);
+            }
+            try {
+                // ANSI_QUOTES lets the SQLite-style double-quoted identifiers work.
+                $this->pdo->exec("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')");
+            } catch (\Throwable) {
+                // best effort: older servers / restricted accounts may reject sql_mode changes
+            }
+            try {
+                $this->pdo->query('SELECT 1')->fetchColumn();
+            } catch (\Throwable $e) {
+                throw new \RuntimeException('MySQL connection ping failed: ' . $e->getMessage(), 0, $e);
+            }
+            $this->initSchema();
+            return;
+        }
+
+        if ($this->databaseType === SqlDialect::POSTGRES) {
+            if (!extension_loaded('pdo_pgsql')) {
+                throw new \RuntimeException('The pdo_pgsql PHP extension is required for database type "postgres"');
+            }
+            $this->dsn = SqlDialect::buildDsn(SqlDialect::POSTGRES, $this->databaseConfig);
+            $user = (string) ($this->databaseConfig['user'] ?? '');
+            $password = (string) ($this->databaseConfig['password'] ?? '');
+            $name = (string) ($this->databaseConfig['name'] ?? '');
+            try {
+                $this->pdo = new SqlCompatPdo($this->dsn, $user, $password, [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                ], SqlDialect::POSTGRES);
+            } catch (\Throwable $e) {
+                throw new \RuntimeException(
+                    'Failed to connect to PostgreSQL database "' . $name . '": ' . $e->getMessage(),
+                    0,
+                    $e
+                );
+            }
+            try {
+                $this->pdo->query('SELECT 1')->fetchColumn();
+            } catch (\Throwable $e) {
+                throw new \RuntimeException('PostgreSQL connection ping failed: ' . $e->getMessage(), 0, $e);
+            }
+            $this->initSchema();
+            return;
+        }
+
+        throw new \RuntimeException(
+            'Unsupported database type "' . $configuredType . '"; supported types are sqlite3, mysql and postgres'
+        );
     }
 
     public function pdo(): PDO
@@ -48,6 +137,64 @@ final class Store
     public function prefix(): string
     {
         return $this->prefix;
+    }
+
+    /** Normalized dialect: sqlite3, mysql or postgres. */
+    public function dialect(): string
+    {
+        return $this->databaseType;
+    }
+
+    /** Effective PDO DSN (may include credentials for custom DSNs; use describeConnection() for output). */
+    public function dsn(): string
+    {
+        return $this->dsn;
+    }
+
+    /** @return array<string,mixed> */
+    public function describeConnection(): array
+    {
+        return self::describeConfig($this->config);
+    }
+
+    public static function normalizeDatabaseType(string $type): string
+    {
+        return SqlDialect::normalize($type);
+    }
+
+    /** @param array<string,mixed> $database */
+    public static function buildDsn(string $dialect, array $database): string
+    {
+        return SqlDialect::buildDsn($dialect, $database);
+    }
+
+    public static function dialectForConfig(Config $config): string
+    {
+        $db = is_array($config->data['database'] ?? null) ? $config->data['database'] : [];
+        $type = (string) ($db['type'] ?? ($config->databaseType !== '' ? $config->databaseType : 'sqlite3'));
+        return SqlDialect::normalize($type === '' ? 'sqlite3' : $type);
+    }
+
+    /** @return array<string,mixed> Safe connection description without secrets. */
+    public static function describeConfig(Config $config): array
+    {
+        $db = is_array($config->data['database'] ?? null) ? $config->data['database'] : [];
+        $dialect = self::dialectForConfig($config);
+        $dsn = $dialect === SqlDialect::SQLITE
+            ? 'sqlite:' . $config->dbPath
+            : SqlDialect::buildDsn($dialect, $db);
+        return [
+            'dialect' => $dialect,
+            'driver' => SqlDialect::driverName($dialect),
+            'dsn' => SqlDialect::redactDsn($dsn),
+            'host' => (string) ($db['host'] ?? ''),
+            'port' => (int) ($db['port'] ?? 0),
+            'database' => (string) ($db['name'] ?? ''),
+            'user' => (string) ($db['user'] ?? ''),
+            'ssl_mode' => (string) ($db['ssl_mode'] ?? ''),
+            'path' => $dialect === SqlDialect::SQLITE ? $config->dbPath : null,
+            'table_prefix' => $config->tablePrefix,
+        ];
     }
 
     public function table(string $name): string

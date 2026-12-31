@@ -39,30 +39,49 @@ final class DiagnosticsService
     {
         $connected = true;
         $error = null;
-        $sqliteVersion = null;
+        $serverVersion = null;
         $dbSize = null;
+        $dialect = $this->app->store->dialect();
+        $driver = SqlDialect::driverName($dialect);
+        $platform = $driver;
         try {
             $pdo = $this->app->store->pdo();
-            $row = $pdo->query('SELECT sqlite_version() AS v')->fetch();
-            $sqliteVersion = is_array($row) ? (string) ($row['v'] ?? '') : null;
+            $versionSql = match ($dialect) {
+                SqlDialect::MYSQL => 'SELECT VERSION() AS v',
+                SqlDialect::POSTGRES => "SELECT current_setting('server_version') AS v",
+                default => 'SELECT sqlite_version() AS v',
+            };
+            $row = $pdo->query($versionSql)->fetch();
+            if (is_array($row)) {
+                $serverVersion = (string) ($row['v'] ?? '');
+            } elseif (is_string($row)) {
+                $serverVersion = $row;
+            }
+            if ($serverVersion === '') {
+                $serverVersion = null;
+            }
             $pdo->query('SELECT 1');
-            clearstatcache(true, $this->app->config->dbPath);
-            $size = @filesize($this->app->config->dbPath);
-            $dbSize = $size !== false ? (int) $size : null;
+            if ($dialect === SqlDialect::SQLITE) {
+                clearstatcache(true, $this->app->config->dbPath);
+                $size = @filesize($this->app->config->dbPath);
+                $dbSize = $size !== false ? (int) $size : null;
+            }
         } catch (\Throwable $e) {
             $connected = false;
             $error = $e->getMessage();
         }
         return [
-            'driver' => 'sqlite',
+            'driver' => $driver,
+            'dialect' => $dialect,
             'format' => 'sql',
             'available' => $connected,
             'connected' => $connected,
             'persistent' => true,
-            'mode' => $connected ? 'sqlite' : 'unavailable',
-            'platform' => 'sqlite',
+            'mode' => $connected ? $platform : 'unavailable',
+            'platform' => $platform,
             'error' => $error,
-            'sqlite_version' => $sqliteVersion,
+            'sqlite_version' => $dialect === SqlDialect::SQLITE ? $serverVersion : null,
+            'server_version' => $serverVersion,
             'db_size_bytes' => $dbSize,
             'table_prefix' => $this->app->config->tablePrefix,
         ];
@@ -100,7 +119,9 @@ final class DiagnosticsService
     public function requiredExtensions(): array
     {
         $out = [];
-        foreach (['pdo', 'pdo_sqlite', 'json'] as $ext) {
+        $dialect = SqlDialect::normalize($this->app->store->dialect());
+        $exts = ['pdo', SqlDialect::extension($dialect), 'json'];
+        foreach (array_unique($exts) as $ext) {
             $out[$ext] = extension_loaded($ext);
         }
         return $out;
@@ -212,7 +233,9 @@ final class DiagnosticsService
             'data_dir' => $this->pathInfo($cfg->dataDir, true),
             'config_file' => $this->pathInfo($cfg->configFile),
             'temp_dir' => $this->pathInfo($cfg->tempDir, true),
-            'db_file' => $this->pathInfo($cfg->dbPath),
+            'db_file' => $cfg->databaseType === SqlDialect::SQLITE
+                ? $this->pathInfo($cfg->dbPath)
+                : ['path' => '', 'exists' => false, 'readable' => false, 'writable' => false, 'remote' => true],
             'log_file' => $this->pathInfo($logFile),
             'dist_dir' => $this->pathInfo($cfg->distDir, true),
             'disk_free_bytes' => $free !== false ? (int) $free : null,
@@ -271,8 +294,17 @@ final class DiagnosticsService
     public function tableExists(string $name): bool
     {
         try {
-            $st = $this->app->store->pdo()->prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?");
-            $st->execute([$this->app->store->prefix() . $name]);
+            $pdo = $this->app->store->pdo();
+            $table = $this->app->store->prefix() . $name;
+            $dialect = SqlDialect::normalize($this->app->store->dialect());
+            if ($dialect === SqlDialect::MYSQL) {
+                $st = $pdo->prepare('SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?');
+            } elseif ($dialect === SqlDialect::POSTGRES) {
+                $st = $pdo->prepare('SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?');
+            } else {
+                $st = $pdo->prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?");
+            }
+            $st->execute([$table]);
             return $st->fetchColumn() !== false;
         } catch (\Throwable) {
             return false;
@@ -511,11 +543,15 @@ final class DiagnosticsService
         $issues = [];
         $store = $this->storeStatus();
         if (empty($store['connected'])) {
+            $dialect = (string) ($store['dialect'] ?? 'sqlite3');
+            $ext = SqlDialect::extension($dialect);
             $issues[] = [
                 'level' => 'error',
                 'code' => 'DATABASE_UNAVAILABLE',
-                'message' => 'SQLite database is not reachable: ' . (string) ($store['error'] ?? 'unknown error'),
-                'suggestion' => 'Check that the data directory is writable and pdo_sqlite is enabled.',
+                'message' => ucfirst(SqlDialect::driverName($dialect)) . ' database is not reachable: ' . (string) ($store['error'] ?? 'unknown error'),
+                'suggestion' => $dialect === SqlDialect::SQLITE
+                    ? 'Check that the data directory is writable and pdo_sqlite is enabled.'
+                    : 'Check the database connection settings and that ' . $ext . ' is enabled.',
             ];
         }
         foreach ($this->requiredExtensions() as $ext => $loaded) {

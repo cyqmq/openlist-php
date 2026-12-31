@@ -361,9 +361,36 @@ php tests/debug_api_smoke.php
 #     Open123Driver 失败保存 preuploadID/uploadDomain/已完成分片、跨请求续传跳过已传分片不重复 create、
 #     陈旧会话自动重新 create、完成后清理检查点）
 php tests/upload_checkpoint_more_smoke.php
+
+# 64) MySQL/PostgreSQL 方言与 SQLite 回归测试（82 项断言：自包含临时 SQLite；配置类型归一化、DSN 生成、
+#     SQL 翻译（AUTOINCREMENT、INSERT OR REPLACE、ON CONFLICT、PRAGMA table_info、sqlite_master、
+#     BEGIN IMMEDIATE、COLLATE NOCASE、MySQL LONGTEXT/索引文本、FTS5 虚拟表降级）、SQLite CRUD 回归、
+#     缺失 pdo_mysql/pdo_pgsql 扩展时的明确错误；未连接真实 MySQL/PostgreSQL 服务）
+php tests/db_driver_smoke.php
+
+# 65) Emby 完整媒体模型测试（80 项断言：需运行实例；TV 路径推断 SxxExx/Season/Episode/type_tag=tv 顺序编号、
+#     确定性合成 ID（Series/Season/Album/Artist/Playlist）、Shows/{id}/Seasons|Episodes、NextUp、
+#     Episode PlaybackInfo/stream 与进度回写、Artists/Albums/Playlists/Children、Items 类型过滤与计数、
+#     Views/Latest/Resume/Search Hints，同时保留 Movie 原有行为）
+php tests/emby_media_model_smoke.php http://127.0.0.1:5245 admin123
+
+# 66) Bleve 替代/外部搜索适配测试（54 项断言：自包含 mock Elasticsearch 服务；backend 解析
+#     bleve->elasticsearch/opensearch/es/meilisearch/fallback warning、映射/ensureIndex、_bulk、
+#     parent/scope 搜索、前缀/过滤删除、清空、认证头、错误处理、IndexService/SearchIndexSync 走外部后端）
+php tests/bleve_adapter_smoke.php
+
+# 67) 剩余驱动检查点/token 回写测试（92 项断言：自包含回环 mock GoogleDrive 服务；GoogleDrive 308 Range
+#     偏移续传/检查点不含永久凭据、OneDrive/Mediafire/Terabox/Teldrive/Teambition/Cloud189Pc/Tv 检查点静态校验、
+#     Cloud189 cookies/DoubaoNew/GooglePhoto/Yun139 token/cookie persistAddition 回写）
+php tests/driver_checkpoint_token_smoke.php
+
+# 68) 真实环境可选联调脚本（无断言；未配置环境变量时 4 项 SKIP、退出 0；OPENLIST_LIVE_FFMPEG=1 /
+#     OPENLIST_LIVE_ARCHIVE=1 / OPENLIST_LIVE_S3_* / OPENLIST_LIVE_MEILISEARCH_HOST 按需启用真实 ffmpeg、
+#     7z/unrar、S3、Meilisearch 联调；不计入下方断言总数）
+php tests/live_integration_smoke.php
 ```
 
-> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 55、S3 服务端 55、S3 高级 31、S3 版本/元数据 86、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 84、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 74、MCP 持久 SSE 25、S3 独立端口 14、上传限速 7、FTP 服务端 81、FTP 协议扩展 46、SFTP 服务端 42、SFTP 协议扩展 31、Emby WebSocket 网关 16、Emby 事件广播 47、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26、索引自动更新 20、Strm withSign 8、媒体缩略图/封面 21、Meilisearch 后端 27、插件管理 API 38、Worker 兼容接口 25、云盘 token 刷新 47、MCP FS 变更通知 17、PHP 调试诊断 27、上传检查点扩展 47，累计约 **2272** 项。
+> 测试断言汇总（按需启动对应 mock/双实例/S3 环境）：单元 54、smoke 127、Alias 32、WebDAV 服务端 50、WebDav 驱动 35、AList V3/OpenList 25、S3 驱动 55、S3 服务端 55、S3 高级 31、S3 版本/元数据 86、Yandex 32、OneDrive 37、Cloudreve 34、123 Open 33、GoogleDrive 28、Simple HTTP 离线 14、媒体 48、Emby/Subsonic 84、Emby 媒体模型 80、LDAP 14、OIDC 16、GitHub SSO 6、WebAuthn 13、转码 42、转码 chunk 43、Torrent/种子 47、书籍 7、SSO 扩展 23、媒体扩展 90、WebAuthn 扩展 16、边角补全 44、TMDB 5、115 Open 23、UrlTree 17、驱动全量接入 24、驱动扩展能力 105、驱动秒传单元 15、MCP 服务端 74、MCP 持久 SSE 25、S3 独立端口 14、上传限速 7、FTP 服务端 81、FTP 协议扩展 46、SFTP 服务端 42、SFTP 协议扩展 31、Emby WebSocket 网关 16、Emby 事件广播 47、token 持久化 11、P0 管理 API 21、链接缓存模式 14、OSS 分片上传 29、配置环境变量与日志 36、`.balance` 轮询 13、上传检查点 12、RAR/7z 外部解压 26、索引自动更新 20、Strm withSign 8、媒体缩略图/封面 21、Meilisearch 后端 27、插件管理 API 38、Worker 兼容接口 25、云盘 token 刷新 47、MCP FS 变更通知 17、PHP 调试诊断 27、上传检查点扩展 47、数据库方言/回归 82、Bleve 外部搜索 54、驱动检查点/token 回写 92，累计约 **2580** 项（另有 live_integration_smoke.php 4 项默认可选 SKIP 不计入）。
 
 > S3 服务端说明：`/s3` 挂载复用与 WebDAV 相同的虚拟文件系统和存储层；bucket 是虚拟路径映射（例如 `{"name":"bucket1","path":"/local"}`），不是独立物理容器。已支持 `CreateBucket`/`DeleteBucket`（可用 `?path=` 或 `x-openlist-bucket-path` 指定 VFS 目录，非空桶删除返回 409）、流式 SigV4 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 逐块校验并解码 aws-chunked、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` 的 `AWS4-HMAC-SHA256-TRAILER` 签名校验与 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 解码。独立端口通过 `public/s3.php`（`php -S 0.0.0.0:5246 -t public public/s3.php`，或 `start-s3.bat`/`start-s3.sh`；nginx/php-fpm 将 S3 端口 server block 全部交给该文件；主实例与独立入口需共用同一 `OPENLIST_DATA`）实现。PHP 扩展已补齐版本控制（`?versioning` Enabled/Suspended、`x-amz-version-id`、删除标记、`?versions`、`?versionId=` 读写删、CopyObject/UploadPartCopy 源 `?versionId=`、Pre-versioning/null 版本、ListObjectVersions 分页/截断/CommonPrefixes、目录占位 key 版本化，版本数据存 `data/s3_versions/`，设置项 `s3_versioning`）；自定义对象元数据与 Content-Type/Cache-Control/Content-Disposition/Content-Encoding/Content-Language/Expires/x-amz-meta-* 跨请求持久化并在 GET/HEAD 返回，旧对象无 metadata 时按扩展名推断 MIME（streaming trailer 中经签名校验的 x-amz-meta-* 与标准元数据头同样落库并在 GET/HEAD 返回）；单次 PUT 与 UploadPart 在内存中缓冲请求体，大文件建议客户端使用分片上传并适当调大 `memory_limit`/`post_max_size`。建议生产环境使用 HTTPS 并在反向代理/防火墙层限制访问；`s3_access_key_id` 与 `s3_secret_access_key` 都留空时会关闭鉴权（仅建议内网调试时使用）。
 

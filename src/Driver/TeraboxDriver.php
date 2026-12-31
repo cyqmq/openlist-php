@@ -7,6 +7,7 @@ namespace OpenList\Driver;
 use OpenList\Fs\Obj;
 use OpenList\Support\Http;
 use OpenList\Support\Path;
+use OpenList\Support\UploadCheckpoint;
 
 /**
  * Port of drivers/terabox (TeraBox web API).
@@ -482,101 +483,173 @@ final class TeraboxDriver extends AbstractDriver
             : '["5910a591dd8fc18c32a8f3df4fdc1761"]';
         $targetPath = $this->remotePath($dstDir);
         $localMtime = (string) ($mtime > 0 ? $mtime : time());
-        $body = $this->postForm('/api/precreate', [], [
-            'path' => $rawPath,
-            'autoinit' => '1',
-            'target_path' => $targetPath,
-            'block_list' => $precreateBlocks,
-            'local_mtime' => $localMtime,
-            'file_limit_switch_v34' => 'true',
-        ]);
-        $pre = json_decode($body, true);
-        $pre = is_array($pre) ? $pre : [];
-        $errno = (int) ($pre['errno'] ?? 0);
-        if ($errno !== 0) {
-            throw new \RuntimeException('[terabox] failed to precreate file, errno: ' . $errno);
-        }
-        if ((int) ($pre['return_type'] ?? 0) === 2) {
-            return;
-        }
-        $uploadId = (string) ($pre['uploadid'] ?? '');
-        if ($uploadId === '') {
-            throw new \RuntimeException('[terabox] failed to precreate file, missing uploadid');
-        }
         $chunkSize = self::calculateChunkSize($size);
         $count = $chunkSize > 0 ? (int) ceil($size / $chunkSize) : 0;
-        $uploadBlockList = [];
-        $fh = fopen($sourceFile, 'rb');
-        if ($fh === false) {
-            throw new \RuntimeException('failed to open upload file');
-        }
-        try {
-            for ($partseq = 0; $partseq < $count; $partseq++) {
-                $byteSize = min($chunkSize, $size - $partseq * $chunkSize);
-                $data = '';
-                while (strlen($data) < $byteSize) {
-                    $part = fread($fh, $byteSize - strlen($data));
-                    if ($part === false || $part === '') {
-                        throw new \RuntimeException('failed to read upload chunk');
-                    }
-                    $data .= $part;
-                }
-                $localMd5 = md5($data);
-                $uploadBlockList[] = $localMd5;
-                $tmp = tempnam(sys_get_temp_dir(), 'terabox_');
-                if ($tmp === false) {
-                    throw new \RuntimeException('failed to create temp upload file');
-                }
-                file_put_contents($tmp, $data);
-                $params = [
-                    'method' => 'upload',
-                    'path' => $encodedPath,
-                    'uploadid' => $uploadId,
-                    'partseq' => (string) $partseq,
-                ];
-                $uploadUrl = 'https://' . $host . '/rest/2.0/pcs/superfile2';
-                $lastErr = null;
-                $ok = false;
-                try {
-                    for ($attempt = 0; $attempt < 5; $attempt++) {
-                        try {
-                            $upBody = $this->postMultipart($uploadUrl, $params, 'file', $name, $tmp);
-                            $upJson = json_decode($upBody, true);
-                            $rspMd5 = is_array($upJson) ? (string) ($upJson['md5'] ?? '') : '';
-                            if ($rspMd5 === $localMd5) {
-                                $ok = true;
-                                break;
-                            }
-                            $lastErr = new \RuntimeException('MD5 mismatch');
-                        } catch (\Throwable $e) {
-                            $lastErr = $e;
-                        }
-                        usleep(200000);
-                    }
-                } finally {
-                    @unlink($tmp);
-                }
-                if (!$ok) {
-                    throw new \RuntimeException($lastErr !== null ? $lastErr->getMessage() : 'chunk upload failed');
+        $contentHash = (string) md5_file($sourceFile);
+        $checkpoint = $count > 0
+            ? UploadCheckpoint::forUpload(
+                'terabox',
+                $this->storage,
+                Path::fixAndClean(Path::join($dstDir, $name)),
+                $size,
+                $contentHash
+            )
+            : null;
+        $saved = $checkpoint?->load();
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $resumed = false;
+            $uploadId = '';
+            $doneParts = [];
+            if ($attempt === 1 && is_array($saved) && $checkpoint !== null) {
+                $candidate = trim((string) ($saved['upload_id'] ?? ''));
+                $valid = $candidate !== ''
+                    && (int) ($saved['file_size'] ?? -1) === $size
+                    && (int) ($saved['chunk_size'] ?? 0) === $chunkSize
+                    && (int) ($saved['total_parts'] ?? -1) === $count
+                    && !UploadCheckpoint::isSessionExpired($saved);
+                if ($valid) {
+                    $resumed = true;
+                    $uploadId = $candidate;
+                    $doneParts = UploadCheckpoint::partsFromState($saved);
+                } else {
+                    $checkpoint->delete();
                 }
             }
-        } finally {
-            fclose($fh);
+            try {
+                if (!$resumed) {
+                    $body = $this->postForm('/api/precreate', [], [
+                        'path' => $rawPath,
+                        'autoinit' => '1',
+                        'target_path' => $targetPath,
+                        'block_list' => $precreateBlocks,
+                        'local_mtime' => $localMtime,
+                        'file_limit_switch_v34' => 'true',
+                    ]);
+                    $pre = json_decode($body, true);
+                    $pre = is_array($pre) ? $pre : [];
+                    $errno = (int) ($pre['errno'] ?? 0);
+                    if ($errno !== 0) {
+                        throw new \RuntimeException('[terabox] failed to precreate file, errno: ' . $errno);
+                    }
+                    if ((int) ($pre['return_type'] ?? 0) === 2) {
+                        $checkpoint?->delete();
+                        return;
+                    }
+                    $uploadId = (string) ($pre['uploadid'] ?? '');
+                    if ($uploadId === '') {
+                        throw new \RuntimeException('[terabox] failed to precreate file, missing uploadid');
+                    }
+                    $doneParts = [];
+                    $checkpoint?->save([
+                        'upload_id' => $uploadId,
+                        'file_size' => $size,
+                        'chunk_size' => $chunkSize,
+                        'total_parts' => $count,
+                        'done_parts' => [],
+                    ]);
+                }
+                $uploadBlockList = [];
+                $fh = fopen($sourceFile, 'rb');
+                if ($fh === false) {
+                    throw new \RuntimeException('failed to open upload file');
+                }
+                try {
+                    for ($partseq = 0; $partseq < $count; $partseq++) {
+                        $byteSize = min($chunkSize, $size - $partseq * $chunkSize);
+                        $data = '';
+                        while (strlen($data) < $byteSize) {
+                            $part = fread($fh, $byteSize - strlen($data));
+                            if ($part === false || $part === '') {
+                                throw new \RuntimeException('failed to read upload chunk');
+                            }
+                            $data .= $part;
+                        }
+                        $localMd5 = md5($data);
+                        $uploadBlockList[] = $localMd5;
+                        $partNo = $partseq + 1;
+                        if (in_array($partNo, $doneParts, true)) {
+                            continue;
+                        }
+                        $tmp = tempnam(sys_get_temp_dir(), 'terabox_');
+                        if ($tmp === false) {
+                            throw new \RuntimeException('failed to create temp upload file');
+                        }
+                        file_put_contents($tmp, $data);
+                        $params = [
+                            'method' => 'upload',
+                            'path' => $encodedPath,
+                            'uploadid' => $uploadId,
+                            'partseq' => (string) $partseq,
+                        ];
+                        $uploadUrl = 'https://' . $host . '/rest/2.0/pcs/superfile2';
+                        $lastErr = null;
+                        $ok = false;
+                        try {
+                            for ($putAttempt = 0; $putAttempt < 5; $putAttempt++) {
+                                try {
+                                    $upBody = $this->postMultipart($uploadUrl, $params, 'file', $name, $tmp);
+                                    $upJson = json_decode($upBody, true);
+                                    $rspMd5 = is_array($upJson) ? (string) ($upJson['md5'] ?? '') : '';
+                                    if ($rspMd5 === $localMd5) {
+                                        $ok = true;
+                                        break;
+                                    }
+                                    $lastErr = new \RuntimeException('MD5 mismatch');
+                                } catch (\Throwable $e) {
+                                    $lastErr = $e;
+                                }
+                                usleep(200000);
+                            }
+                        } finally {
+                            @unlink($tmp);
+                        }
+                        if (!$ok) {
+                            throw new \RuntimeException($lastErr !== null ? $lastErr->getMessage() : 'chunk upload failed');
+                        }
+                        if ($checkpoint !== null) {
+                            $state = [
+                                'upload_id' => $uploadId,
+                                'file_size' => $size,
+                                'chunk_size' => $chunkSize,
+                                'total_parts' => $count,
+                                'done_parts' => $doneParts,
+                            ];
+                            $state = UploadCheckpoint::markPartDone($state, $partNo);
+                            $doneParts = UploadCheckpoint::partsFromState($state);
+                            $checkpoint->save($state);
+                        } else {
+                            $doneParts[] = $partNo;
+                        }
+                    }
+                } finally {
+                    fclose($fh);
+                }
+                $blockListJson = json_encode($uploadBlockList, JSON_UNESCAPED_SLASHES);
+                $createBody = $this->postForm('/api/create', ['isdir' => '0', 'rtype' => '1'], [
+                    'path' => $rawPath,
+                    'size' => (string) $size,
+                    'uploadid' => $uploadId,
+                    'target_path' => $targetPath,
+                    'block_list' => $blockListJson === false ? '[]' : $blockListJson,
+                    'local_mtime' => $localMtime,
+                ]);
+                $createJson = json_decode($createBody, true);
+                $createErrno = is_array($createJson) ? (int) ($createJson['errno'] ?? 0) : 0;
+                if ($createErrno !== 0) {
+                    throw new \RuntimeException('[terabox] failed to create file, errno: ' . $createErrno);
+                }
+                $checkpoint?->delete();
+                return;
+            } catch (\Throwable $e) {
+                if ($resumed && $attempt === 1) {
+                    $checkpoint?->delete();
+                    $saved = null;
+                    continue;
+                }
+                throw $e;
+            }
         }
-        $blockListJson = json_encode($uploadBlockList, JSON_UNESCAPED_SLASHES);
-        $createBody = $this->postForm('/api/create', ['isdir' => '0', 'rtype' => '1'], [
-            'path' => $rawPath,
-            'size' => (string) $size,
-            'uploadid' => $uploadId,
-            'target_path' => $targetPath,
-            'block_list' => $blockListJson === false ? '[]' : $blockListJson,
-            'local_mtime' => $localMtime,
-        ]);
-        $createJson = json_decode($createBody, true);
-        $createErrno = is_array($createJson) ? (int) ($createJson['errno'] ?? 0) : 0;
-        if ($createErrno !== 0) {
-            throw new \RuntimeException('[terabox] failed to create file, errno: ' . $createErrno);
-        }
+        throw new \RuntimeException('[terabox] upload failed');
     }
 
     public function details(): ?array

@@ -165,7 +165,7 @@ final class UploadCheckpoint
     }
 
     /**
-     * First missing positive part number for sequential uploads.
+     * Item first missing positive part number for sequential uploads.
      *
      * @param array<string,mixed> $state
      */
@@ -177,5 +177,74 @@ final class UploadCheckpoint
             $next++;
         }
         return $next;
+    }
+
+    /**
+     * Parse an ISO-8601/HTTP date (or already numeric timestamp) into a Unix
+     * timestamp. Returns 0 when the value is missing/unparseable so callers can
+     * treat expiry as unknown and probe/reset the session instead of trusting it.
+     */
+    public static function parseExpiresAt(mixed $value): int
+    {
+        if (is_int($value)) {
+            return max(0, $value);
+        }
+        if (is_float($value)) {
+            return max(0, (int) $value);
+        }
+        if (!is_string($value)) {
+            return 0;
+        }
+        $value = trim($value);
+        if ($value === '') {
+            return 0;
+        }
+        if (ctype_digit($value)) {
+            return (int) $value;
+        }
+        $ts = strtotime($value);
+        return $ts === false || $ts < 0 ? 0 : $ts;
+    }
+
+    /**
+     * True when checkpoint state has a known `expires_at` timestamp at or
+     * before now (plus optional safety skew seconds). Unknown expiry (0/missing)
+     * returns false and lets the driver probe/reset on server errors.
+     *
+     * @param array<string,mixed> $state
+     */
+    public static function isSessionExpired(array $state, int $skewSeconds = 0, ?int $now = null): bool
+    {
+        $expiresAt = (int) ($state['expires_at'] ?? 0);
+        if ($expiresAt <= 0) {
+            return false;
+        }
+        $now = $now ?? time();
+        return $expiresAt <= $now + max(0, $skewSeconds);
+    }
+
+    /**
+     * Saved sequential byte offset clamped to the current upload bounds.
+     * Missing, malformed, negative or out-of-range values restart at 0.
+     *
+     * @param array<string,mixed> $state
+     */
+    public static function offsetFromState(array $state, int $size, string $field = 'offset'): int
+    {
+        $size = max(0, $size);
+        $raw = $state[$field] ?? 0;
+        if (is_int($raw)) {
+            $offset = $raw;
+        } elseif (is_float($raw) && floor($raw) === $raw) {
+            $offset = (int) $raw;
+        } elseif (is_string($raw) && preg_match('/^\d+$/', $raw) === 1) {
+            $offset = (int) $raw;
+        } else {
+            return 0;
+        }
+        if ($offset < 0 || $offset > $size) {
+            return 0;
+        }
+        return $offset;
     }
 }
